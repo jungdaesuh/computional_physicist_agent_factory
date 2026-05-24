@@ -8,3 +8,8 @@ runs/
 .DS_Store
 ui/node_modules/
 ui/dist/
+.envrc
+.env
+*.sqlite
+*.db
+.prodready/
