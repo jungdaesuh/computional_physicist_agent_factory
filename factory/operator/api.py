@@ -16,7 +16,6 @@ from factory.operator.errors import (
     OperatorError,
     TelemetryUnavailable,
 )
-
 from factory.operator.secrets import KeyringBackend, ResolvedSecret, SecretRef, SecretResolver
 
 MODULE_CONTRACT = ModuleContract(

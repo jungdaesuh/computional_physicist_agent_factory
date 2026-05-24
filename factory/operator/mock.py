@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
-from typing import Any
 
+from factory.artifacts import HypothesisId, SimulatorId
 from factory.artifacts.results import (
+    CheckOutcome,
     CouncilId,
     CouncilVerdict,
     DissentEntry,
@@ -16,21 +17,28 @@ from factory.artifacts.results import (
     ProvenanceBlock,
     RelitigationTrigger,
     RunReport,
+    SurrogateProbeResult,
     UncertaintyBlock,
+    ValidationResult,
 )
 from factory.operator.responses import (
     ActiveCycleInfo,
     CatalogDetailResponse,
     CatalogListResponse,
     CycleDetailResponse,
+    CycleExecutionResponse,
+    DailyCost,
     G6QueueResponse,
+    GateOutcomeCount,
     GatePipelineResponse,
     LedgerDetailResponse,
     LedgerSearchResponse,
     MissionControlResponse,
+    ProvenanceResponse,
     RecentVerdictInfo,
     ReportDetailResponse,
     SettingsResponse,
+    TelemetryResponse,
     VerdictDetailResponse,
 )
 
@@ -57,6 +65,8 @@ def get_mock_mission_control() -> MissionControlResponse:
         gate_name="G2 — Worthiness",
         outcome="passed",
         snippet="Deliberation consensus resolved with minor dissent.",
+        session_id="session_mock0001",
+        cycle_id="mock-cycle-1",
     )
     return MissionControlResponse(
         stale=False,
@@ -83,7 +93,11 @@ def get_mock_cycle_detail(cycle_id: str) -> CycleDetailResponse:
         status="running",
         elapsed_seconds=1204.5,
         cost_usd=12.45,
-        logs="[2026-05-23T16:00:00] Initializing cycle mock-cycle-1...\n[2026-05-23T16:05:00] Gate G1 passed.\n[2026-05-23T16:10:00] Running gate G3 surrogate pre-screening...",
+        logs=(
+            "[2026-05-23T16:00:00] Initializing cycle mock-cycle-1...\n"
+            "[2026-05-23T16:05:00] Gate G1 passed.\n"
+            "[2026-05-23T16:10:00] Running gate G3 surrogate pre-screening..."
+        ),
         artifacts={"GapCandidate.json": _ZERO_HASH, "HypothesisSpec.json": _ZERO_HASH},
     )
 
@@ -139,7 +153,11 @@ def get_mock_verdict(session_id: str) -> VerdictDetailResponse:
 
 def get_mock_catalog() -> CatalogListResponse:
     """Return mock catalog list."""
-    return CatalogListResponse(stale=False, served_at=datetime.now(UTC), simulators=("sim_a", "sim_b"))
+    return CatalogListResponse(
+        stale=False,
+        served_at=datetime.now(UTC),
+        simulators=("sim_a", "sim_b"),
+    )
 
 
 def get_mock_catalog_detail(simulator_id: str) -> CatalogDetailResponse:
@@ -163,7 +181,7 @@ def _create_mock_ledger_entry(hypothesis_id: str) -> EvidenceLedgerEntry:
         env_hash=_ZERO_HASH,
         input_hash=_ZERO_HASH,
         seed=42,
-        simulator_id="sim_a",
+        simulator_id=SimulatorId("sim_a"),
         simulator_version="1.0.0",
         container_sha="sha256:mock-sha",
     )
@@ -186,7 +204,7 @@ def _create_mock_ledger_entry(hypothesis_id: str) -> EvidenceLedgerEntry:
         created_at=_MOCK_TIME,
         provenance_hash=_ZERO_HASH,
         parent_hashes=(),
-        hypothesis_id=hypothesis_id,
+        hypothesis_id=HypothesisId(hypothesis_id),
         result=EvidenceResult.PASSED,
         terminal_state="G5 passed",
         provenance=prov,
@@ -218,12 +236,27 @@ def _create_mock_report(report_id: str) -> RunReport:
         created_at=_MOCK_TIME,
         provenance_hash=report_id,
         parent_hashes=(),
-        hypothesis_id="H-STELLA-001",
+        hypothesis_id=HypothesisId("H-STELLA-001"),
         title="Autonomous Discovery of Quark-Gluon Plasma Dynamics",
-        abstract="Stellarator optimization routines are enhanced under self-consistent MHD fluid model derivations...",
-        latex_source="\\documentclass{article}\n\\begin{document}\n\\title{Autonomous Discovery}\n\\maketitle\n\\end{document}",
+        abstract=(
+            "Stellarator optimization routines are enhanced under self-consistent "
+            "MHD fluid model derivations..."
+        ),
+        latex_source=(
+            "\\documentclass{article}\n"
+            "\\begin{document}\n"
+            "\\title{Autonomous Discovery}\n"
+            "\\maketitle\n"
+            "\\end{document}"
+        ),
         figure_paths=("runs/mock-cycle-1/figures/fig1.png",),
-        bibtex="@article{stella2026,\n  title={Autonomous Discovery},\n  author={StellaEvolve},\n  year={2026}\n}",
+        bibtex=(
+            "@article{stella2026,\n"
+            "  title={Autonomous Discovery},\n"
+            "  author={StellaEvolve},\n"
+            "  year={2026}\n"
+            "}"
+        ),
         embedded_council_verdict_hashes=(_ZERO_HASH,),
         g6_approved=False,
         g6_approver=None,
@@ -262,4 +295,109 @@ def get_mock_settings() -> SettingsResponse:
             {"model_id": "openai/gpt-5.5", "persona": "visionary", "enabled": True},
             {"model_id": "anthropic/claude-opus-4.7", "persona": "pessimist", "enabled": True},
         ),
+    )
+
+
+def get_mock_cycle_execution(cycle_id: str) -> CycleExecutionResponse:
+    """Return mock G3/G4 execution artifacts for a cycle."""
+    probe = SurrogateProbeResult(
+        artifact_type="SurrogateProbeResult",
+        created_at=_MOCK_TIME,
+        provenance_hash=_ZERO_HASH,
+        parent_hashes=(),
+        hypothesis_id=HypothesisId("H-STELLA-001"),
+        experiment_spec_hash=_ZERO_HASH,
+        predicted_value=0.0,
+        uncertainty=UncertaintyBlock(
+            metric_name="iota",
+            point_estimate=0.0,
+            ci_lower=0.0,
+            ci_upper=0.0,
+            ci_method="t_interval",
+            n_seeds=0,
+        ),
+        ood_flag=True,
+        ood_distance_percentile=100.0,
+        pass_vs_baseline="escalate",
+        surrogate_model_id="cold-start-knn",
+        feature_vector_hash="mock",
+    )
+    validation = ValidationResult(
+        artifact_type="ValidationResult",
+        created_at=_MOCK_TIME,
+        provenance_hash=_ZERO_HASH,
+        parent_hashes=(),
+        hypothesis_id=HypothesisId("H-STELLA-001"),
+        experiment_spec_hash=_ZERO_HASH,
+        per_check_outcomes=(
+            CheckOutcome(
+                check_name="conservation",
+                passed=True,
+                residual=1e-9,
+                tolerance=1e-6,
+                skipped=False,
+                rationale=None,
+            ),
+            CheckOutcome(
+                check_name="observable_finiteness",
+                passed=True,
+                residual=0.0,
+                tolerance=0.0,
+                skipped=False,
+                rationale=None,
+            ),
+            CheckOutcome(
+                check_name="cross_simulator",
+                passed=True,
+                residual=None,
+                tolerance=1e-2,
+                skipped=True,
+                rationale="no secondary simulator available; weight shifted to other checks",
+            ),
+        ),
+        residuals={"conservation": 1e-9},
+        tolerances={"conservation": 1e-6},
+        cross_simulator_comparison=None,
+        reweighted_for_missing_cross_sim=True,
+        overall_verdict="pass",
+        input_hashes_used=(_ZERO_HASH,),
+    )
+    return CycleExecutionResponse(
+        stale=False,
+        served_at=datetime.now(UTC),
+        cycle_id=cycle_id,
+        surrogate_probe=probe,
+        validation=validation,
+    )
+
+
+def get_mock_telemetry() -> TelemetryResponse:
+    """Return mock telemetry aggregates payload."""
+    return TelemetryResponse(
+        stale=False,
+        served_at=datetime.now(UTC),
+        hypotheses_total=3,
+        cycles_total=2,
+        total_cost_usd=0.42,
+        gate_outcomes=(
+            GateOutcomeCount(gate="G0", passed=2, failed=0),
+            GateOutcomeCount(gate="G1", passed=2, failed=0),
+            GateOutcomeCount(gate="G2", passed=1, failed=1),
+            GateOutcomeCount(gate="G5", passed=1, failed=0),
+        ),
+        cost_by_day=(DailyCost(date="2026-05-23", cost_usd=0.42),),
+        council_deliberations=4,
+        council_dissent_rate=0.5,
+    )
+
+
+def get_mock_provenance() -> ProvenanceResponse:
+    """Return mock provenance payload."""
+    return ProvenanceResponse(
+        stale=False,
+        served_at=datetime.now(UTC),
+        git_commit="mockcommit01",
+        git_commit_full="mockcommit01" + "0" * 28,
+        git_branch="main",
+        factory_running=True,
     )

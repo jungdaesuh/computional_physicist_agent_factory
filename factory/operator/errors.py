@@ -57,3 +57,9 @@ class NonLoopbackBindRejected(OperatorError):
 
     pass
 
+
+class PathTraversalRejected(OperatorError):
+    """Raised when a request-supplied id would escape the runs/ workspace as a path."""
+
+    pass
+

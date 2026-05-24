@@ -7,7 +7,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from factory.artifacts.results import CouncilVerdict, EvidenceLedgerEntry, RunReport
+from factory.artifacts.results import (
+    CouncilVerdict,
+    EvidenceLedgerEntry,
+    RunReport,
+    SurrogateProbeResult,
+    ValidationResult,
+)
 
 
 class BaseResponse(BaseModel):
@@ -43,6 +49,8 @@ class RecentVerdictInfo(BaseModel):
     gate_name: str
     outcome: str
     snippet: str
+    session_id: str  # links to GET /api/verdicts/{session_id} for full deliberation
+    cycle_id: str  # links to GET /api/cycles/{cycle_id}/execution
 
 
 class MissionControlResponse(BaseResponse):
@@ -69,6 +77,18 @@ class CycleDetailResponse(BaseResponse):
     cost_usd: float
     logs: str
     artifacts: dict[str, str]  # filename -> hash mapping
+
+
+class CycleExecutionResponse(BaseResponse):
+    """Response payload for GET /api/cycles/{cycle_id}/execution.
+
+    Projects the G3 surrogate probe and G4 validation portfolio artifacts produced
+    when the candidate is executed. Either may be None if that gate has not run.
+    """
+
+    cycle_id: str
+    surrogate_probe: SurrogateProbeResult | None
+    validation: ValidationResult | None
 
 
 class GatePipelineResponse(BaseResponse):
@@ -133,3 +153,111 @@ class SettingsResponse(BaseResponse):
     budgets: dict[str, Any]
     rate_limits: dict[str, Any]
     active_lineup: tuple[dict[str, Any], ...]
+
+
+class GateOutcomeCount(BaseModel):
+    """Pass/fail tallies for a single gate across all observed cycles."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    gate: str
+    passed: int
+    failed: int
+
+
+class DailyCost(BaseModel):
+    """Total LLM spend attributed to a single calendar day (UTC)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    date: str  # ISO calendar date, e.g. "2026-05-24"
+    cost_usd: float
+
+
+class TelemetryResponse(BaseResponse):
+    """Response payload for GET /api/telemetry — aggregates over the runs workspace."""
+
+    hypotheses_total: int
+    cycles_total: int
+    total_cost_usd: float
+    gate_outcomes: tuple[GateOutcomeCount, ...]
+    cost_by_day: tuple[DailyCost, ...]
+    council_deliberations: int
+    council_dissent_rate: float  # fraction of deliberations that preserved >=1 dissent
+
+
+class ProvenanceResponse(BaseResponse):
+    """Response payload for GET /api/provenance — real build/runtime identity."""
+
+    git_commit: str  # short hash, or "unknown" when git is unavailable
+    git_commit_full: str
+    git_branch: str
+    factory_running: bool  # True when at least one cycle has recent activity
+
+
+class ControlActionResponse(BaseResponse):
+    """Response payload for POST /api/control — records the appended FactoryControlEvent."""
+
+    action: Literal["pause", "resume"]
+    factory_state: Literal["running", "paused", "human-gated", "idle"]
+    event_id: str  # opaque id (filename stem) of the persisted event; never a server path
+
+
+class G6DecisionResponse(BaseResponse):
+    """Response payload for POST /api/approve and /api/reject.
+
+    Reports the durably persisted G6 human-gate decision. ``recorded`` is always
+    True on a 200 — the event was written and fsynced before the response — so the
+    client can trust the decision was captured rather than silently dropped.
+    """
+
+    decision: Literal["approve", "reject"]
+    target_id: str  # the report hash the decision applies to
+    operator: str
+    recorded: bool
+    event_id: str  # opaque id (filename stem) of the persisted event; never a server path
+
+
+class StartRunResponse(BaseResponse):
+    """Response payload for POST /api/start — launches a live research cycle."""
+
+    status: Literal["launched", "already_running"]
+    seed: str
+    cycles: int
+    cycle_id: str  # the cycle directory the run writes to (e.g. "live-cycle-1")
+    detail: str
+
+
+class HealthResponse(BaseResponse):
+    """Response payload for GET /api/health — liveness probe.
+
+    Cheap and unconditional: a 200 with ``status == "ok"`` means the process is up
+    and the event loop is serving. It does NOT touch the filesystem, config, or the
+    ledger (that is readiness) so a load balancer's liveness probe cannot be wedged
+    by a slow dependency.
+    """
+
+    status: Literal["ok"]
+
+
+class ReadinessCheck(BaseModel):
+    """One readiness dependency probe result (name + pass/fail + a safe detail)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str  # e.g. "config", "runs_dir", "ledger"
+    ok: bool
+    detail: str  # short, client-safe (never a stack trace or absolute server path)
+
+
+class ReadinessResponse(BaseResponse):
+    """Response payload for GET /api/ready — readiness probe.
+
+    ``ready`` is the AND of every dependency check (config loads, runs/ dir
+    writable, ledger reachable). Served 200 when ready and 503 when not, so an
+    orchestrator gates traffic/rollout on a real dependency check rather than mere
+    liveness.
+    """
+
+    ready: bool
+    checks: tuple[ReadinessCheck, ...]

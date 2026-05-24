@@ -1,0 +1,1712 @@
+# live.py — Live Mode cycle driver + Query Engine
+#
+# This file implements the live data layer for the AI Co-Computational Physicist
+# Factory. It handles:
+# 1. Driving the real sequential spec-003 StateMachine for one research cycle
+#    (build the cycle's seed GapCandidate + Ledger + Budget + DomainScope, inject
+#    the live dispatchers via build_live_dispatchers(LiveGateDeps(...)), and call
+#    StateMachine.run_cycle). The state machine owns gate sequencing, dispatch, and
+#    terminal routing; this module only wires the per-cycle collaborators (W2-E).
+# 2. Live API projections that read the StateMachine's on-disk cycle layout
+#    (runs/<cycle>/MANIFEST.json, cycle.jsonl, artifacts/<hash>.json,
+#    artifacts/INDEX.json, councils/) and the ledger/catalog SQLite databases, to
+#    serve telemetry, catalog records, and findings to the GUI (`factory serve`).
+#
+# The ad-hoc per-gate executor and the artifact-fabrication helpers that used to
+# live here are gone: gate bodies now live behind the StateMachine dispatch seam
+# (factory.state_machine.gates), and the real HypothesisSpec/ExperimentSpec are
+# produced by the G1/G2.5 dispatchers — never reconstructed deterministically here.
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import uuid
+from collections import defaultdict, deque
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import UTC, timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+from factory.artifacts import (
+    Budget,
+    CouncilId,
+    CouncilVerdict,
+    CycleId,
+    DissentEntry,
+    DomainScope,
+    EvidenceLedgerEntry,
+    FactoryControlEvent,
+    GapCandidate,
+    GapType,
+    HypothesisId,
+    HypothesisSpec,
+    PersonaName,
+    RunReport,
+    SurrogateProbeResult,
+    ValidationResult,
+    load_artifact_verified,
+)
+from factory.budget import BudgetTracker
+from factory.catalog.api import Catalog, EntryStatus
+from factory.council.cli import load_lineup
+from factory.council.deliberation import Council
+from factory.ledger.api import Ledger, LedgerQuery
+from factory.operator.errors import PathTraversalRejected
+from factory.operator.process_registry import (
+    RunAlreadyActive,
+    build_run_command,
+    get_registry,
+)
+from factory.operator.responses import (
+    ActiveCycleInfo,
+    CatalogDetailResponse,
+    CatalogListResponse,
+    ControlActionResponse,
+    CycleDetailResponse,
+    CycleExecutionResponse,
+    DailyCost,
+    G6DecisionResponse,
+    G6QueueResponse,
+    GateOutcomeCount,
+    GatePipelineResponse,
+    LedgerDetailResponse,
+    LedgerSearchResponse,
+    MissionControlResponse,
+    ProvenanceResponse,
+    ReadinessCheck,
+    RecentVerdictInfo,
+    ReportDetailResponse,
+    SettingsResponse,
+    StartRunResponse,
+    TelemetryResponse,
+    VerdictDetailResponse,
+)
+from factory.paths import ConfigDirNotFound, config_file
+from factory.selector.api import Selector, load_manifest
+from factory.state_machine.api import (
+    C5Context,
+    C5CouncilRunner,
+    C5Scheduler,
+    StateMachine,
+    gap_hypothesis_fingerprint,
+)
+from factory.state_machine.gates import LiveGateDeps, build_live_dispatchers
+
+logger = logging.getLogger("factory.operator.live")
+
+# Reserved top-level entries under runs/ that are not research cycles.
+_NON_CYCLE_DIRS: frozenset[str] = frozenset(
+    {"catalog", "adapter-cli", "live_council_certifications"}
+)
+
+# A cycle counts as "active" only if its newest telemetry event is younger than
+# this window; otherwise it is a finished or abandoned run still on disk.
+_CYCLE_ACTIVE_WINDOW_SECONDS: float = 180.0
+
+# Human-readable purpose of each decision council (CouncilId values are "C1".."C5").
+# The per-gate question text is not persisted to the session log, so the council's
+# defined purpose is the most precise real label we can surface.
+_COUNCIL_PURPOSE: dict[str, str] = {
+    "C1": "Worthiness & falsifiability deliberation",
+    "C2": "Design & fidelity-scaling deliberation",
+    "C3": "Interpretation & publishability deliberation",
+    "C4": "Peer-review deliberation",
+    "C5": "Program-direction deliberation",
+}
+
+# Per-session live spend ceiling handed to every council deliberation. This is the
+# hard cap that bounds one cycle's LLM spend on top of the BudgetTracker's daily /
+# aggregate caps; deployment overrides it via FACTORY_COUNCIL_COST_CAP_USD.
+_DEFAULT_COUNCIL_COST_CAP_USD: float = 25.0
+
+# Upper bound on the number of cycle.jsonl tail lines returned as `logs`. Caps the
+# response size and memory of GET /api/cycles/{id} regardless of on-disk log growth.
+_MAX_CYCLE_LOG_LINES: int = 2000
+
+# Subtree under runs/ that holds mutation side effects produced in mock mode. The "_"
+# prefix keeps it out of the live cycle/control scanners (_iter_cycle_dirs and
+# _latest_control_event both ignore "_"-prefixed entries), so a mock-mode mutation can
+# never appear as real factory state.
+_MOCK_WORKSPACE_DIRNAME: str = "_mock"
+
+
+def runs_root() -> Path:
+    """Return the configured runs/ workspace root (FACTORY_RUNS_DIR, default runs)."""
+    return Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+
+
+def _council_lineup_path() -> Path:
+    """Resolve the council lineup yaml the operator's live readers/driver load.
+
+    The ``COUNCIL_LINEUP_PATH`` env override wins when set (a deployment may point
+    at an out-of-tree lineup); otherwise the default resolves through the W4-C
+    config SSOT (``factory.paths.config_file``) — the wheel-bundled / repo-root
+    ``config/council/lineup.yaml`` — instead of a CWD-relative literal that only
+    resolved when the process happened to start in the source checkout. Resolved
+    lazily (never a module-level constant) so an env override applied after import
+    still takes effect.
+    """
+    override = os.environ.get("COUNCIL_LINEUP_PATH")
+    if override:
+        return Path(override)
+    return config_file("council", "lineup.yaml")
+
+
+def mutation_runs_dir(*, mock_mode: bool) -> Path:
+    """Resolve the runs/ root a *mutation* must write to.
+
+    Single source of truth for the mock/live write boundary: live mutations use the
+    real workspace; mock mutations are redirected into an isolated ``runs/_mock``
+    subtree so no real artifact or control event is ever produced under
+    ``FACTORY_MOCK=1``.
+    """
+    root = runs_root()
+    return root / _MOCK_WORKSPACE_DIRNAME if mock_mode else root
+
+
+def safe_path_segment(segment: str, *, kind: str) -> str:
+    """Validate a request-supplied id used as a single filesystem path segment.
+
+    Integrity boundary: rejects anything that could escape the runs/ workspace —
+    path separators, parent refs (``..``), absolute/drive-rooted values, NUL bytes,
+    or an empty value. Returns the segment unchanged when safe so callers compose
+    ``runs_dir / segment`` without re-deriving the rule (SSOT). Raises
+    ``PathTraversalRejected`` on a traversal attempt; the HTTP layer maps it to
+    ``400``.
+    """
+    candidate = segment.strip()
+    if (
+        candidate == ""
+        or "/" in candidate
+        or "\\" in candidate
+        or "\x00" in candidate
+        or candidate in (".", "..")
+        or os.path.isabs(candidate)
+        or (Path(candidate).name != candidate)
+    ):
+        raise PathTraversalRejected(
+            f"Invalid {kind}: path traversal or separator is not permitted."
+        )
+    return candidate
+
+
+def _council_cost_cap_usd() -> float:
+    """Per-session council spend ceiling, overridable via FACTORY_COUNCIL_COST_CAP_USD.
+
+    Infrastructure config: the deployment knows its acceptable per-cycle LLM spend. A
+    malformed value is ignored loudly (logged) and falls back to the in-code default
+    rather than running uncapped.
+    """
+    raw = os.environ.get("FACTORY_COUNCIL_COST_CAP_USD")
+    if raw is None:
+        return _DEFAULT_COUNCIL_COST_CAP_USD
+    try:
+        cap = float(raw)
+    except ValueError:
+        logger.warning(
+            "Ignoring non-numeric FACTORY_COUNCIL_COST_CAP_USD=%r; using default %.2f",
+            raw,
+            _DEFAULT_COUNCIL_COST_CAP_USD,
+        )
+        return _DEFAULT_COUNCIL_COST_CAP_USD
+    if cap <= 0.0:
+        logger.warning(
+            "Ignoring non-positive FACTORY_COUNCIL_COST_CAP_USD=%r; using default %.2f",
+            raw,
+            _DEFAULT_COUNCIL_COST_CAP_USD,
+        )
+        return _DEFAULT_COUNCIL_COST_CAP_USD
+    return cap
+
+
+# --------------------------------------------------------------------------
+# Live cycle driver — build the per-cycle collaborators and drive the StateMachine
+# --------------------------------------------------------------------------
+
+# Default per-cycle research budget (spec 003 Budget envelope). Infrastructure
+# config: the deployment bounds one hypothesis's dollar/wall-clock/token/iteration
+# spend; overridable via the FACTORY_CYCLE_* env vars. These are the per-hypothesis
+# caps the StateMachine threads into the budget-aware council/genver dispatchers.
+_DEFAULT_CYCLE_DOLLAR_CAP_USD: float = 100.0
+_DEFAULT_CYCLE_WALL_CLOCK_SECONDS: float = 86400.0
+_DEFAULT_CYCLE_TOKEN_CAP: int = 2_000_000
+_DEFAULT_CYCLE_ITERATION_CAP: int = 50
+
+# The seed domain scope for a live run until a richer scope is threaded from config.
+# A live cycle's G1.5/G2.5 selector dispatchers read this to bound simulator choice.
+_DEFAULT_ALLOWED_DOMAINS: tuple[str, ...] = ("plasma_physics", "stellarator_optimization")
+
+# The C5 program-direction cadence (spec §5.5 default: weekly). The operator ticks
+# the scheduler between cycles; a tick is a no-op until the cadence elapses.
+_C5_CADENCE: timedelta = timedelta(days=7)
+
+
+def new_cycle_id(prefix: str = "live-cycle") -> CycleId:
+    """Mint a globally-unique cycle id (prefix + UTC timestamp + short uuid).
+
+    Replaces the colliding ``live-cycle-{i}`` / ``mock-cycle-{i}`` ids: every launch
+    gets its own directory under runs/, so two concurrent launches (or a relaunch)
+    never clobber the same workspace. The id is filesystem-safe (a single path
+    segment) by construction.
+    """
+    stamp = datetime.datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
+    return CycleId(f"{prefix}-{stamp}-{uuid.uuid4().hex[:8]}")
+
+
+def _seed_gap_candidate(seed_query: str) -> GapCandidate:
+    """Build the cycle's seed GapCandidate from the operator's discovery seed.
+
+    This is the cycle SEED, not a fabricated finding: G0's dispatcher runs the real
+    spec-007 literature discovery around ``seed_query`` (mining gap candidates from
+    OpenAlex), and G1 mints the HypothesisSpec. The seed only carries the query and a
+    neutral gap type so the pipeline has a starting artifact; the confidence is
+    deliberately low (it is unmined). Its provenance hash is content-addressed.
+    """
+    gap = GapCandidate(
+        artifact_type="GapCandidate",
+        created_at=datetime.datetime.now(UTC),
+        provenance_hash="0" * 64,
+        parent_hashes=(),
+        gap_type=GapType.STRUCTURAL_HOLE,
+        rationale=f"Operator-seeded discovery for: {seed_query}",
+        source_papers=(),
+        confidence=0.1,
+        seed_query=seed_query,
+    )
+    return gap.model_copy(update={"provenance_hash": gap.compute_hash()})
+
+
+def _cycle_budget(hypothesis_id: HypothesisId) -> Budget:
+    """Construct the per-cycle Budget envelope keyed by the hypothesis fingerprint.
+
+    Infrastructure config: caps come from the FACTORY_CYCLE_* env vars (deployment
+    knows the acceptable per-hypothesis spend) and fall back to the in-code defaults.
+    The StateMachine's dispatchers read these caps; the live council/genver runs are
+    additionally bounded by the program-wide BudgetTracker (config/budget.yaml).
+    """
+    budget = Budget(
+        artifact_type="Budget",
+        created_at=datetime.datetime.now(UTC),
+        provenance_hash="0" * 64,
+        parent_hashes=(),
+        hypothesis_id=hypothesis_id,
+        dollar_cap=_env_float("FACTORY_CYCLE_DOLLAR_CAP_USD", _DEFAULT_CYCLE_DOLLAR_CAP_USD),
+        wall_clock_cap_seconds=_env_float(
+            "FACTORY_CYCLE_WALL_CLOCK_SECONDS", _DEFAULT_CYCLE_WALL_CLOCK_SECONDS
+        ),
+        token_cap=_env_int("FACTORY_CYCLE_TOKEN_CAP", _DEFAULT_CYCLE_TOKEN_CAP),
+        iteration_cap=_env_int("FACTORY_CYCLE_ITERATION_CAP", _DEFAULT_CYCLE_ITERATION_CAP),
+    )
+    return budget.model_copy(update={"provenance_hash": budget.compute_hash()})
+
+
+def _cycle_domain_scope() -> DomainScope:
+    """The cycle's DomainScope (allowed domains/simulators) for the selector gates.
+
+    Live G1.5/G2.5 read this to bound simulator choice. Allowed simulator ids are
+    left empty so the selector considers every onboarded catalog entry; the C5
+    scheduler is the only thing that mutates scope (spec §5.5).
+    """
+    scope = DomainScope(
+        artifact_type="DomainScope",
+        created_at=datetime.datetime.now(UTC),
+        provenance_hash="0" * 64,
+        parent_hashes=(),
+        allowed_domains=_DEFAULT_ALLOWED_DOMAINS,
+        allowed_simulator_ids=(),
+        expansion_criteria=(),
+    )
+    return scope.model_copy(update={"provenance_hash": scope.compute_hash()})
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryBounds:
+    """Bounded OpenAlex discovery knobs threaded into the G0 dispatcher.
+
+    The operator's deployment caps how far/wide G0 traverses OpenAlex (it costs real
+    API budget). These are forwarded verbatim into ``LiveGateDeps.literature_request_overrides``
+    so the G0 literature body honors them; defaults mirror the spec-007 request defaults.
+    """
+
+    max_depth: int = 2
+    branch_factor: int = 10
+    max_nodes: int = 500
+    max_pages: int = 5
+    wall_clock_seconds: float = 120.0
+    promote_top_k: int = 3
+
+
+def _live_gate_deps(
+    *,
+    lineup_path: Path,
+    budget_tracker: BudgetTracker,
+    discovery: DiscoveryBounds,
+) -> LiveGateDeps:
+    """Assemble the cross-cycle collaborators the live gate dispatchers close over.
+
+    The W2-B injection contract (state_machine.gates.LiveGateDeps): council + selector
+    factories (built per-cycle against the cycle's session dir / the shared catalog), a
+    shared BudgetTracker + per-session cost cap, the genver client, and the bounded
+    discovery overrides for G0. ``genver_client`` is left None so genver runs against
+    the real DecisionClient it builds internally; in live mode genver NEVER goes mock.
+    Budget CAP breaches inside any dispatcher propagate uncaught and the StateMachine
+    routes them to terminate_intractable.
+    """
+    runs_dir = runs_root()
+
+    def council_factory(session_dir: Path) -> Council:
+        return Council(lineup=load_lineup(lineup_path), session_dir=session_dir, mock_mode=False)
+
+    def selector_factory() -> Selector:
+        catalog = Catalog(
+            registry_path=runs_dir / "catalog" / "registry.sqlite",
+            manifest_root=runs_dir / "catalog" / "manifests",
+            license_db_path=Path("factory/catalog/data"),
+            mock_mode=False,
+        )
+        return Selector(catalog=catalog)
+
+    overrides: dict[str, int | float] = {
+        "max_depth": discovery.max_depth,
+        "branch_factor": discovery.branch_factor,
+        "max_nodes": discovery.max_nodes,
+        "max_pages": discovery.max_pages,
+        "wall_clock_seconds": discovery.wall_clock_seconds,
+        "promote_top_k": discovery.promote_top_k,
+    }
+    return LiveGateDeps(
+        council_factory=council_factory,
+        selector_factory=selector_factory,
+        budget_tracker=budget_tracker,
+        cost_cap_usd=_council_cost_cap_usd(),
+        genver_client=None,
+        genver_mock_mode=False,
+        literature_request_overrides=overrides,
+    )
+
+
+def _build_c5_council_runner(
+    lineup_path: Path, budget_tracker: BudgetTracker
+) -> C5CouncilRunner:
+    """A C5 program-direction council runner for the C5Scheduler (spec §5.5).
+
+    Mirrors the StateMachine dispatch seam: the scheduler hands a C5Context (ledger
+    high-surprise audit + parsed strategy summaries + current scope) and this builds
+    the context document and calls ``Council.deliberate(C5, ...)``. Spend is bounded
+    by the same BudgetTracker + cost cap as the per-gate councils.
+    """
+
+    def run(context: C5Context) -> CouncilVerdict:
+        council = Council(
+            lineup=load_lineup(lineup_path),
+            session_dir=runs_root() / "_c5" / "councils",
+            mock_mode=False,
+        )
+        question = (
+            "Program direction: given the high-surprise ledger entries "
+            f"({len(context.high_surprise)} audited) and current domain scope "
+            f"{context.domain_scope.allowed_domains}, should the scope expand?"
+        )
+        return council.deliberate(
+            council_id=CouncilId.C5_PROGRAM_DIRECTION,
+            question=question,
+            context={"high_surprise_count": str(len(context.high_surprise))},
+            budget_tracker=budget_tracker,
+            cost_cap_usd=_council_cost_cap_usd(),
+        )
+
+    return run
+
+
+def run_live_cycle(
+    seed_query: str,
+    cycle_id: CycleId,
+    *,
+    discovery: DiscoveryBounds | None = None,
+) -> EvidenceLedgerEntry:
+    """Drive ONE real research cycle through the spec-003 StateMachine.
+
+    Builds the cycle's seed GapCandidate (from ``seed_query``), per-cycle Ledger +
+    Budget + DomainScope, and the live dispatchers (via build_live_dispatchers over
+    the LiveGateDeps collaborators, with the bounded ``discovery`` knobs forwarded to
+    G0), then calls ``StateMachine.run_cycle(gap)``. The state machine owns G0→G6
+    sequencing, dispatch under per-gate timeouts, artifact persistence, and terminal
+    routing; this only wires the per-cycle inputs and returns the terminal
+    EvidenceLedgerEntry. No gate logic lives here.
+    """
+    logger.info("run_live_cycle(seed_query=%r, cycle_id=%s)", seed_query, cycle_id)
+    runs_dir = runs_root()
+    run_dir = runs_dir / str(cycle_id)
+    lineup_path = _council_lineup_path()
+
+    gap = _seed_gap_candidate(seed_query)
+    hypothesis_id = gap_hypothesis_fingerprint(gap)
+    budget = _cycle_budget(hypothesis_id)
+    domain_scope = _cycle_domain_scope()
+
+    # One shared BudgetTracker per cycle: it reserves headroom before every LLM call
+    # (W1-B) and is keyed per hypothesis (W1-C #2); its hard CAP errors propagate
+    # uncaught so the StateMachine routes them to terminate_intractable.
+    budget_tracker = BudgetTracker()
+    ledger = Ledger(db_path=runs_dir / "ledger.db", cycle_id=cycle_id, artifact_root=runs_dir)
+    dispatchers = build_live_dispatchers(
+        _live_gate_deps(
+            lineup_path=lineup_path,
+            budget_tracker=budget_tracker,
+            discovery=discovery if discovery is not None else DiscoveryBounds(),
+        )
+    )
+    machine = StateMachine(
+        cycle_id, domain_scope, budget, run_dir, ledger, dispatchers=dispatchers
+    )
+    return machine.run_cycle(gap)
+
+
+def run_mock_cycle(cycle_id: CycleId, *, seed_query: str = "mock seed") -> EvidenceLedgerEntry:
+    """Drive ONE cycle through the StateMachine in mock mode (no network, no LLM).
+
+    Identical wiring to ``run_live_cycle`` minus the live collaborators: the
+    StateMachine builds its mock dispatchers from ``mock_outcomes.yaml`` (W2-C), the
+    ledger uses an in-memory db, and the cycle writes the same on-disk layout
+    (MANIFEST.json / cycle.jsonl / artifacts) the read projections consume. Mock
+    cycles land under the isolated mock workspace, never the real runs/ tree.
+    """
+    logger.info("run_mock_cycle(cycle_id=%s)", cycle_id)
+    runs_dir = mutation_runs_dir(mock_mode=True)
+    run_dir = runs_dir / str(cycle_id)
+    gap = _seed_gap_candidate(seed_query)
+    hypothesis_id = gap_hypothesis_fingerprint(gap)
+    budget = _cycle_budget(hypothesis_id)
+    domain_scope = _cycle_domain_scope()
+    ledger = Ledger(
+        db_path=runs_dir / "ledger.db",
+        cycle_id=cycle_id,
+        artifact_root=runs_dir,
+        mock_mode=True,
+    )
+    machine = StateMachine(cycle_id, domain_scope, budget, run_dir, ledger, mock_mode=True)
+    return machine.run_cycle(gap)
+
+
+def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
+    """Build the C5 program-direction scheduler the operator ticks between cycles.
+
+    In live mode the scheduler gets a council runner that calls Council.deliberate(C5);
+    in mock mode the runner is omitted so ``tick()`` is a cadence-advancing no-op (the
+    same seam the StateMachine uses — no live LLM call originates in mock/test). Reads
+    the live ledger + a fresh default DomainScope; archive unavailability degrades to
+    ledger-only signals (spec §6).
+    """
+    runs_dir = mutation_runs_dir(mock_mode=mock_mode)
+    ledger = Ledger(
+        db_path=runs_dir / "ledger.db",
+        artifact_root=runs_dir,
+        mock_mode=mock_mode,
+    )
+    runner: C5CouncilRunner | None = None
+    if not mock_mode:
+        runner = _build_c5_council_runner(_council_lineup_path(), BudgetTracker())
+    return C5Scheduler(
+        _C5_CADENCE, ledger, _cycle_domain_scope(), council_runner=runner
+    )
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a positive float env override, else the default (loud on bad values)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning("Ignoring non-numeric %s=%r; using default %s", name, raw, default)
+        return default
+    if value <= 0.0:
+        logger.warning("Ignoring non-positive %s=%r; using default %s", name, raw, default)
+        return default
+    return value
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read a positive int env override, else the default (loud on bad values)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("Ignoring non-integer %s=%r; using default %s", name, raw, default)
+        return default
+    if value <= 0:
+        logger.warning("Ignoring non-positive %s=%r; using default %s", name, raw, default)
+        return default
+    return value
+
+
+# --------------------------------------------------------------------------
+# Live API Query Engine
+# --------------------------------------------------------------------------
+
+def get_live_mission_control() -> MissionControlResponse:
+    """Screen 1: Live Mission Control status, projected from the runs workspace."""
+    logger.info("get_live_mission_control() called")
+    runs_dir = Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+
+    active_cycles: list[ActiveCycleInfo] = []
+    cycle_hypotheses: dict[str, str] = {}
+    current_cycle_id: str | None = None
+    current_hypothesis_id: str | None = None
+    elapsed_seconds = 0.0
+
+    for cycle_dir in _iter_cycle_dirs(runs_dir):
+        log_file = cycle_dir / "cycle.jsonl"
+        if not log_file.exists():
+            continue
+        c_id, log_h_id, cur_gate, elapsed, _cost, states = _parse_cycle_log(
+            log_file, cycle_dir.name
+        )
+        # The hypothesis id now lives on the cycle's typed artifacts (verified read),
+        # not in cycle.jsonl payloads; fall back to any legacy log-embedded id.
+        h_id = _load_cycle_hypothesis_id(cycle_dir) or log_h_id
+        cycle_hypotheses[c_id] = h_id or ""
+        if _cycle_is_active(log_file):
+            active_cycles.append(
+                ActiveCycleInfo(
+                    cycle_id=c_id,
+                    hypothesis_id=h_id or "H-LIVE",
+                    title=f"Live research run for {h_id}" if h_id else f"Live research run {c_id}",
+                    current_gate=cur_gate or "G0 — Domain",
+                    elapsed_seconds=elapsed,
+                    cost_usd=0.0,  # backfilled below from real council spend
+                    gate_states=tuple(states),
+                )
+            )
+            current_cycle_id = c_id
+            current_hypothesis_id = h_id
+            elapsed_seconds = elapsed
+
+    # Real spend comes from the council session logs (LLM cost), not cycle.jsonl.
+    today = datetime.datetime.now(UTC).date()
+    today_cost_usd = 0.0
+    per_cycle_cost: dict[str, float] = defaultdict(float)
+    verdicts = _scan_council_sessions(runs_dir)
+    for verdict, cycle_id in verdicts:
+        per_cycle_cost[cycle_id] += verdict.total_cost_usd
+        if verdict.created_at.date() == today:
+            today_cost_usd += verdict.total_cost_usd
+
+    active_cycles = [
+        cycle.model_copy(update={"cost_usd": per_cycle_cost.get(cycle.cycle_id, 0.0)})
+        for cycle in active_cycles
+    ]
+
+    recent_verdicts = [
+        RecentVerdictInfo(
+            timestamp=verdict.created_at,
+            hypothesis_id=cycle_hypotheses.get(cycle_id) or cycle_id,
+            gate_name=verdict.council_id.value,
+            outcome=verdict.chairman_decision,
+            snippet=verdict.majority_view[:160],
+            session_id=verdict.session_id,
+            cycle_id=cycle_id,
+        )
+        for verdict, cycle_id in verdicts[:10]
+    ]
+
+    daily_cap_usd = 100.0
+    remaining_budget_usd = max(0.0, daily_cap_usd - today_cost_usd)
+
+    control = _latest_control_event(runs_dir)
+    if control is not None and control.event_type == "pause":
+        factory_state: Literal["running", "paused", "human-gated", "idle"] = "paused"
+    elif active_cycles:
+        factory_state = "running"
+    else:
+        factory_state = "idle"
+
+    return MissionControlResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        factory_state=factory_state,
+        current_cycle_id=current_cycle_id,
+        current_hypothesis_id=current_hypothesis_id,
+        elapsed_seconds=elapsed_seconds,
+        today_cost_usd=today_cost_usd,
+        daily_cap_usd=daily_cap_usd,
+        remaining_budget_usd=remaining_budget_usd,
+        active_cycles=tuple(active_cycles),
+        recent_verdicts=tuple(recent_verdicts),
+    )
+
+
+def get_live_cycle_detail(cycle_id: str) -> CycleDetailResponse:
+    """Screen 4/5: Live cycle details, logs, and artifacts."""
+    logger.info("get_live_cycle_detail(cycle_id=%s) called", cycle_id)
+    cycle_id = safe_path_segment(cycle_id, kind="cycle_id")
+    runs_dir = runs_root()
+    cycle_dir = runs_dir / cycle_id
+
+    logs = ""
+    status = "completed"
+    elapsed = 0.0
+    cost = 0.0
+    hypothesis_id = "H-LIVE"
+    artifacts = {}
+
+    log_file = cycle_dir / "cycle.jsonl"
+    if log_file.exists():
+        logs = _tail_log(log_file, _MAX_CYCLE_LOG_LINES)
+        c_id, log_h_id, cur_gate, elapsed, cost, states = _parse_cycle_log(log_file, cycle_id)
+        resolved = _load_cycle_hypothesis_id(cycle_dir) or log_h_id
+        if resolved:
+            hypothesis_id = resolved
+        if "running" in states:
+            status = "running"
+
+    # List the cycle's content-addressed artifacts (hash->sha digest of the file).
+    art_dir = cycle_dir / "artifacts"
+    for item in _cycle_artifact_paths(art_dir):
+        artifacts[item.name] = "sha256:" + hashlib_file(item)
+
+    return CycleDetailResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        cycle_id=cycle_id,
+        hypothesis_id=hypothesis_id,
+        status=status,
+        elapsed_seconds=elapsed,
+        cost_usd=cost,
+        logs=logs,
+        artifacts=artifacts,
+    )
+
+
+def get_live_cycle_execution(cycle_id: str) -> CycleExecutionResponse:
+    """Screen: G3 surrogate probe + G4 validation portfolio artifacts for a cycle."""
+    logger.info("get_live_cycle_execution(cycle_id=%s) called", cycle_id)
+    cycle_id = safe_path_segment(cycle_id, kind="cycle_id")
+    runs_dir = runs_root()
+    art_dir = runs_dir / cycle_id / "artifacts"
+
+    validation: ValidationResult | None = None
+    probe: SurrogateProbeResult | None = None
+    for item in _cycle_artifact_paths(art_dir):
+        declared = _artifact_type_of(item)
+        # Verify-on-read (W2-F integrity boundary): the UI never serves unverified
+        # bytes — a tampered ValidationResult/SurrogateProbeResult raises loudly.
+        if declared == "ValidationResult":
+            validation = load_artifact_verified(item, ValidationResult)
+        elif declared == "SurrogateProbeResult":
+            probe = load_artifact_verified(item, SurrogateProbeResult)
+
+    return CycleExecutionResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        cycle_id=cycle_id,
+        surrogate_probe=probe,
+        validation=validation,
+    )
+
+
+def get_live_gate_pipeline(cycle_id: str) -> GatePipelineResponse:
+    """Screen 2: Live gate pipeline sequence execution status."""
+    logger.info("get_live_gate_pipeline(cycle_id=%s) called", cycle_id)
+    cycle_id = safe_path_segment(cycle_id, kind="cycle_id")
+    runs_dir = runs_root()
+    log_file = runs_dir / cycle_id / "cycle.jsonl"
+
+    gates = [
+        {"name": "G0 — Domain", "status": "pending", "duration": 0.0},
+        {"name": "G1 — Falsifiability", "status": "pending", "duration": 0.0},
+        {"name": "G1.5 — Simulability", "status": "pending", "duration": 0.0},
+        {"name": "G2 — Worthiness", "status": "pending", "duration": 0.0},
+        {"name": "G2.5 — Tractability", "status": "pending", "duration": 0.0},
+        {"name": "G3 — Surrogate", "status": "pending", "duration": 0.0},
+        {"name": "G4 — Validation", "status": "pending", "duration": 0.0},
+        {"name": "G5 — Interpretation", "status": "pending", "duration": 0.0},
+        {"name": "G6 — Human", "status": "pending", "duration": 0.0},
+    ]
+
+    if log_file.exists():
+        c_id, h_id, cur_gate, elapsed, cost, states = _parse_cycle_log(log_file, cycle_id)
+        # Apply gate statuses derived from logs
+        for idx, state in enumerate(states[:len(gates)]):
+            gates[idx]["status"] = state
+            if state != "pending":
+                gates[idx]["duration"] = 30.0  # mock/derived average gate duration
+
+    return GatePipelineResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        cycle_id=cycle_id,
+        gates=tuple(gates),
+    )
+
+
+def get_live_verdict(session_id: str) -> VerdictDetailResponse:
+    """Screen 3: Live council deliberation details."""
+    logger.info("get_live_verdict(session_id=%s) called", session_id)
+    session_id = safe_path_segment(session_id, kind="session_id")
+    runs_dir = runs_root()
+
+    # The frontend may pass the bare id or the full "session_<id>" file stem.
+    candidates = {session_id, f"session_{session_id}"}
+    for verdict, _cycle_id in _scan_council_sessions(runs_dir):
+        if verdict.session_id in candidates:
+            return VerdictDetailResponse(
+                stale=False,
+                served_at=datetime.datetime.now(UTC),
+                verdict=verdict,
+            )
+
+    for verdict in _scan_verdict_artifacts(runs_dir):
+        if verdict.session_id in candidates:
+            return VerdictDetailResponse(
+                stale=False,
+                served_at=datetime.datetime.now(UTC),
+                verdict=verdict,
+            )
+
+    raise ValueError(
+        f"Verdict session {session_id} not found in live council sessions or artifacts"
+    )
+
+
+def get_live_catalog() -> CatalogListResponse:
+    """Screen 6: Live simulator catalog list."""
+    logger.info("get_live_catalog() called")
+    runs_dir = Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+    catalog = Catalog(
+        registry_path=runs_dir / "catalog" / "registry.sqlite",
+        manifest_root=runs_dir / "catalog" / "manifests",
+        license_db_path=Path("factory/catalog/data"),
+        mock_mode=False,
+    )
+    entries = catalog.list_entries(EntryStatus.ACTIVE)
+    return CatalogListResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        simulators=tuple(e.simulator_id for e in entries),
+    )
+
+
+def get_live_catalog_detail(simulator_id: str) -> CatalogDetailResponse:
+    """Screen 6: Live detailed simulator specifications."""
+    logger.info("get_live_catalog_detail(simulator_id=%s) called", simulator_id)
+    runs_dir = Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+    catalog = Catalog(
+        registry_path=runs_dir / "catalog" / "registry.sqlite",
+        manifest_root=runs_dir / "catalog" / "manifests",
+        license_db_path=Path("factory/catalog/data"),
+        mock_mode=False,
+    )
+    entry = catalog.get(simulator_id)
+    manifest = load_manifest(entry)
+    return CatalogDetailResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        simulator_id=entry.simulator_id,
+        version=manifest.schema_version,
+        license=manifest.license,
+        maintenance_status="active",
+        capabilities=manifest.capabilities.computed_observables,
+        container_sha=entry.image_sha,
+        dependencies={n.name: n.version for n in manifest.dependency_graph.nodes},
+    )
+
+
+def get_live_ledger_search() -> LedgerSearchResponse:
+    """Screen 7: Live evidence ledger search browser."""
+    logger.info("get_live_ledger_search() called")
+    runs_dir = Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+    ledger_db = runs_dir / "ledger.db"
+
+    # Auto-initialize SQLite database connection via Ledger if missing
+    ledger = Ledger(db_path=ledger_db, artifact_root=runs_dir)
+    entries = ledger.query(LedgerQuery(limit=100))
+    return LedgerSearchResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        results=tuple(entries),
+        total_count=len(entries),
+    )
+
+
+def get_live_ledger_detail(entry_id: str) -> LedgerDetailResponse:
+    """Screen 7: Live detailed evidence ledger row."""
+    logger.info("get_live_ledger_detail(entry_id=%s) called", entry_id)
+    entry_id = safe_path_segment(entry_id, kind="entry_id")
+    runs_dir = runs_root()
+    ledger = Ledger(db_path=runs_dir / "ledger.db", artifact_root=runs_dir)
+
+    try:
+        entry = ledger.get_by_hash(entry_id)
+    except Exception as exc:
+        # Fallback query by hypothesis ID
+        entries = ledger.get_by_id(HypothesisId(entry_id))
+        if entries:
+            entry = entries[0]
+        else:
+            raise ValueError(f"Ledger entry {entry_id} not found") from exc
+
+    return LedgerDetailResponse(stale=False, served_at=datetime.datetime.now(UTC), entry=entry)
+
+
+def get_live_report(report_id: str) -> ReportDetailResponse:
+    """Screen 8: Live auto-generated research paper report.
+
+    A RunReport is content-addressed: its filename stem IS its provenance hash, so a
+    report id resolves to ``<cycle>/artifacts/<report_id>.json`` directly. The match
+    is confirmed via ``load_artifact_verified`` (verify-on-read) so a tampered report
+    is never served to the UI.
+    """
+    logger.info("get_live_report(report_id=%s) called", report_id)
+    report_id = safe_path_segment(report_id, kind="report_id")
+    runs_dir = runs_root()
+
+    for cycle_dir in _iter_cycle_dirs(runs_dir):
+        for item in _cycle_artifact_paths(cycle_dir / "artifacts"):
+            if item.stem != report_id or _artifact_type_of(item) != "RunReport":
+                continue
+            report = load_artifact_verified(item, RunReport)
+            return ReportDetailResponse(
+                stale=False,
+                served_at=datetime.datetime.now(UTC),
+                report=report,
+            )
+
+    raise ValueError(f"Report {report_id} not found in live artifacts")
+
+
+def get_live_approval_queue() -> G6QueueResponse:
+    """Screen 9: Live queue of preprints awaiting G6 human gate clearance.
+
+    Lists every persisted, not-yet-approved RunReport across all cycles. Each report
+    is loaded through ``load_artifact_verified`` (the W2-F integrity boundary) so a
+    tampered preprint cannot reach the human approval queue.
+    """
+    logger.info("get_live_approval_queue() called")
+    runs_dir = runs_root()
+    pending: list[RunReport] = []
+
+    for cycle_dir in _iter_cycle_dirs(runs_dir):
+        for item in _cycle_artifact_paths(cycle_dir / "artifacts"):
+            if _artifact_type_of(item) != "RunReport":
+                continue
+            report = load_artifact_verified(item, RunReport)
+            if not report.g6_approved:
+                pending.append(report)
+
+    return G6QueueResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        pending_reports=tuple(pending),
+    )
+
+
+def get_live_settings() -> SettingsResponse:
+    """Screen 11: Live configuration settings."""
+    logger.info("get_live_settings() called")
+    lineup = load_lineup(_council_lineup_path())
+
+    active_lineup = [
+        {"model_id": model_id, "persona": persona.value, "enabled": True}
+        for model_id, persona in lineup.persona_assignment.items()
+    ]
+
+    # Real spend: aggregate over every council deliberation; daily over today (UTC).
+    runs_dir = Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+    today = datetime.datetime.now(UTC).date()
+    aggregate_burn = 0.0
+    daily_burn = 0.0
+    for verdict, _cycle_id in _scan_council_sessions(runs_dir):
+        aggregate_burn += verdict.total_cost_usd
+        if verdict.created_at.date() == today:
+            daily_burn += verdict.total_cost_usd
+
+    return SettingsResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        budgets={
+            "aggregate_cap_usd": 500.0,
+            "aggregate_burn_usd": round(aggregate_burn, 6),
+            "daily_cap_usd": 100.0,
+            "daily_burn_usd": round(daily_burn, 6),
+            "per_hypothesis_cap_usd": 100.0,
+        },
+        rate_limits={"tokens_per_minute": 80000, "requests_per_minute": 200},
+        active_lineup=tuple(active_lineup),
+    )
+
+
+def get_live_telemetry() -> TelemetryResponse:
+    """Live aggregates over the runs workspace for the Mission Control monitors."""
+    logger.info("get_live_telemetry() called")
+    runs_dir = Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+
+    hypotheses: set[str] = set()
+    cycles_total = 0
+    gate_pass: dict[str, int] = defaultdict(int)
+    gate_fail: dict[str, int] = defaultdict(int)
+
+    for cycle_dir in _iter_cycle_dirs(runs_dir):
+        log_file = cycle_dir / "cycle.jsonl"
+        if not log_file.exists():
+            continue
+        cycles_total += 1
+        with open(log_file, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                payload = rec.get("payload", {})
+                hid = payload.get("hypothesis_id")
+                if hid:
+                    hypotheses.add(str(hid))
+                if rec.get("event") == "factory.state_machine.gate_exit":
+                    gate = payload.get("gate")
+                    if gate:
+                        if payload.get("outcome") in ("pass", "passed", "qualified"):
+                            gate_pass[gate] += 1
+                        else:
+                            gate_fail[gate] += 1
+
+    gate_order = ["G0", "G1", "G1.5", "G2", "G2.5", "G3", "G4", "G5", "G6"]
+    seen = set(gate_pass) | set(gate_fail)
+    ordered_gates = [g for g in gate_order if g in seen] + sorted(seen - set(gate_order))
+    gate_outcomes = tuple(
+        GateOutcomeCount(gate=g, passed=gate_pass.get(g, 0), failed=gate_fail.get(g, 0))
+        for g in ordered_gates
+    )
+
+    cost_by_day: dict[str, float] = defaultdict(float)
+    total_cost = 0.0
+    deliberations = 0
+    with_dissent = 0
+    for verdict, _cycle_id in _scan_council_sessions(runs_dir):
+        deliberations += 1
+        total_cost += verdict.total_cost_usd
+        cost_by_day[verdict.created_at.date().isoformat()] += verdict.total_cost_usd
+        if verdict.preserved_dissents:
+            with_dissent += 1
+
+    dissent_rate = (with_dissent / deliberations) if deliberations else 0.0
+    cost_series = tuple(
+        DailyCost(date=day, cost_usd=round(amount, 6))
+        for day, amount in sorted(cost_by_day.items())
+    )
+
+    return TelemetryResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        hypotheses_total=len(hypotheses),
+        cycles_total=cycles_total,
+        total_cost_usd=round(total_cost, 6),
+        gate_outcomes=gate_outcomes,
+        cost_by_day=cost_series,
+        council_deliberations=deliberations,
+        council_dissent_rate=round(dissent_rate, 4),
+    )
+
+
+def get_live_provenance() -> ProvenanceResponse:
+    """Real build/runtime identity: git commit/branch plus live-activity flag."""
+    logger.info("get_live_provenance() called")
+    runs_dir = Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+    short, full, branch = _git_identity()
+    running = any(_cycle_is_active(cd / "cycle.jsonl") for cd in _iter_cycle_dirs(runs_dir))
+    return ProvenanceResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        git_commit=short,
+        git_commit_full=full,
+        git_branch=branch,
+        factory_running=running,
+    )
+
+
+def _check_config_ready() -> ReadinessCheck:
+    """Readiness probe: the bundled config tree resolves and the lineup is loadable.
+
+    A probe, not an integrity boundary — a resolution/load failure is reported as
+    ``ok=False`` with a short, client-safe reason rather than raised, so the
+    orchestrator sees "not ready" instead of a 500.
+    """
+    try:
+        config_dir = config_file().parent
+        if not config_dir.is_dir():
+            return ReadinessCheck(name="config", ok=False, detail="config dir missing")
+        load_lineup(_council_lineup_path())
+    except ConfigDirNotFound:
+        return ReadinessCheck(name="config", ok=False, detail="config dir not resolvable")
+    except Exception:  # noqa: BLE001 — a probe reports failure, never crashes the endpoint
+        return ReadinessCheck(name="config", ok=False, detail="council lineup not loadable")
+    return ReadinessCheck(name="config", ok=True, detail="config resolved")
+
+
+def _check_runs_dir_ready(runs_dir: Path) -> ReadinessCheck:
+    """Readiness probe: the runs/ workspace root exists and is writable.
+
+    Writability is proven by creating and removing a probe file (a stat alone does
+    not prove the mount is writable). Reported as ``ok=False`` on any failure.
+    """
+    try:
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        probe = runs_dir / f".readiness-{uuid.uuid4().hex}.tmp"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError:
+        return ReadinessCheck(name="runs_dir", ok=False, detail="runs dir not writable")
+    return ReadinessCheck(name="runs_dir", ok=True, detail="runs dir writable")
+
+
+def _check_ledger_ready(runs_dir: Path) -> ReadinessCheck:
+    """Readiness probe: the evidence ledger is reachable (connect + cheap query).
+
+    Opening the Ledger initializes/validates the SQLite schema; a bounded query
+    confirms it is queryable. Reported as ``ok=False`` on any failure.
+    """
+    try:
+        ledger = Ledger(db_path=runs_dir / "ledger.db", artifact_root=runs_dir)
+        ledger.query(LedgerQuery(limit=1))
+    except Exception:  # noqa: BLE001 — a probe reports failure, never crashes the endpoint
+        return ReadinessCheck(name="ledger", ok=False, detail="ledger not reachable")
+    return ReadinessCheck(name="ledger", ok=True, detail="ledger reachable")
+
+
+def check_readiness() -> tuple[ReadinessCheck, ...]:
+    """Run every readiness dependency probe and return their results.
+
+    Backs ``GET /api/ready``: config resolves + loads, the runs/ workspace is
+    writable, and the ledger is reachable. Each probe is self-contained and
+    failure-tolerant (reports ``ok=False`` rather than raising) so the endpoint can
+    map the aggregate to 200/503 without leaking a stack trace.
+    """
+    runs_dir = runs_root()
+    return (
+        _check_config_ready(),
+        _check_runs_dir_ready(runs_dir),
+        _check_ledger_ready(runs_dir),
+    )
+
+
+def _atomic_write_event(events_dir: Path, event: FactoryControlEvent) -> str:
+    """Persist a control event durably and return its opaque id (filename stem).
+
+    The event is written to a temp file in the same directory, fsynced, then
+    atomically renamed into place, so a reader never observes a half-written event
+    and a crash mid-write leaves no torn file. The returned id is the stem only —
+    never a server-absolute path, which must not cross the trust boundary.
+    """
+    events_dir.mkdir(parents=True, exist_ok=True)
+    event_id = event.invoked_at.strftime("%Y%m%dT%H%M%S_%f")
+    final_path = events_dir / f"{event_id}.json"
+    tmp_path = events_dir / f".{event_id}.json.tmp"
+    payload = event.model_dump_json(indent=2)
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, final_path)
+    return event_id
+
+
+def write_control_event(
+    *, action: Literal["pause", "resume"], operator: str, mock_mode: bool
+) -> ControlActionResponse:
+    """Append a FactoryControlEvent to <runs>/_control/events and report the new state.
+
+    Phase A mutations are append-only events that the state machine consumes; this
+    writer does not transition gates itself (spec 015 §5.1, §1). In mock mode the
+    event is written into the isolated mock workspace, never the real runs/ tree.
+    """
+    logger.info("write_control_event(action=%s, operator=%s, mock=%s)", action, operator, mock_mode)
+    runs_dir = mutation_runs_dir(mock_mode=mock_mode)
+    events_dir = runs_dir / "_control" / "events"
+
+    now = datetime.datetime.now(UTC)
+    event = FactoryControlEvent(
+        artifact_type="FactoryControlEvent",
+        created_at=now,
+        provenance_hash="0" * 64,
+        parent_hashes=(),
+        event_type=action,
+        target_id=None,
+        reason=None,
+        operator=operator,
+        invoked_at=now,
+    )
+    event = event.model_copy(update={"provenance_hash": event.compute_hash()})
+    event_id = _atomic_write_event(events_dir, event)
+
+    if action == "pause":
+        state: Literal["running", "paused", "human-gated", "idle"] = "paused"
+    else:
+        running = any(_cycle_is_active(cd / "cycle.jsonl") for cd in _iter_cycle_dirs(runs_dir))
+        state = "running" if running else "idle"
+
+    return ControlActionResponse(
+        stale=False,
+        served_at=now,
+        action=action,
+        factory_state=state,
+        event_id=event_id,
+    )
+
+
+def resolve_cycle_for_report(report_hash: str, *, mock_mode: bool) -> str | None:
+    """Find the cycle id that owns a given RunReport provenance hash (RISK-8).
+
+    The G6 dispatcher (state_machine.gates) discovers the operator's decision by
+    matching ``FactoryControlEvent.target_id == cycle_id``, but the UI approves a
+    *report* (it knows the report hash, not the cycle id). This bridges the two:
+    a RunReport is content-addressed as ``<cycle>/artifacts/<report_hash>.json``, so
+    the owning cycle is the directory that contains it. The report is verified on
+    read so a tampered preprint cannot be approved by hash collision. Returns None
+    when no cycle holds that report (e.g. mock mode, or a stale/unknown hash).
+    """
+    runs_dir = mutation_runs_dir(mock_mode=mock_mode)
+    for cycle_dir in _iter_cycle_dirs(runs_dir):
+        candidate = cycle_dir / "artifacts" / f"{report_hash}.json"
+        if not candidate.is_file() or _artifact_type_of(candidate) != "RunReport":
+            continue
+        # Confirm integrity before binding a human decision to this cycle.
+        load_artifact_verified(candidate, RunReport)
+        return cycle_dir.name
+    return None
+
+
+def record_g6_decision(
+    *,
+    decision: Literal["approve", "reject"],
+    report_hash: str,
+    operator: str,
+    reason: str | None,
+    mock_mode: bool,
+) -> G6DecisionResponse:
+    """Durably persist a G6 human-gate approval/rejection as a FactoryControlEvent.
+
+    The decision is written atomically to <runs>/_control/events as an auditable
+    FactoryControlEvent (event_type approve/reject) that the StateMachine's G6
+    dispatcher consumes (RISK-8 / cross-module contract #5). The event's ``target_id``
+    is the OWNING CYCLE id (resolved from the report hash) — NOT the report hash —
+    because the G6 dispatcher matches ``target_id == cycle_id``; recording the report
+    hash there would leave the gate forever PARKED. The report hash is preserved in
+    the response (what the UI addressed) and folded into the audit ``reason``. When
+    the report's cycle cannot be resolved (e.g. an unknown hash, or mock mode where
+    no real cycle exists), the event still records against the report hash so the
+    decision is durable and auditable, but it will not satisfy the G6 dispatcher.
+    In mock mode it lands in the isolated mock workspace, never the real runs/ tree.
+    """
+    logger.info(
+        "record_g6_decision(decision=%s, report_hash=%s, operator=%s, mock=%s)",
+        decision,
+        report_hash,
+        operator,
+        mock_mode,
+    )
+    runs_dir = mutation_runs_dir(mock_mode=mock_mode)
+    events_dir = runs_dir / "_control" / "events"
+
+    cycle_id = resolve_cycle_for_report(report_hash, mock_mode=mock_mode)
+    # The discoverable key for the G6 dispatcher is the owning cycle id; fall back to
+    # the report hash only when no cycle owns the report (durable, but not gate-bound).
+    event_target = cycle_id if cycle_id is not None else report_hash
+    audit_reason = _g6_audit_reason(report_hash, reason)
+
+    now = datetime.datetime.now(UTC)
+    event = FactoryControlEvent(
+        artifact_type="FactoryControlEvent",
+        created_at=now,
+        provenance_hash="0" * 64,
+        parent_hashes=(),
+        event_type=decision,
+        target_id=event_target,
+        reason=audit_reason,
+        operator=operator,
+        invoked_at=now,
+    )
+    event = event.model_copy(update={"provenance_hash": event.compute_hash()})
+    event_id = _atomic_write_event(events_dir, event)
+
+    return G6DecisionResponse(
+        stale=False,
+        served_at=now,
+        decision=decision,
+        target_id=report_hash,
+        operator=operator,
+        recorded=True,
+        event_id=event_id,
+    )
+
+
+def _g6_audit_reason(report_hash: str, reason: str | None) -> str:
+    """Fold the report hash into the persisted decision reason for audit + traceback.
+
+    The event's ``target_id`` carries the cycle id (what the G6 dispatcher matches),
+    so the report hash is preserved here to keep the decision traceable back to the
+    exact preprint the operator acted on.
+    """
+    tag = f"report={report_hash}"
+    return f"{tag}; {reason}" if reason else tag
+
+
+def start_factory_run(
+    *, seed: str, cycles: int, max_cycles: int, mock_mode: bool
+) -> StartRunResponse:
+    """Launch a live research cycle by spawning `factory start --seed <seed>`.
+
+    The run executes out-of-process (it owns the live state machine for its
+    lifetime) and streams telemetry into runs/<cycle_id>, which the read endpoints
+    already project. The launcher mints the FIRST cycle's unique id (timestamp+uuid)
+    and passes it to the child via ``--cycle-id`` so launcher and child agree on the
+    workspace (no more colliding ``live-cycle-1``); the UI gets that real id back.
+
+    Concurrency is single-flight: the ProcessRegistry acquires an OS-level
+    exclusive lock before spawning (atomic acquire-or-fail, not a check-then-act
+    glob scan), so two concurrent ``POST /api/start`` requests cannot both launch
+    into one workspace — the loser is reported ``already_running``. The launched
+    PID is tracked so the server can reap it and terminate it on shutdown rather
+    than orphaning a budget-spending run.
+
+    Inputs are bounded by the caller: ``cycles`` in [1, ``max_cycles``] and a
+    capped ``seed`` length (the HTTP layer enforces both before this is reached).
+    In mock mode no subprocess is spawned and nothing is written to real runs/.
+    """
+    seed = seed.strip()
+    if not seed:
+        raise ValueError("A non-empty seed topic is required to launch a run.")
+    if cycles < 1:
+        raise ValueError("cycles must be at least 1.")
+    if cycles > max_cycles:
+        raise ValueError(f"cycles must not exceed {max_cycles}.")
+
+    now = datetime.datetime.now(UTC)
+
+    if mock_mode:
+        # Dev/test ergonomics: report a simulated launch without spawning a real
+        # budget-spending run or touching the real runs/ workspace.
+        return StartRunResponse(
+            stale=False,
+            served_at=now,
+            status="launched",
+            seed=seed,
+            cycles=cycles,
+            cycle_id=str(new_cycle_id("mock-cycle")),
+            detail="Mock mode: simulated launch; no live run spawned.",
+        )
+
+    runs_dir = runs_root()
+    registry = get_registry(runs_dir)
+    cycle_id = new_cycle_id()
+    cmd = build_run_command(seed=seed, cycles=cycles, cycle_id=str(cycle_id))
+
+    # Single-flight launch: the registry acquires an OS-level exclusive lock
+    # BEFORE spawning, so two concurrent POST /api/start requests cannot both
+    # launch into one workspace (the old _cycle_is_active glob scan was a TOCTOU
+    # race). The launched run's PID is tracked for reaping + shutdown termination.
+    try:
+        run = registry.launch(cycle_id=str(cycle_id), cmd=cmd)
+    except RunAlreadyActive as exc:
+        return StartRunResponse(
+            stale=False,
+            served_at=now,
+            status="already_running",
+            seed=seed,
+            cycles=cycles,
+            cycle_id=exc.active_cycle_id,
+            detail=(
+                f"A run is already active ({exc.active_cycle_id}); "
+                "stop it before launching another."
+            ),
+        )
+
+    return StartRunResponse(
+        stale=False,
+        served_at=now,
+        status="launched",
+        seed=seed,
+        cycles=cycles,
+        cycle_id=run.cycle_id,
+        detail=f"Launched factory start --seed {seed!r} (--cycles {cycles}).",
+    )
+
+
+# --------------------------------------------------------------------------
+# Private Query Helpers
+# --------------------------------------------------------------------------
+
+def _tail_log(log_file: Path, max_lines: int) -> str:
+    """Return at most the last ``max_lines`` lines of a cycle log as one string.
+
+    Bounds the response size and memory of the cycle-detail endpoint: a log that
+    grows without limit (or is crafted large) yields only its newest tail. When the
+    file is truncated a leading marker records how many older lines were dropped so
+    the client is not misled into thinking it has the whole log.
+    """
+    with open(log_file, encoding="utf-8") as f:
+        tail: deque[str] = deque(f, maxlen=max_lines)
+    body = "".join(tail)
+    if len(tail) == max_lines:
+        return f"[... truncated to last {max_lines} lines ...]\n{body}"
+    return body
+
+
+# The GateOutcome values (spec §3) that advance the pipeline. The StateMachine
+# writes the raw GateOutcome.value into each gate_exit event; for the UI a gate that
+# emitted one of these "moved on", everything else (fail/parked/intractable/
+# inconclusive) is a non-advancing terminal-ish outcome. ood_escalation also advances
+# (G3->G4 oracle-only) so it counts as passed for pipeline display. SSOT for the
+# reader so a new GateOutcome forces an explicit decision here.
+_ADVANCING_GATE_OUTCOMES: frozenset[str] = frozenset(
+    {"pass", "passed", "qualified", "ood_escalation"}
+)
+
+# Zero-padded full-hash artifact filenames are <hash>.json; the orchestrator-owned
+# index/ manifest files in artifacts/ are excluded from artifact scans.
+_ARTIFACTS_INDEX_FILENAME: str = "INDEX.json"
+
+
+def _cycle_artifact_paths(art_dir: Path) -> Iterator[Path]:
+    """Yield each content-addressed artifact file under a cycle's artifacts/ dir.
+
+    Skips the orchestrator-owned INDEX.json (a hash->type map, not an artifact). The
+    StateMachine writes one ``<full-hash>.json`` per artifact (W2-A §4); the operator
+    only reads these files.
+    """
+    if not art_dir.is_dir():
+        return
+    for item in sorted(art_dir.glob("*.json")):
+        if item.is_file() and item.name != _ARTIFACTS_INDEX_FILENAME:
+            yield item
+
+
+def _load_cycle_hypothesis_id(cycle_dir: Path) -> str | None:
+    """Resolve a cycle's hypothesis id from its persisted artifacts (verified read).
+
+    The StateMachine's cycle.jsonl no longer carries the hypothesis id in gate
+    payloads (it lives on the typed artifacts), so the reader resolves it from the
+    cycle's HypothesisSpec — falling back to the terminal EvidenceLedgerEntry, then
+    the GapCandidate fingerprint. Each artifact is loaded through
+    ``load_artifact_verified`` (the W2-F integrity boundary) so the UI never surfaces
+    a hypothesis id from tampered bytes. Returns None when the cycle has no artifact
+    that names a hypothesis yet (e.g. a G0-only run).
+    """
+    art_dir = cycle_dir / "artifacts"
+    by_type: dict[str, Path] = {}
+    for path in _cycle_artifact_paths(art_dir):
+        declared = _artifact_type_of(path)
+        if declared is not None and declared not in by_type:
+            by_type[declared] = path
+    if "HypothesisSpec" in by_type:
+        spec = load_artifact_verified(by_type["HypothesisSpec"], HypothesisSpec)
+        return str(spec.hypothesis_id)
+    if "EvidenceLedgerEntry" in by_type:
+        entry = load_artifact_verified(by_type["EvidenceLedgerEntry"], EvidenceLedgerEntry)
+        return str(entry.hypothesis_id)
+    if "GapCandidate" in by_type:
+        gap = load_artifact_verified(by_type["GapCandidate"], GapCandidate)
+        return str(gap_hypothesis_fingerprint(gap))
+    return None
+
+
+def _artifact_type_of(path: Path) -> str | None:
+    """Read the declared ``artifact_type`` of an artifact file without verifying it.
+
+    A cheap discriminator used only to route a file to the right typed
+    ``load_artifact_verified`` call; the subsequent verified load is the integrity
+    boundary. A torn/unreadable file is skipped (None), never fatal to a scan.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("skipping unreadable artifact %s: %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        return None
+    declared = data.get("artifact_type")
+    return str(declared) if isinstance(declared, str) else None
+
+
+def _parse_cycle_log(
+    log_file: Path,
+    cycle_id: str,
+) -> tuple[str, str | None, str | None, float, float, list[str]]:
+    """Parse a cycle's telemetry log into (id, hypothesis_id, current gate, ...).
+
+    Reads the StateMachine's cycle.jsonl (spec §4.3): gate_enter -> mark the gate
+    running; gate_exit -> mark it passed iff its raw GateOutcome advances the pipeline
+    (``_ADVANCING_GATE_OUTCOMES``), else failed. Cost is summed from any per-event
+    cost field. The hypothesis id is NOT in cycle.jsonl events (it lives on the typed
+    artifacts), so the live readers resolve it via ``_load_cycle_hypothesis_id``; this
+    parser only surfaces it if a legacy/foreign log still embeds it in a payload.
+    """
+    h_id = None
+    cur_gate = None
+    elapsed = 0.0
+    cost = 0.0
+    gate_states = ["pending"] * 9
+
+    # Index values mapping
+    gate_to_index = {
+        "G0": 0, "G1": 1, "G1.5": 2, "G2": 3, "G2.5": 4, "G3": 5, "G4": 6, "G5": 7, "G6": 8
+    }
+
+    start_ts = None
+    latest_ts = None
+
+    with open(log_file, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+                ts_str = rec.get("ts", "")
+                ts = datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                if start_ts is None:
+                    start_ts = ts
+                latest_ts = ts
+
+                event = rec.get("event", "")
+                payload = rec.get("payload", {})
+
+                # Extract cost
+                cost += float(payload.get("cost_usd") or payload.get("total_cost_usd") or 0.0)
+
+                # A legacy/foreign log may still embed the hypothesis id; honor it.
+                if "hypothesis_id" in payload:
+                    h_id = str(payload["hypothesis_id"])
+
+                # Parse gate execution states
+                if event == "factory.state_machine.gate_enter":
+                    gate = payload.get("gate")
+                    if gate in gate_to_index:
+                        gate_states[gate_to_index[gate]] = "running"
+                        cur_gate = f"{gate} — running"
+                elif event == "factory.state_machine.gate_exit":
+                    gate = payload.get("gate")
+                    outcome = payload.get("outcome", "passed")
+                    if gate in gate_to_index:
+                        gate_states[gate_to_index[gate]] = (
+                            "passed" if outcome in _ADVANCING_GATE_OUTCOMES else "failed"
+                        )
+
+            except Exception:
+                pass
+
+    if start_ts and latest_ts:
+        elapsed = (latest_ts - start_ts).total_seconds()
+
+    return cycle_id, h_id, cur_gate, elapsed, cost, gate_states
+
+
+def _scan_verdict_artifacts(runs_dir: Path) -> list[CouncilVerdict]:
+    """Scan every cycle's artifacts/ dir for persisted CouncilVerdict artifacts.
+
+    Each candidate is loaded through ``load_artifact_verified`` (the W2-F integrity
+    boundary) so a tampered verdict is caught rather than served; an unreadable file
+    is skipped so one bad artifact never sinks the scan. Returned newest-first.
+    """
+    verdicts: list[CouncilVerdict] = []
+    for cycle_dir in _iter_cycle_dirs(runs_dir):
+        for item in _cycle_artifact_paths(cycle_dir / "artifacts"):
+            if _artifact_type_of(item) != "CouncilVerdict":
+                continue
+            verdicts.append(load_artifact_verified(item, CouncilVerdict))
+    verdicts.sort(key=lambda x: x.created_at, reverse=True)
+    return verdicts
+
+
+def _parse_iso_ts(ts_str: str | None) -> datetime.datetime:
+    """Parse an ISO-8601 timestamp (with or without trailing Z) to an aware UTC datetime."""
+    if not ts_str:
+        return datetime.datetime.now(UTC)
+    try:
+        parsed = datetime.datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.datetime.now(UTC)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _iter_cycle_dirs(runs_dir: Path) -> Iterator[Path]:
+    """Yield each runs/ subdirectory that represents a research cycle."""
+    if not runs_dir.exists():
+        return
+    for p in sorted(runs_dir.iterdir()):
+        if p.is_dir() and not p.name.startswith("_") and p.name not in _NON_CYCLE_DIRS:
+            yield p
+
+
+def _cycle_is_active(log_file: Path) -> bool:
+    """A cycle is active if its newest telemetry event is within the freshness window."""
+    if not log_file.exists():
+        return False
+    age = datetime.datetime.now(UTC).timestamp() - log_file.stat().st_mtime
+    return age <= _CYCLE_ACTIVE_WINDOW_SECONDS
+
+
+def _council_verdict_from_session(session_file: Path) -> CouncilVerdict | None:
+    """Reconstruct a CouncilVerdict projection from a deliberation session log.
+
+    The live council (factory.council.deliberation) streams a session to
+    runs/<cycle>/councils/session_<id>.jsonl. The terminal chairman synthesis
+    (stage3_response / stage3_reprompt_response) carries the decision, majority
+    view, and preserved dissents; session_end carries the verified hash, total
+    cost, and wall-clock. Returns None for a session that has not yet synthesized.
+    """
+    session_start: dict[str, Any] | None = None
+    last_synthesis: dict[str, Any] | None = None
+    session_end: dict[str, Any] | None = None
+    with open(session_file, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            event = rec.get("event")
+            if event == "session_start":
+                session_start = rec
+            elif event in ("stage3_response", "stage3_reprompt_response"):
+                last_synthesis = rec
+            elif event == "session_end":
+                session_end = rec
+
+    if session_start is None or last_synthesis is None:
+        return None
+
+    lineup_models = session_start.get("lineup_models", [])
+    model_lineup = tuple(m["openrouter_id"] for m in lineup_models if "openrouter_id" in m)
+    persona_assignment: dict[str, PersonaName] = {}
+    for m in lineup_models:
+        try:
+            persona_assignment[m["openrouter_id"]] = PersonaName(str(m.get("persona", "")).lower())
+        except (ValueError, KeyError):
+            continue
+
+    try:
+        council_id = CouncilId(session_start.get("council_id", ""))
+    except ValueError:
+        return None
+
+    decision = last_synthesis.get("chairman_decision", "no_consensus")
+    if decision not in ("approve", "reject", "qualified", "no_consensus"):
+        decision = "no_consensus"
+
+    dissents: list[DissentEntry] = []
+    for d in last_synthesis.get("preserved_dissents", []):
+        try:
+            persona = PersonaName(str(d.get("persona", "")).lower())
+        except ValueError:
+            continue
+        dissents.append(
+            DissentEntry(
+                model_id=d.get("model_id", ""),
+                persona=persona,
+                view=d.get("view", ""),
+                rationale=d.get("rationale", ""),
+            )
+        )
+
+    prov_hash = (session_end or {}).get("verdict_hash") or ("0" * 64)
+    total_cost = float(
+        (session_end or {}).get("total_cost_usd", last_synthesis.get("cost_usd", 0.0))
+    )
+    wall_clock = float((session_end or {}).get("wall_clock_s", 0.0))
+
+    return CouncilVerdict(
+        artifact_type="CouncilVerdict",
+        created_at=_parse_iso_ts(session_start.get("ts")),
+        provenance_hash=prov_hash,
+        parent_hashes=(),
+        council_id=council_id,
+        question=_COUNCIL_PURPOSE.get(council_id.value, council_id.value),
+        model_lineup=model_lineup,
+        persona_assignment=persona_assignment,
+        chairman_model=last_synthesis.get("model_id", ""),
+        majority_view=last_synthesis.get("majority_view", ""),
+        preserved_dissents=tuple(dissents),
+        chairman_decision=decision,
+        total_cost_usd=total_cost,
+        wall_clock_seconds=wall_clock,
+        session_id=session_file.stem,
+    )
+
+
+def _scan_council_sessions(runs_dir: Path) -> list[tuple[CouncilVerdict, str]]:
+    """Scan every cycle's councils/ directory; return (verdict, cycle_id) newest first."""
+    out: list[tuple[CouncilVerdict, str]] = []
+    for cycle_dir in _iter_cycle_dirs(runs_dir):
+        councils = cycle_dir / "councils"
+        if not councils.is_dir():
+            continue
+        for session_file in councils.glob("session_*.jsonl"):
+            try:
+                verdict = _council_verdict_from_session(session_file)
+            except Exception as exc:  # noqa: BLE001 — one bad log must not sink the scan
+                logger.warning("Failed to parse council session %s: %s", session_file, exc)
+                continue
+            if verdict is not None:
+                out.append((verdict, cycle_dir.name))
+    out.sort(key=lambda pair: pair[0].created_at, reverse=True)
+    return out
+
+
+def _latest_control_event(runs_dir: Path) -> FactoryControlEvent | None:
+    """Return the most recent persisted FactoryControlEvent, or None."""
+    events_dir = runs_dir / "_control" / "events"
+    if not events_dir.is_dir():
+        return None
+    files = sorted(events_dir.glob("*.json"))
+    if not files:
+        return None
+    try:
+        with open(files[-1], encoding="utf-8") as f:
+            return FactoryControlEvent.model_validate(json.load(f))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to read control event %s: %s", files[-1], exc)
+        return None
+
+
+def _git_identity() -> tuple[str, str, str]:
+    """Return (short_commit, full_commit, branch); 'unknown' when git is unavailable."""
+
+    def _run(args: list[str]) -> str:
+        try:
+            return subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=True,
+            ).stdout.strip()
+        except (subprocess.SubprocessError, OSError):
+            return "unknown"
+
+    full = _run(["git", "rev-parse", "HEAD"])
+    short = full[:12] if full != "unknown" else "unknown"
+    branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    return short, full, branch
+
+
+def hashlib_file(path: Path) -> str:
+    """Helper to calculate SHA-256 hash of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(4096), b""):
+            h.update(chunk)
+    return h.hexdigest()
