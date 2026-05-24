@@ -12,8 +12,10 @@
  */
 
 import React, { useState, useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { THEME, logUIAction } from '../components/theme';
-import { StatusPill } from '../components/StatusPill';
+import { apiGet, apiMutate, toErrorMessage } from '../api/client';
+import { LabelChip, OutcomePill } from '../components/StatusPill';
 
 // Types aligning with the backend operator FastAPI schema
 export interface ActiveCycleInfo {
@@ -32,6 +34,34 @@ export interface RecentVerdictInfo {
   gate_name: string;
   outcome: string;
   snippet: string;
+  session_id: string;
+  cycle_id: string;
+}
+
+/** Per-gate pass/fail tally from GET /api/telemetry. */
+export interface GateOutcomeCount {
+  gate: string;
+  passed: number;
+  failed: number;
+}
+
+/** Total LLM spend for one UTC day from GET /api/telemetry. */
+export interface DailyCost {
+  date: string;
+  cost_usd: number;
+}
+
+/** Aggregate telemetry monitors payload (responses.TelemetryResponse). */
+export interface TelemetryData {
+  stale: boolean;
+  served_at: string;
+  hypotheses_total: number;
+  cycles_total: number;
+  total_cost_usd: number;
+  gate_outcomes: GateOutcomeCount[];
+  cost_by_day: DailyCost[];
+  council_deliberations: number;
+  council_dissent_rate: number;
 }
 
 export interface MissionControlData {
@@ -46,6 +76,22 @@ export interface MissionControlData {
   remaining_budget_usd: number;
   active_cycles: ActiveCycleInfo[];
   recent_verdicts: RecentVerdictInfo[];
+}
+
+/** POST /api/control response (responses.ControlActionResponse). */
+interface ControlActionResult {
+  action: 'pause' | 'resume';
+  factory_state: 'running' | 'paused' | 'human-gated' | 'idle';
+  event_id: string;
+}
+
+/** POST /api/start response (responses.StartRunResponse). */
+interface StartRunResult {
+  status: 'launched' | 'already_running';
+  seed: string;
+  cycles: number;
+  cycle_id: string;
+  detail: string;
 }
 
 /**
@@ -133,32 +179,46 @@ function formatTime(seconds: number | null): string {
  * Displays status strip, active running gates, audit tables, and telemetry charts.
  */
 export const MissionControl: React.FC = () => {
+  const navigate = useNavigate();
   const [data, setData] = useState<MissionControlData | null>(null);
+  const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [expandedVerdict, setExpandedVerdict] = useState<number | null>(null);
   const [isMutating, setIsMutating] = useState<boolean>(false);
+  // Surfaced pause/resume failure (e.g. missing/invalid operator token) instead
+  // of a silent swallow.
+  const [controlError, setControlError] = useState<string | null>(null);
 
-  // Fetch data on component mount
+  // Launch-experiment modal state.
+  const [showLaunchModal, setShowLaunchModal] = useState<boolean>(false);
+  const [seedTopic, setSeedTopic] = useState<string>('');
+  const [isLaunching, setIsLaunching] = useState<boolean>(false);
+  const [launchMessage, setLaunchMessage] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+
+  // Fetch mission-control status and telemetry aggregates on mount, then poll.
   useEffect(() => {
     let active = true;
     logUIAction('MissionControl', 'useEffect[mount]', {});
 
     async function fetchData() {
       try {
-        const response = await fetch('/api/mission_control');
-        if (!response.ok) {
-          throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const json = await response.json();
+        // Mission control is required; telemetry is best-effort (the dashboard
+        // still renders if the aggregates endpoint is unavailable).
+        const [mcJson, telJson] = await Promise.all([
+          apiGet<MissionControlData>('/api/mission_control'),
+          apiGet<TelemetryData>('/api/telemetry').catch(() => null),
+        ]);
         if (active) {
-          setData(json);
+          setData(mcJson);
+          setTelemetry(telJson);
+          setError(null);
           setLoading(false);
         }
       } catch (err) {
-        logUIAction('MissionControl', 'fetchError', { error: String(err) });
+        logUIAction('MissionControl', 'fetchError', { error: toErrorMessage(err) });
         if (active) {
-          setError(String(err));
+          setError(toErrorMessage(err));
           setLoading(false);
         }
       }
@@ -166,7 +226,7 @@ export const MissionControl: React.FC = () => {
 
     fetchData();
 
-    // Poll every 5 seconds to show active timer and telemetry
+    // Poll every 5 seconds to refresh the active timer and telemetry.
     const interval = setInterval(fetchData, 5000);
 
     return () => {
@@ -181,27 +241,57 @@ export const MissionControl: React.FC = () => {
    */
   const handleToggleFactoryState = async () => {
     if (!data) return;
-    const targetState = data.factory_state === 'running' ? 'pause' : 'resume';
-    logUIAction('MissionControl', 'handleToggleFactoryState', { currentState: data.factory_state, targetAction: targetState });
+    // Pausing/resuming appends a FactoryControlEvent (POST /api/control) that the
+    // state machine consumes; the server returns the resulting factory state.
+    const action: 'pause' | 'resume' = data.factory_state === 'paused' ? 'resume' : 'pause';
+    logUIAction('MissionControl', 'handleToggleFactoryState', { currentState: data.factory_state, action });
     setIsMutating(true);
-    
+    setControlError(null);
+
     try {
-      // In a production setup, we would POST to /api/control with targetState.
-      // Since it is control event, we trigger mock local change for responsive UI.
-      const simulatedResponse = await new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 600));
-      if (simulatedResponse) {
-        setData((prev) => {
-          if (!prev) return null;
-          return {
-            ...prev,
-            factory_state: prev.factory_state === 'running' ? 'paused' : 'running',
-          };
-        });
-      }
+      const result = await apiMutate<ControlActionResult>('/api/control', { action, operator: 'operator' });
+      setData((prev) => (prev ? { ...prev, factory_state: result.factory_state } : prev));
     } catch (err) {
-      console.error('Error toggling factory state:', err);
+      const message = toErrorMessage(err);
+      logUIAction('MissionControl', 'controlError', { error: message });
+      setControlError(message);
     } finally {
       setIsMutating(false);
+    }
+  };
+
+  /**
+   * Launches a live research cycle by POSTing the seed topic to /api/start,
+   * which spawns `factory start --seed <topic>` server-side.
+   */
+  const handleLaunch = async () => {
+    const seed = seedTopic.trim();
+    if (!seed) {
+      setLaunchMessage({ kind: 'error', text: 'Enter a seed topic to launch a run.' });
+      return;
+    }
+    logUIAction('MissionControl', 'handleLaunch', { seed });
+    setIsLaunching(true);
+    setLaunchMessage(null);
+
+    try {
+      const result = await apiMutate<StartRunResult>('/api/start', { seed, cycles: 1 });
+      if (result.status === 'already_running') {
+        setLaunchMessage({ kind: 'info', text: result.detail });
+      } else {
+        setLaunchMessage({ kind: 'info', text: `Launched on "${seed}". Telemetry will appear shortly.` });
+        setSeedTopic('');
+        setTimeout(() => {
+          setShowLaunchModal(false);
+          setLaunchMessage(null);
+        }, 1600);
+      }
+    } catch (err) {
+      const message = toErrorMessage(err);
+      logUIAction('MissionControl', 'launchError', { error: message });
+      setLaunchMessage({ kind: 'error', text: message });
+    } finally {
+      setIsLaunching(false);
     }
   };
 
@@ -218,8 +308,8 @@ export const MissionControl: React.FC = () => {
         {Array.from({ length: totalGates }).map((_, idx) => {
           const status = gateStates[idx] || 'pending';
           let bgColor = '#1C1C20';
-          let border = '1px solid #222226';
-          
+          const border = '1px solid #222226';
+
           if (status === 'passed') {
             bgColor = THEME.colors.status.passed;
           } else if (status === 'failed') {
@@ -266,6 +356,22 @@ export const MissionControl: React.FC = () => {
   }
 
   const isFactoryActive = data?.factory_state === 'running';
+  const isPaused = data?.factory_state === 'paused';
+
+  // Shared styling for the telemetry monitor cards (presentational).
+  const cardStyle: React.CSSProperties = {
+    padding: '16px',
+    display: 'flex',
+    flexDirection: 'column',
+    justifyContent: 'space-between',
+    height: '160px',
+    border: THEME.borders.subtle,
+  };
+  const cardLabel: React.CSSProperties = {
+    color: THEME.colors.textSecondary,
+    fontSize: '12px',
+    fontWeight: 600,
+  };
 
   return (
     <div style={{ backgroundColor: THEME.colors.background, minHeight: '100vh', padding: '24px', color: THEME.colors.textPrimary }}>
@@ -319,15 +425,46 @@ export const MissionControl: React.FC = () => {
           </div>
         </div>
 
-        <button
-          className={isFactoryActive ? "btn btn-danger" : "btn btn-primary"}
-          disabled={isMutating}
-          onClick={handleToggleFactoryState}
-          style={{ width: '120px' }}
-        >
-          {isMutating ? 'Updating...' : isFactoryActive ? 'Pause Factory' : 'Resume Factory'}
-        </button>
+        <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              logUIAction('MissionControl', 'open_launch_modal', {});
+              setLaunchMessage(null);
+              setShowLaunchModal(true);
+            }}
+          >
+            + Launch Experiment
+          </button>
+          <button
+            className={isPaused ? "btn btn-primary" : "btn btn-danger"}
+            disabled={isMutating}
+            onClick={handleToggleFactoryState}
+            style={{ width: '120px' }}
+          >
+            {isMutating ? 'Updating…' : isPaused ? 'Resume Factory' : 'Pause Factory'}
+          </button>
+        </div>
       </div>
+
+      {controlError && (
+        <div
+          role="alert"
+          style={{
+            marginTop: '-12px',
+            marginBottom: '24px',
+            padding: '10px 14px',
+            backgroundColor: THEME.colors.alpha.failed,
+            border: `1px solid ${THEME.colors.status.failed}4D`,
+            borderRadius: THEME.radius.card,
+            color: THEME.colors.status.failed,
+            fontSize: '12px',
+            fontFamily: THEME.fonts.mono,
+          }}
+        >
+          {controlError}
+        </div>
+      )}
 
       {/* Region 2: Active Cycles */}
       <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '12px', textTransform: 'uppercase', letterSpacing: '0.05em', color: THEME.colors.textSecondary }}>
@@ -337,8 +474,15 @@ export const MissionControl: React.FC = () => {
       {data?.active_cycles.length === 0 ? (
         <div className="empty-state" style={{ marginBottom: '24px' }}>
           <span className="empty-state-text">Factory is idle. No active computational pipelines.</span>
-          <button className="btn btn-primary" onClick={() => logUIAction('MissionControl', 'start_cycle_click', {})}>
-            Start New Cycle
+          <button
+            className="btn btn-primary"
+            onClick={() => {
+              logUIAction('MissionControl', 'start_cycle_click', {});
+              setLaunchMessage(null);
+              setShowLaunchModal(true);
+            }}
+          >
+            Launch Experiment
           </button>
         </div>
       ) : (
@@ -354,7 +498,10 @@ export const MissionControl: React.FC = () => {
             <div
               key={cycle.cycle_id}
               className="surface-1 hover-elevate"
-              onClick={() => logUIAction('MissionControl', 'navigate_to_cycle', { id: cycle.cycle_id })}
+              onClick={() => {
+                logUIAction('MissionControl', 'navigate_to_cycle', { id: cycle.cycle_id });
+                navigate(`/cycle/${cycle.cycle_id}`);
+              }}
               style={{
                 padding: '16px',
                 cursor: 'pointer',
@@ -370,7 +517,7 @@ export const MissionControl: React.FC = () => {
                   <span style={{ fontFamily: THEME.fonts.mono, fontSize: '12px', color: THEME.colors.accent }}>
                     {cycle.hypothesis_id.substring(0, 12)}
                   </span>
-                  <StatusPill status={cycle.current_gate as any} />
+                  <LabelChip label={cycle.current_gate} />
                 </div>
                 <h4 style={{ fontSize: '13px', fontWeight: 500, color: THEME.colors.textPrimary, lineClamp: 2, overflow: 'hidden', display: '-webkit-box', WebkitBoxOrient: 'vertical', WebkitLineClamp: 2, marginBottom: '12px' }}>
                   {cycle.title}
@@ -430,38 +577,41 @@ export const MissionControl: React.FC = () => {
                     <td style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.accent }}>{verdict.hypothesis_id}</td>
                     <td>{verdict.gate_name}</td>
                     <td>
-                      <StatusPill status={verdict.outcome as any} />
+                      <OutcomePill outcome={verdict.outcome} />
                     </td>
                     <td style={{ maxWidth: '400px', textOverflow: 'ellipsis', overflow: 'hidden' }}>{verdict.snippet}</td>
                   </tr>
                   {isExpanded && (
                     <tr>
                       <td colSpan={5} style={{ backgroundColor: THEME.colors.surface2, padding: '16px', borderBottom: `1px solid ${THEME.colors.surface3}` }}>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                          <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Full Verdict Details</span>
-                          <p style={{ color: THEME.colors.textPrimary, whiteSpace: 'pre-wrap', fontFamily: THEME.fonts.mono, fontSize: '12px', lineHeight: 1.6 }}>
-                            {verdict.snippet} Consensus reached by primary chairman.
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                          <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                            Majority View (excerpt)
+                          </span>
+                          <p style={{ color: THEME.colors.textPrimary, whiteSpace: 'pre-wrap', fontFamily: THEME.fonts.mono, fontSize: '12px', lineHeight: 1.6, margin: 0 }}>
+                            {verdict.snippet}
                           </p>
-                          <div
-                            className="dissent-card"
-                            style={{
-                              marginTop: '12px',
-                              backgroundColor: THEME.colors.alpha.dissent,
-                              border: `1px solid ${THEME.colors.status.dissent}3D`,
-                              borderLeft: `4px solid ${THEME.colors.status.dissent}`,
-                              borderRadius: THEME.radius.card,
-                              padding: '12px'
-                            }}
-                          >
-                            <span style={{ fontWeight: 600, color: THEME.colors.status.dissent, display: 'block', fontSize: '11px', marginBottom: '4px', textTransform: 'uppercase' }}>
-                              Preserved Dissenting Opinion (Violet View)
-                            </span>
-                            <span style={{ fontFamily: THEME.fonts.mono, fontSize: '11px', color: THEME.colors.textSecondary, display: 'block', marginBottom: '6px' }}>
-                              Model: Claude-3.5-Opus | Persona: Pessimist
-                            </span>
-                            <p style={{ margin: 0, fontSize: '12px', color: THEME.colors.textPrimary }}>
-                              {"\"The simulated stellarator configuration exhibits non-zero divergence of the magnetic field (\\nabla \\cdot \\mathbf{B} \\neq 0$) under higher order Fourier harmonics. Recommend immediate G4 validation veto or Richardson extrapolation audit before proceeding to paper generation.\""}
-                            </p>
+                          <div style={{ display: 'flex', gap: '10px' }}>
+                            <button
+                              className="btn btn-secondary"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                logUIAction('MissionControl', 'open_deliberation', { session_id: verdict.session_id });
+                                navigate(`/deliberation/${verdict.session_id}`);
+                              }}
+                            >
+                              View full deliberation →
+                            </button>
+                            <button
+                              className="btn btn-secondary"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                logUIAction('MissionControl', 'open_cycle', { cycle_id: verdict.cycle_id });
+                                navigate(`/cycle/${verdict.cycle_id}`);
+                              }}
+                            >
+                              View cycle execution →
+                            </button>
                           </div>
                         </div>
                       </td>
@@ -474,145 +624,147 @@ export const MissionControl: React.FC = () => {
         </table>
       </div>
 
-      {/* Region 4: System Telemetry (Custom CSS Visuals) */}
+      {/* Region 4: System Telemetry — real aggregates from GET /api/telemetry */}
       <h3 style={{ fontSize: '14px', fontWeight: 600, marginBottom: '12px', textTransform: 'uppercase', letterSpacing: '0.05em', color: THEME.colors.textSecondary }}>
         System Telemetry & Calibration Monitors
       </h3>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '16px' }}>
-        
-        {/* Metric 1: Hypotheses/Day Sparkline (30 Days) */}
-        <div className="surface-1" style={{ padding: '16px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', height: '160px', border: THEME.borders.subtle }}>
+
+        {/* Hypotheses investigated */}
+        <div className="surface-1" style={cardStyle}>
           <div>
-            <span style={{ color: THEME.colors.textSecondary, fontSize: '12px', fontWeight: 600 }}>Hypotheses Proposed</span>
-            <span style={{ display: 'block', fontSize: '20px', fontFamily: THEME.fonts.mono, fontWeight: 700, color: THEME.colors.accent, marginTop: '4px' }}>
-              42 <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, fontWeight: 400 }}>last 30d</span>
+            <span style={cardLabel}>Hypotheses Investigated</span>
+            <span style={{ display: 'block', fontSize: '28px', fontFamily: THEME.fonts.mono, fontWeight: 700, color: THEME.colors.accent, marginTop: '6px' }}>
+              {telemetry ? telemetry.hypotheses_total : '—'}
             </span>
           </div>
-          {/* Custom Sparkline */}
-          <div style={{ display: 'flex', alignItems: 'flex-end', height: '50px', gap: '3px' }}>
-            {[1, 2, 4, 3, 2, 5, 6, 8, 3, 2, 4, 5, 2, 7, 8, 9, 3, 4, 5, 6, 7, 9, 12, 10, 8, 6, 5, 7, 9, 14].map((val, idx) => (
-              <div
-                key={idx}
-                title={`Day ${idx + 1}: ${val} hypotheses`}
-                style={{
-                  flex: 1,
-                  height: `${(val / 14) * 100}%`,
-                  backgroundColor: THEME.colors.accent,
-                  opacity: 0.7 + (val / 14) * 0.3,
-                  borderRadius: '1px',
-                }}
-              />
-            ))}
-          </div>
+          <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, fontFamily: THEME.fonts.mono }}>
+            {telemetry ? `${telemetry.cycles_total} cycle${telemetry.cycles_total === 1 ? '' : 's'} on record` : ''}
+          </span>
         </div>
 
-        {/* Metric 2: Gate Failure Heatmap (G0-G6 as columns, last 14 days as rows) */}
-        <div className="surface-1" style={{ padding: '16px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', height: '160px', border: THEME.borders.subtle }}>
+        {/* Gate outcome distribution (real pass/fail per gate) */}
+        <div className="surface-1" style={cardStyle}>
           <div>
-            <span style={{ color: THEME.colors.textSecondary, fontSize: '12px', fontWeight: 600 }}>Gate-Failure Distribution</span>
+            <span style={cardLabel}>Gate Outcome Distribution</span>
             <span style={{ display: 'block', fontSize: '11px', color: THEME.colors.textTertiary, marginTop: '2px' }}>
-              Columns: G0-G6 | Rows: Last 14 days
+              Pass / fail per gate
             </span>
           </div>
-          {/* Heatmap Grid */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', marginTop: '8px' }}>
-            {Array.from({ length: 6 }).map((_, rowIndex) => (
-              <div key={rowIndex} style={{ display: 'flex', gap: '3px' }}>
-                {Array.from({ length: 9 }).map((_, colIndex) => {
-                  // Simulate failures. Higher index gates fail more
-                  const noise = (rowIndex * 7 + colIndex * 13) % 10;
-                  let color = '#161619'; // No runs/failures
-                  if (noise > 7) {
-                    color = THEME.colors.status.failed; // Red failure
-                  } else if (noise > 5) {
-                    color = THEME.colors.status.pending; // Amber warning
-                  } else if (noise > 2) {
-                    color = '#222226'; // Checked and passed (subtle gray)
-                  }
-                  
-                  return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '8px', maxHeight: '96px', overflowY: 'auto' }}>
+            {telemetry && telemetry.gate_outcomes.length > 0 ? (
+              telemetry.gate_outcomes.map((g) => {
+                const total = g.passed + g.failed;
+                const passPct = total > 0 ? (g.passed / total) * 100 : 0;
+                return (
+                  <div key={g.gate} style={{ display: 'flex', alignItems: 'center', gap: '8px' }} title={`${g.gate}: ${g.passed} passed, ${g.failed} failed`}>
+                    <span style={{ width: '34px', fontSize: '10px', fontFamily: THEME.fonts.mono, color: THEME.colors.textTertiary }}>{g.gate}</span>
+                    <div style={{ flex: 1, height: '8px', display: 'flex', borderRadius: '1px', overflow: 'hidden', backgroundColor: '#161619' }}>
+                      <div style={{ width: `${passPct}%`, backgroundColor: THEME.colors.status.passed }} />
+                      <div style={{ width: `${100 - passPct}%`, backgroundColor: THEME.colors.status.failed }} />
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <span style={{ fontSize: '11px', color: THEME.colors.textTertiary }}>No gate executions yet.</span>
+            )}
+          </div>
+        </div>
+
+        {/* LLM spend (real council cost) */}
+        <div className="surface-1" style={cardStyle}>
+          <div>
+            <span style={cardLabel}>LLM Spend (Council)</span>
+            <span style={{ display: 'block', fontSize: '24px', fontFamily: THEME.fonts.mono, fontWeight: 700, color: THEME.colors.textPrimary, marginTop: '6px' }}>
+              {telemetry ? `$${telemetry.total_cost_usd.toFixed(4)}` : '—'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'flex-end', height: '40px', gap: '4px' }}>
+            {telemetry && telemetry.cost_by_day.length > 0
+              ? (() => {
+                  const max = Math.max(...telemetry.cost_by_day.map((d) => d.cost_usd), 1e-9);
+                  return telemetry.cost_by_day.map((d) => (
                     <div
-                      key={colIndex}
-                      title={`Day ${rowIndex + 1}, Gate ${colIndex}: state`}
-                      style={{
-                        flex: 1,
-                        height: '7px',
-                        backgroundColor: color,
-                        borderRadius: '1px'
-                      }}
+                      key={d.date}
+                      title={`${d.date}: $${d.cost_usd.toFixed(4)}`}
+                      style={{ flex: 1, height: `${(d.cost_usd / max) * 100}%`, minHeight: '2px', backgroundColor: THEME.colors.accent, opacity: 0.85, borderRadius: '1px' }}
                     />
-                  );
-                })}
-              </div>
-            ))}
+                  ));
+                })()
+              : null}
           </div>
         </div>
 
-        {/* Metric 3: Dollar Burn (Last 7 days, stacked by cycle) */}
-        <div className="surface-1" style={{ padding: '16px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', height: '160px', border: THEME.borders.subtle }}>
+        {/* Council dissent rate (sycophancy defense — higher is healthier) */}
+        <div className="surface-1" style={cardStyle}>
           <div>
-            <span style={{ color: THEME.colors.textSecondary, fontSize: '12px', fontWeight: 600 }}>USD Token Burn Stack</span>
-            <span style={{ display: 'block', fontSize: '20px', fontFamily: THEME.fonts.mono, fontWeight: 700, color: THEME.colors.textPrimary, marginTop: '4px' }}>
-              $84.50 <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, fontWeight: 400 }}>last 7d</span>
+            <span style={cardLabel}>Council Dissent Rate</span>
+            <span style={{ display: 'block', fontSize: '24px', fontFamily: THEME.fonts.mono, fontWeight: 700, color: THEME.colors.status.dissent, marginTop: '6px' }}>
+              {telemetry ? `${(telemetry.council_dissent_rate * 100).toFixed(0)}%` : '—'}
             </span>
           </div>
-          {/* Stacked Chart */}
-          <div style={{ display: 'flex', alignItems: 'flex-end', height: '50px', gap: '8px', padding: '0 4px' }}>
-            {[12, 18, 14, 22, 9, 15, 25].map((val, idx) => {
-              // Split each bar into 2 parts representing cycle contributions
-              const p1 = val * 0.6;
-              const p2 = val * 0.4;
-              return (
-                <div key={idx} style={{ flex: 1, display: 'flex', flexDirection: 'column', height: `${(val / 25) * 100}%` }}>
-                  <div style={{ width: '100%', height: `${(p1 / val) * 100}%`, backgroundColor: THEME.colors.accent, borderRadius: '1px 1px 0 0', opacity: 0.9 }} title={`Cycle A: $${p1.toFixed(1)}`} />
-                  <div style={{ width: '100%', height: `${(p2 / val) * 100}%`, backgroundColor: THEME.colors.status.running, opacity: 0.7 }} title={`Cycle B: $${p2.toFixed(1)}`} />
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Metric 4: Council Agreement Rate (Sycophancy risk) */}
-        <div className="surface-1" style={{ padding: '16px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between', height: '160px', border: THEME.borders.subtle }}>
-          <div>
-            <span style={{ color: THEME.colors.textSecondary, fontSize: '12px', fontWeight: 600 }}>Sycophancy Calibration</span>
-            <span style={{ display: 'block', fontSize: '20px', fontFamily: THEME.fonts.mono, fontWeight: 700, color: THEME.colors.status.pending, marginTop: '4px' }}>
-              82% <span style={{ fontSize: '11px', color: THEME.colors.status.failed, fontWeight: 500 }}>High Risk</span>
-            </span>
-          </div>
-          {/* Agreement Rate Line Chart with Threshold Line */}
-          <div style={{ position: 'relative', height: '50px', width: '100%', borderBottom: '1px solid #222226' }}>
-            {/* Threshold Line at 75% */}
-            <div
-              style={{
-                position: 'absolute',
-                left: 0,
-                right: 0,
-                bottom: '75%',
-                height: '1px',
-                borderTop: '1px dashed #FFB84D',
-                zIndex: 1,
-              }}
-              title="Sycophancy Risk Threshold (75%)"
-            />
-            {/* SVG line for sparkline */}
-            <svg style={{ width: '100%', height: '100%', position: 'absolute', top: 0, left: 0, overflow: 'visible' }}>
-              <path
-                d="M0,35 Q10,25 20,40 T40,20 T60,15 T80,8 T100,5 T120,12 T140,8 T160,5 T180,6 T200,4"
-                fill="none"
-                stroke={THEME.colors.status.pending}
-                strokeWidth="1.5"
-              />
-              <path
-                d="M0,35 Q10,25 20,40 T40,20 T60,15 T80,8 T100,5 T120,12 T140,8 T160,5 T180,6 T200,4 L200,50 L0,50 Z"
-                fill="rgba(255, 184, 77, 0.03)"
-              />
-            </svg>
-          </div>
+          <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, fontFamily: THEME.fonts.mono }}>
+            {telemetry ? `${telemetry.council_deliberations} deliberation${telemetry.council_deliberations === 1 ? '' : 's'} · preserved dissent` : ''}
+          </span>
         </div>
 
       </div>
+
+      {/* Launch Experiment modal */}
+      {showLaunchModal && (
+        <div
+          onClick={() => !isLaunching && setShowLaunchModal(false)}
+          style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.7)', zIndex: 100, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+        >
+          <div onClick={(e) => e.stopPropagation()} className="surface-1" style={{ width: '480px', maxWidth: '92vw', padding: '24px', border: THEME.borders.subtle, borderRadius: THEME.radius.card }}>
+            <h3 style={{ fontSize: '16px', fontWeight: 600, margin: '0 0 6px' }}>Launch Experiment</h3>
+            <p style={{ fontSize: '12px', color: THEME.colors.textSecondary, margin: '0 0 16px', lineHeight: 1.5 }}>
+              Seeds a live research cycle: literature discovery (OpenAlex) → multi-model council deliberation (OpenRouter)
+              → validation → manuscript. Runs through gates G0–G6 and spends real API budget.
+            </p>
+
+            <label style={{ display: 'block', fontSize: '11px', color: THEME.colors.textTertiary, textTransform: 'uppercase', marginBottom: '6px' }}>
+              Seed topic
+            </label>
+            <input
+              autoFocus
+              type="text"
+              value={seedTopic}
+              onChange={(e) => setSeedTopic(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && !isLaunching) handleLaunch(); }}
+              placeholder="e.g. stellarator quasi-symmetry optimization"
+              style={{
+                width: '100%',
+                boxSizing: 'border-box',
+                padding: '10px 12px',
+                backgroundColor: THEME.colors.surface2,
+                border: THEME.borders.subtle,
+                borderRadius: THEME.radius.card,
+                color: THEME.colors.textPrimary,
+                fontSize: '13px',
+                fontFamily: THEME.fonts.mono,
+              }}
+            />
+
+            {launchMessage && (
+              <p style={{ fontSize: '12px', marginTop: '12px', marginBottom: 0, fontFamily: THEME.fonts.mono, color: launchMessage.kind === 'error' ? THEME.colors.status.failed : THEME.colors.status.passed }}>
+                {launchMessage.text}
+              </p>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '20px' }}>
+              <button className="btn btn-secondary" disabled={isLaunching} onClick={() => setShowLaunchModal(false)}>
+                Cancel
+              </button>
+              <button className="btn btn-primary" disabled={isLaunching} onClick={handleLaunch} style={{ minWidth: '110px' }}>
+                {isLaunching ? 'Launching…' : 'Launch Run'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -1,791 +1,356 @@
 /**
  * @file EvidenceLedger.tsx
- * @description Searchable browser for the historical record of every hypothesis executed by the factory.
- * Features faceted filters, uncertainty quantification thresholds, detailed slide-over panel,
- * and a C5 "Audit Mode" to inspect downstream dependency compounding and sycophancy risks.
+ * @description Searchable browser for the Evidence Ledger — the permanent record of every
+ * hypothesis the factory has terminated on. Backed by the live operator API
+ * (GET /api/ledger/search, GET /api/ledger/{entry_id}).
  *
  * Use Cases:
- * 1. Searching and filtering past hypothesis results by domain, simulator, or consensus.
- * 2. Visualizing uncertainty bounds and checking relitigation criteria.
- * 3. Inspecting cryptographic provenance hashes for all verified experiment outcomes.
- * 4. Auditing systemic compounding of high-uncertainty findings in downstream cycles.
+ * 1. Searching/filtering terminated hypotheses by id or terminal result.
+ * 2. Inspecting an entry's real uncertainty block, reproducible provenance, and
+ *    relitigation triggers via a detail slide-over.
+ *
+ * All data is real. When the ledger is empty (no cycle has written a terminal
+ * entry yet) the view renders an explicit empty state.
  */
 
 import React, { useState, useEffect } from 'react';
 import { THEME, logUIAction } from '../components/theme';
-import { StatusPill } from '../components/StatusPill';
-import { 
-  Search, 
-  X, 
-  Copy, 
-  CheckCircle,
-  AlertTriangle
-} from 'lucide-react';
+import { apiGet, toErrorMessage } from '../api/client';
+import { StatusPill, StatusType } from '../components/StatusPill';
+import { Search, X, Copy, Check } from 'lucide-react';
 
-// Interfaces for Evidence Ledger Entry
-export interface LedgerEntry {
-  hypothesis_id: string;
-  parent_gap_id: string;
-  title: string;
-  domain: 'plasma' | 'CFD' | 'MD' | 'DFT';
-  simulator_id: string;
-  date: string;
-  cost_usd: number;
-  result: 'passed' | 'failed' | 'intractable' | 'inconclusive';
-  snippet: string;
-  has_dissent: boolean;
-  dissent_count: number;
-  uncertainty_val: number; // Point estimate
-  uncertainty_range: [number, number]; // [min, max]
-  relitigate_eligible: boolean;
-  relitigate_ready: boolean;
-  downstream_citations: number; // How many future runs depend on this
-  provenance: {
-    code_hash: string;
-    env_hash: string;
-    input_hash: string;
-    seed: number;
-    container_sha: string;
-  };
-  relitigate_if: {
-    condition: string;
-    status: 'met' | 'unmet';
-  }[];
+/** factory.artifacts.results.ProvenanceBlock */
+interface ProvenanceBlock {
+  code_hash: string;
+  env_hash: string;
+  input_hash: string;
+  seed: number | null;
+  simulator_id: string | null;
+  simulator_version: string | null;
+  container_sha: string | null;
 }
 
-const MOCK_LEDGER_ENTRIES: LedgerEntry[] = [
-  {
-    hypothesis_id: 'hyp-8a2f1c9',
-    parent_gap_id: 'gap-01a2f9b',
-    title: 'High-beta W7-X configuration with optimized planar coil geometries reduces neoclassical transport.',
-    domain: 'plasma',
-    simulator_id: 'sim-desc-01',
-    date: '2026-05-23T14:20:00Z',
-    cost_usd: 622.50,
-    result: 'passed',
-    snippet: 'Optimized boundary parameters achieve 4.2% beta with quasi-symmetric coil alignment. Dissent noted.',
-    has_dissent: true,
-    dissent_count: 1,
-    uncertainty_val: 0.12,
-    uncertainty_range: [0.08, 0.18],
-    relitigate_eligible: true,
-    relitigate_ready: false,
-    downstream_citations: 14,
-    provenance: {
-      code_hash: '9e8d3f2c1b0a',
-      env_hash: 'a1b2c3d4e5f6',
-      input_hash: 'f6e5d4c3b2a1',
-      seed: 8429184,
-      container_sha: 'sha256:d1a938c4b2e88a911...'
-    },
-    relitigate_if: [
-      { condition: 'Surrogate R² accuracy increases past 0.95', status: 'unmet' },
-      { condition: 'New cross-simulator agreement telemetry is registered', status: 'unmet' }
-    ]
-  },
-  {
-    hypothesis_id: 'hyp-7f9e8a1',
-    parent_gap_id: 'gap-02f9b1c',
-    title: 'Helical coils with non-interlocking vacuum vessel channels exhibit stability under high magnetic shear.',
-    domain: 'plasma',
-    simulator_id: 'sim-desc-01',
-    date: '2026-05-21T09:45:00Z',
-    cost_usd: 198.00,
-    result: 'failed',
-    snippet: 'Mercier stability limits violated under high magnetic pressure gradients. Divergence at G4.',
-    has_dissent: false,
-    dissent_count: 0,
-    uncertainty_val: 0.05,
-    uncertainty_range: [0.03, 0.07],
-    relitigate_eligible: false,
-    relitigate_ready: false,
-    downstream_citations: 0,
-    provenance: {
-      code_hash: '2c3d4e5f6a7b',
-      env_hash: 'b2c3d4e5f6a7',
-      input_hash: 'a7b6c5d4e3f2',
-      seed: 1948291,
-      container_sha: 'sha256:d1a938c4b2e88a911...'
-    },
-    relitigate_if: []
-  },
-  {
-    hypothesis_id: 'hyp-3b2d1a4',
-    parent_gap_id: 'gap-05c4b3a',
-    title: 'Neoclassical transport optimization using quasi-helical equilibria reduces bootstrap current misalignment.',
-    domain: 'plasma',
-    simulator_id: 'sim-simsopt-02',
-    date: '2026-05-18T16:10:00Z',
-    cost_usd: 960.00,
-    result: 'passed',
-    snippet: 'DKES transport calculations show 30% reduction in radial drift losses. Stable convergence.',
-    has_dissent: false,
-    dissent_count: 0,
-    uncertainty_val: 0.28,
-    uncertainty_range: [0.15, 0.42],
-    relitigate_eligible: true,
-    relitigate_ready: true,
-    downstream_citations: 8,
-    provenance: {
-      code_hash: '3d4e5f6a7b8c',
-      env_hash: 'c3d4e5f6a7b8',
-      input_hash: 'b8c7d6e5f4g3',
-      seed: 9402948,
-      container_sha: 'sha256:f8e9102cba39b4d82...'
-    },
-    relitigate_if: [
-      { condition: 'Fidelity limit escalated to full-fidelity oracle runs', status: 'met' }
-    ]
-  },
-  {
-    hypothesis_id: 'hyp-5c4b3a2',
-    parent_gap_id: 'gap-07d6e5f',
-    title: 'High-temperature superconductor coil alignment for Tokamak divertor configuration under high heat flux.',
-    domain: 'CFD',
-    simulator_id: 'sim-openfoam-03',
-    date: '2026-05-15T11:30:00Z',
-    cost_usd: 2400.00,
-    result: 'intractable',
-    snippet: 'Mesh generation failed due to extreme boundary curvature of divertor shield. snappyHexMesh limit.',
-    has_dissent: true,
-    dissent_count: 2,
-    uncertainty_val: 0.65,
-    uncertainty_range: [0.45, 0.85],
-    relitigate_eligible: true,
-    relitigate_ready: true,
-    downstream_citations: 3,
-    provenance: {
-      code_hash: '4e5f6a7b8c9d',
-      env_hash: 'd4e5f6a7b8c9',
-      input_hash: 'c9d8e7f6g5h4',
-      seed: 2940284,
-      container_sha: 'sha256:7c91d4e0e2c88f910...'
-    },
-    relitigate_if: [
-      { condition: 'Local polisher constraint relaxation rules are updated', status: 'met' }
-    ]
-  },
-  {
-    hypothesis_id: 'hyp-2a1f8e7',
-    parent_gap_id: 'gap-09e8d7c',
-    title: 'Multi-modal turbulent flow suppression in stellarator boundary layers via shear flow injection.',
-    domain: 'DFT',
-    simulator_id: 'sim-dft-qe-04',
-    date: '2026-05-10T18:00:00Z',
-    cost_usd: 1045.00,
-    result: 'inconclusive',
-    snippet: 'Quantum effects at boundary exhibit high variance. Inconsistent plane-wave energy levels.',
-    has_dissent: true,
-    dissent_count: 3,
-    uncertainty_val: 0.78,
-    uncertainty_range: [0.60, 0.95],
-    relitigate_eligible: false,
-    relitigate_ready: false,
-    downstream_citations: 18, // Heavily cited but high uncertainty and high dissent! HALLUCINATION RISK!
-    provenance: {
-      code_hash: '5f6a7b8c9d0e',
-      env_hash: 'e5f6a7b8c9d0',
-      input_hash: 'd0e9f8g7h6i5',
-      seed: 4920482,
-      container_sha: 'sha256:bc31f92d4b1a89c8a...'
-    },
-    relitigate_if: []
-  }
-];
+/** factory.artifacts.results.UncertaintyBlock */
+interface UncertaintyBlock {
+  metric_name: string;
+  point_estimate: number;
+  ci_lower: number;
+  ci_upper: number;
+  ci_method: string;
+  n_seeds: number;
+}
 
-const mapResultToStatus = (result: 'passed' | 'failed' | 'intractable' | 'inconclusive'): 'passed' | 'failed' | 'parked' | 'pending' => {
+/** factory.artifacts.results.RelitigationTrigger */
+interface RelitigationTrigger {
+  condition: string;
+  check_fn: string;
+  last_evaluated_at: string | null;
+  currently_satisfied: boolean;
+}
+
+/** factory.artifacts.results.EvidenceLedgerEntry */
+interface LedgerEntry {
+  created_at: string;
+  provenance_hash: string;
+  hypothesis_id: string;
+  result: 'passed' | 'falsified' | 'intractable' | 'inconclusive';
+  terminal_state: string;
+  provenance: ProvenanceBlock;
+  uncertainty: UncertaintyBlock;
+  relitigate_if: RelitigationTrigger[];
+  council_verdict_hashes: string[];
+  run_report_hash: string | null;
+  surprise_bits: number | null;
+}
+
+interface LedgerSearch {
+  stale: boolean;
+  served_at: string;
+  results: LedgerEntry[];
+  total_count: number;
+}
+
+/** Map a terminal EvidenceResult onto a StatusPill category. */
+function resultStatus(result: LedgerEntry['result']): StatusType {
   switch (result) {
     case 'passed':
       return 'passed';
-    case 'failed':
+    case 'falsified':
       return 'failed';
     case 'intractable':
       return 'parked';
-    case 'inconclusive':
-      return 'pending';
     default:
       return 'pending';
   }
-};
+}
 
+/**
+ * EvidenceLedger view component. Lists terminated hypotheses and opens a detail
+ * slide-over with the entry's full reproducible record.
+ */
 export const EvidenceLedger: React.FC = () => {
-  const [searchQuery, setSearchQuery] = useState('');
+  const [data, setData] = useState<LedgerSearch | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState<string>('');
   const [resultFilter, setResultFilter] = useState<string>('all');
-  const [domainFilter, setDomainFilter] = useState<string>('all');
-  const [uncertaintyThreshold, setUncertaintyThreshold] = useState<number>(0.8);
-  const [hasDissentOnly, setHasDissentOnly] = useState<boolean>(false);
-  const [hasRelitigateOnly, setHasRelitigateOnly] = useState<boolean>(false);
-  
-  const [auditMode, setAuditMode] = useState<boolean>(false); // C5 Program Direction Audit mode
-  const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
+  const [selected, setSelected] = useState<LedgerEntry | null>(null);
 
   useEffect(() => {
-    logUIAction('EvidenceLedger', 'mount', {});
+    let active = true;
+    logUIAction('EvidenceLedger', 'useEffect[mount]', {});
+
+    async function fetchLedger() {
+      try {
+        const json = await apiGet<LedgerSearch>('/api/ledger/search');
+        if (active) setData(json);
+      } catch (err) {
+        logUIAction('EvidenceLedger', 'fetchError', { error: toErrorMessage(err) });
+        if (active) setError(toErrorMessage(err));
+      }
+    }
+
+    fetchLedger();
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // Filter criteria
-  const filteredEntries = MOCK_LEDGER_ENTRIES.filter((entry) => {
-    const matchesSearch = entry.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          entry.hypothesis_id.toLowerCase().includes(searchQuery.toLowerCase()) ||
-                          entry.parent_gap_id.toLowerCase().includes(searchQuery.toLowerCase());
-    const matchesResult = resultFilter === 'all' || entry.result === resultFilter;
-    const matchesDomain = domainFilter === 'all' || entry.domain === domainFilter;
-    const matchesUncertainty = entry.uncertainty_val <= uncertaintyThreshold;
-    const matchesDissent = !hasDissentOnly || entry.has_dissent;
-    const matchesRelitigate = !hasRelitigateOnly || (entry.relitigate_eligible && entry.relitigate_ready);
-
-    return matchesSearch && matchesResult && matchesDomain && matchesUncertainty && matchesDissent && matchesRelitigate;
+  const entries = data?.results ?? [];
+  const filtered = entries.filter((e) => {
+    const matchesQuery =
+      e.hypothesis_id.toLowerCase().includes(query.toLowerCase()) ||
+      e.provenance_hash.toLowerCase().includes(query.toLowerCase());
+    const matchesResult = resultFilter === 'all' || e.result === resultFilter;
+    return matchesQuery && matchesResult;
   });
 
-  // Sort logic based on mode
-  // Normal Mode: Sort by date descending
-  // Audit Mode: Sort by downstream citations descending to flag high citation + high uncertainty risk
-  const sortedEntries = [...filteredEntries].sort((a, b) => {
-    if (auditMode) {
-      return b.downstream_citations - a.downstream_citations;
-    }
-    return new Date(b.date).getTime() - new Date(a.date).getTime();
-  });
-
-  const selectedEntry = MOCK_LEDGER_ENTRIES.find(e => e.hypothesis_id === selectedEntryId);
-
-  /**
-   * Helper to render the uncertainty horizontal bar indicator
-   * @param point Point estimate value
-   * @param range Range interval array [min, max]
-   */
-  const renderUncertaintyBar = (point: number, range: [number, number]) => {
-    const leftPct = range[0] * 100;
-    const widthPct = (range[1] - range[0]) * 100;
-    const dotPct = point * 100;
-
+  if (error) {
     return (
-      <div style={{ position: 'relative', width: '120px', height: '16px', display: 'flex', alignItems: 'center' }} title={`Uncertainty: ${point.toFixed(2)} (${range[0].toFixed(2)} - ${range[1].toFixed(2)})`}>
-        {/* Track */}
-        <div style={{ width: '100%', height: '2px', backgroundColor: THEME.colors.surface3 }} />
-        
-        {/* Range bar */}
-        <div 
-          style={{ 
-            position: 'absolute', 
-            left: `${leftPct}%`, 
-            width: `${widthPct}%`, 
-            height: '4px', 
-            backgroundColor: point > 0.6 ? THEME.colors.status.failed + '88' : THEME.colors.accent + '88', 
-            borderRadius: '1px' 
-          }} 
-        />
-        
-        {/* Point Estimate Dot */}
-        <div 
-          style={{ 
-            position: 'absolute', 
-            left: `${dotPct}%`, 
-            width: '6px', 
-            height: '6px', 
-            borderRadius: '50%', 
-            backgroundColor: point > 0.6 ? THEME.colors.status.failed : THEME.colors.accent,
-            transform: 'translateX(-3px)'
-          }} 
-        />
+      <div style={{ padding: '40px', minHeight: '100vh', backgroundColor: THEME.colors.background, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <div className="surface-1" style={{ padding: '24px', maxWidth: '500px', width: '100%' }}>
+          <h3 style={{ color: THEME.colors.status.failed, marginBottom: '12px' }}>Ledger Fetch Failure</h3>
+          <p style={{ color: THEME.colors.textSecondary, marginBottom: '20px', fontFamily: THEME.fonts.mono }}>{error}</p>
+          <button className="btn btn-secondary" onClick={() => window.location.reload()}>Retry</button>
+        </div>
       </div>
     );
-  };
+  }
 
-  /**
-   * Triggers a clipboard write for the cryptographic hash.
-   * Logs copying action and gives local alert.
-   * @param hash Text hash
-   */
-  const copyToClipboard = (hash: string) => {
-    logUIAction('EvidenceLedger', 'copyHash', { hash });
-    navigator.clipboard.writeText(hash);
+  return (
+    <div style={{ minHeight: '100vh', backgroundColor: THEME.colors.background, color: THEME.colors.textPrimary, padding: '24px' }}>
+      <h2 style={{ fontSize: '16px', fontWeight: 600, marginBottom: '4px' }}>Evidence Ledger</h2>
+      <p style={{ fontSize: '12px', color: THEME.colors.textTertiary, marginBottom: '20px' }}>
+        Permanent record of terminated hypotheses with reproducible provenance.
+        {data ? ` ${data.total_count} entr${data.total_count === 1 ? 'y' : 'ies'}.` : ''}
+      </p>
+
+      {/* Filters */}
+      <div style={{ display: 'flex', gap: '12px', marginBottom: '16px' }}>
+        <div style={{ position: 'relative', flex: 1, maxWidth: '420px' }}>
+          <Search size={14} color={THEME.colors.textTertiary} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search hypothesis id or provenance hash..."
+            style={{
+              width: '100%',
+              boxSizing: 'border-box',
+              padding: '8px 10px 8px 30px',
+              backgroundColor: THEME.colors.surface2,
+              border: THEME.borders.subtle,
+              borderRadius: THEME.radius.card,
+              color: THEME.colors.textPrimary,
+              fontSize: '13px',
+              fontFamily: THEME.fonts.mono,
+            }}
+          />
+        </div>
+        <select
+          value={resultFilter}
+          onChange={(e) => setResultFilter(e.target.value)}
+          style={{
+            padding: '8px 10px',
+            backgroundColor: THEME.colors.surface2,
+            border: THEME.borders.subtle,
+            borderRadius: THEME.radius.card,
+            color: THEME.colors.textPrimary,
+            fontSize: '13px',
+          }}
+        >
+          <option value="all">All results</option>
+          <option value="passed">Passed</option>
+          <option value="falsified">Falsified</option>
+          <option value="intractable">Intractable</option>
+          <option value="inconclusive">Inconclusive</option>
+        </select>
+      </div>
+
+      {/* Table / loading / empty */}
+      {data === null ? (
+        <div className="surface-1" style={{ height: '240px', borderRadius: THEME.radius.card }} />
+      ) : filtered.length === 0 ? (
+        <div className="empty-state" style={{ marginTop: '24px' }}>
+          <span className="empty-state-text">
+            {entries.length === 0
+              ? 'The Evidence Ledger is empty. Terminated hypotheses will appear here as cycles complete.'
+              : 'No entries match your filters.'}
+          </span>
+        </div>
+      ) : (
+        <div className="dense-table-wrapper" style={{ border: THEME.borders.subtle }}>
+          <table className="dense-table">
+            <thead>
+              <tr>
+                <th>Hypothesis ID</th>
+                <th>Result</th>
+                <th>Metric</th>
+                <th>Point Estimate (95% CI)</th>
+                <th>Terminal State</th>
+                <th>Provenance</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.map((entry) => (
+                <tr
+                  key={entry.provenance_hash}
+                  onClick={() => {
+                    logUIAction('EvidenceLedger', 'selectEntry', { hash: entry.provenance_hash });
+                    setSelected(entry);
+                  }}
+                  style={{ cursor: 'pointer' }}
+                >
+                  <td style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.accent }}>{entry.hypothesis_id}</td>
+                  <td><StatusPill status={resultStatus(entry.result)} label={entry.result} /></td>
+                  <td style={{ fontFamily: THEME.fonts.mono }}>{entry.uncertainty.metric_name}</td>
+                  <td style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.textSecondary }}>
+                    {entry.uncertainty.point_estimate} [{entry.uncertainty.ci_lower}, {entry.uncertainty.ci_upper}]
+                  </td>
+                  <td style={{ color: THEME.colors.textSecondary }}>{entry.terminal_state}</td>
+                  <td style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.textTertiary }}>{entry.provenance_hash.substring(0, 10)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {selected && <LedgerDetailPanel entry={selected} onClose={() => setSelected(null)} />}
+    </div>
+  );
+};
+
+/** Slide-over panel rendering the full reproducible record for one ledger entry. */
+const LedgerDetailPanel: React.FC<{ entry: LedgerEntry; onClose: () => void }> = ({ entry, onClose }) => {
+  const [copied, setCopied] = useState<string | null>(null);
+  const copy = (key: string, value: string) => {
+    navigator.clipboard.writeText(value);
+    setCopied(key);
+    setTimeout(() => setCopied(null), 1200);
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', backgroundColor: THEME.colors.background, color: THEME.colors.textPrimary }}>
-      
-      {/* Top Header & Audit toggle */}
-      <div 
+    <div
+      onClick={onClose}
+      style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', zIndex: 50, display: 'flex', justifyContent: 'flex-end' }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="surface-1"
         style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          padding: '16px 24px',
-          borderBottom: THEME.borders.subtle,
-          backgroundColor: THEME.colors.surface1
+          width: '520px',
+          maxWidth: '92vw',
+          height: '100%',
+          overflowY: 'auto',
+          padding: '24px',
+          borderLeft: THEME.borders.subtle,
+          boxShadow: '-12px 0 32px rgba(0,0,0,0.4)',
         }}
       >
-        <div>
-          <h2 style={{ fontSize: '16px', fontWeight: 600, margin: 0 }}>Evidence Ledger Archive</h2>
-          <span style={{ fontSize: '11px', color: THEME.colors.textTertiary }}>
-            Cryptographically sealed repository of computational findings and proof of simulation.
-          </span>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <button
-            onClick={() => {
-              logUIAction('EvidenceLedger', 'toggleAuditMode', { targetState: !auditMode });
-              setAuditMode(!auditMode);
-            }}
-            style={{
-              padding: '6px 12px',
-              backgroundColor: auditMode ? THEME.colors.alpha.failed : 'transparent',
-              border: auditMode ? `1px solid ${THEME.colors.status.failed}4D` : THEME.borders.subtle,
-              borderRadius: THEME.radius.card,
-              color: auditMode ? THEME.colors.status.failed : THEME.colors.textSecondary,
-              fontSize: '12px',
-              fontWeight: 600,
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px'
-            }}
-          >
-            <AlertTriangle size={14} />
-            {auditMode ? 'C5 Audit Mode: ACTIVE' : 'Trigger C5 Audit Mode'}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '20px' }}>
+          <div>
+            <h3 style={{ fontSize: '16px', fontFamily: THEME.fonts.mono, color: THEME.colors.accent, margin: '0 0 6px' }}>
+              {entry.hypothesis_id}
+            </h3>
+            <StatusPill status={resultStatus(entry.result)} label={entry.result} />
+          </div>
+          <button onClick={onClose} aria-label="Close detail panel" style={{ background: 'none', border: 'none', color: THEME.colors.textTertiary, cursor: 'pointer' }}>
+            <X size={18} />
           </button>
         </div>
-      </div>
 
-      {/* Main content area */}
-      <div style={{ display: 'flex', flex: 1, overflow: 'hidden', position: 'relative' }}>
-        
-        {/* Results column */}
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflowY: 'auto', padding: '20px' }}>
-          
-          {/* Top Filter Strip */}
-          <div 
-            className="surface-1" 
-            style={{ 
-              padding: '16px', 
-              border: THEME.borders.subtle, 
-              borderRadius: THEME.radius.card,
-              marginBottom: '20px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px'
-            }}
-          >
-            {/* Search Input */}
-            <div style={{ position: 'relative' }}>
-              <Search size={14} color={THEME.colors.textTertiary} style={{ position: 'absolute', left: '12px', top: '12px' }} />
-              <input
-                type="text"
-                placeholder="Search ledger claims, hypothesis SHA-256 prefixes..."
-                style={{
-                  width: '100%',
-                  padding: '9px 12px 9px 36px',
-                  backgroundColor: THEME.colors.surface2,
-                  border: THEME.borders.subtle,
-                  borderRadius: THEME.radius.card,
-                  color: THEME.colors.textPrimary,
-                  fontSize: '12px'
-                }}
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-            </div>
-
-            {/* Faceted Filters & Slider */}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px', alignItems: 'center' }}>
-              
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <select
-                  className="form-input"
-                  style={{ padding: '4px 8px', fontSize: '11px', width: '120px', backgroundColor: THEME.colors.surface2, border: THEME.borders.subtle }}
-                  value={resultFilter}
-                  onChange={(e) => setResultFilter(e.target.value)}
-                >
-                  <option value="all">All Verdicts</option>
-                  <option value="passed">Passed</option>
-                  <option value="failed">Failed</option>
-                  <option value="intractable">Intractable</option>
-                  <option value="inconclusive">Inconclusive</option>
-                </select>
-
-                <select
-                  className="form-input"
-                  style={{ padding: '4px 8px', fontSize: '11px', width: '120px', backgroundColor: THEME.colors.surface2, border: THEME.borders.subtle }}
-                  value={domainFilter}
-                  onChange={(e) => setDomainFilter(e.target.value)}
-                >
-                  <option value="all">All Domains</option>
-                  <option value="plasma">Plasma</option>
-                  <option value="CFD">CFD</option>
-                  <option value="DFT">DFT</option>
-                </select>
-              </div>
-
-              {/* Uncertainty slider */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <span style={{ fontSize: '11px', color: THEME.colors.textSecondary, whiteSpace: 'nowrap' }}>Uncertainty Limit:</span>
-                <input
-                  type="range"
-                  min="0.1"
-                  max="1.0"
-                  step="0.05"
-                  style={{ width: '100px', accentColor: THEME.colors.accent }}
-                  value={uncertaintyThreshold}
-                  onChange={(e) => setUncertaintyThreshold(parseFloat(e.target.value))}
-                />
-                <span style={{ fontFamily: THEME.fonts.mono, fontSize: '11px', color: THEME.colors.accent, width: '30px' }}>
-                  {uncertaintyThreshold.toFixed(2)}
-                </span>
-              </div>
-
-              {/* Checkboxes */}
-              <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: THEME.colors.textSecondary, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={hasDissentOnly}
-                    onChange={(e) => setHasDissentOnly(e.target.checked)}
-                    style={{ cursor: 'pointer' }}
-                  />
-                  Has Council Dissent
-                </label>
-
-                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', color: THEME.colors.textSecondary, cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={hasRelitigateOnly}
-                    onChange={(e) => setHasRelitigateOnly(e.target.checked)}
-                    style={{ cursor: 'pointer' }}
-                  />
-                  Ready to Re-litigate
-                </label>
-              </div>
-
-            </div>
-
-          </div>
-
-          {/* Audit Alert Banner in Audit Mode */}
-          {auditMode && (
-            <div 
-              style={{
-                padding: '12px 16px',
-                backgroundColor: THEME.colors.alpha.failed,
-                border: `1px solid ${THEME.colors.status.failed}4D`,
-                borderLeft: `4px solid ${THEME.colors.status.failed}`,
-                borderRadius: THEME.radius.card,
-                color: THEME.colors.status.failed,
-                fontSize: '12px',
-                marginBottom: '16px',
-                lineHeight: 1.4
-              }}
-            >
-              <strong>⚠ Hallucination Compounding Audit:</strong> Displaying entries sorted by citation impact. Highlighted items represent research findings heavily cited by subsequent cycles but exhibiting high uncertainty (&gt; 0.60) or unresolved council dissents. These must be targeted for immediate C5 re-deliberation or high-fidelity simulation audits.
-            </div>
+        <DetailSection title="Terminal State">
+          <p style={{ fontSize: '13px', color: THEME.colors.textPrimary, margin: 0 }}>{entry.terminal_state}</p>
+          {entry.surprise_bits !== null && (
+            <p style={{ fontSize: '12px', color: THEME.colors.textTertiary, fontFamily: THEME.fonts.mono, marginTop: '6px' }}>
+              surprise: {entry.surprise_bits} bits
+            </p>
           )}
+        </DetailSection>
 
-          {/* Results Cards List */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-            {sortedEntries.length === 0 ? (
-              <div className="empty-state">
-                <span className="empty-state-text">No matching evidence registered in the ledger.</span>
+        <DetailSection title="Uncertainty">
+          <KeyVal k="Metric" v={entry.uncertainty.metric_name} />
+          <KeyVal k="Point estimate" v={String(entry.uncertainty.point_estimate)} />
+          <KeyVal k="95% CI" v={`[${entry.uncertainty.ci_lower}, ${entry.uncertainty.ci_upper}]`} />
+          <KeyVal k="CI method" v={entry.uncertainty.ci_method} />
+          <KeyVal k="Seeds" v={String(entry.uncertainty.n_seeds)} />
+        </DetailSection>
+
+        <DetailSection title="Reproducible Provenance">
+          <CopyableRow label="entry hash" value={entry.provenance_hash} copied={copied === 'entry'} onCopy={() => copy('entry', entry.provenance_hash)} />
+          <CopyableRow label="code" value={entry.provenance.code_hash} copied={copied === 'code'} onCopy={() => copy('code', entry.provenance.code_hash)} />
+          <CopyableRow label="env" value={entry.provenance.env_hash} copied={copied === 'env'} onCopy={() => copy('env', entry.provenance.env_hash)} />
+          <CopyableRow label="input" value={entry.provenance.input_hash} copied={copied === 'input'} onCopy={() => copy('input', entry.provenance.input_hash)} />
+          {entry.provenance.simulator_id && <KeyVal k="Simulator" v={`${entry.provenance.simulator_id}${entry.provenance.simulator_version ? ' @ ' + entry.provenance.simulator_version : ''}`} />}
+          {entry.provenance.seed !== null && <KeyVal k="Seed" v={String(entry.provenance.seed)} />}
+          {entry.provenance.container_sha && <CopyableRow label="container" value={entry.provenance.container_sha} copied={copied === 'container'} onCopy={() => copy('container', entry.provenance.container_sha!)} />}
+        </DetailSection>
+
+        {entry.relitigate_if.length > 0 && (
+          <DetailSection title="Relitigation Triggers">
+            {entry.relitigate_if.map((t, i) => (
+              <div key={i} style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', marginBottom: '8px' }}>
+                <StatusPill status={t.currently_satisfied ? 'passed' : 'pending'} label={t.currently_satisfied ? 'met' : 'unmet'} />
+                <span style={{ fontSize: '12px', color: THEME.colors.textSecondary }}>{t.condition}</span>
               </div>
-            ) : (
-              sortedEntries.map((entry) => {
-                const isSelected = entry.hypothesis_id === selectedEntryId;
-                const isHighRisk = auditMode && entry.downstream_citations > 5 && (entry.uncertainty_val > 0.60 || entry.has_dissent);
-                
-                return (
-                  <div
-                    key={entry.hypothesis_id}
-                    className="surface-1 hover-elevate"
-                    onClick={() => {
-                      logUIAction('EvidenceLedger', 'select_ledger_entry', { id: entry.hypothesis_id });
-                      setSelectedEntryId(entry.hypothesis_id);
-                    }}
-                    style={{
-                      padding: '16px',
-                      cursor: 'pointer',
-                      border: isHighRisk ? `1px solid ${THEME.colors.status.failed}6A` : isSelected ? THEME.borders.active : THEME.borders.subtle,
-                      backgroundColor: isHighRisk ? THEME.colors.alpha.failed : 'transparent',
-                      borderLeft: isSelected ? `4px solid ${THEME.colors.accent}` : isHighRisk ? `4px solid ${THEME.colors.status.failed}` : `4px solid transparent`,
-                      transition: 'all 0.15s ease'
-                    }}
-                  >
-                    
-                    {/* Card Top Row */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '8px' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <span style={{ fontFamily: THEME.fonts.mono, fontSize: '11px', color: THEME.colors.accent }}>
-                          {entry.hypothesis_id}
-                        </span>
-                        <span style={{ fontSize: '10px', color: THEME.colors.textTertiary }}>
-                          parent: {entry.parent_gap_id}
-                        </span>
-                      </div>
-                      
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        {entry.has_dissent && (
-                          <span 
-                            style={{
-                              padding: '2px 6px',
-                              backgroundColor: THEME.colors.alpha.dissent,
-                              border: `1px solid ${THEME.colors.status.dissent}3D`,
-                              borderRadius: THEME.radius.card,
-                              fontSize: '10px',
-                              color: THEME.colors.status.dissent,
-                              fontWeight: 500
-                            }}
-                          >
-                            Dissent ({entry.dissent_count})
-                          </span>
-                        )}
-                        
-                        {entry.relitigate_eligible && entry.relitigate_ready && (
-                          <span 
-                            style={{
-                              padding: '2px 6px',
-                              backgroundColor: THEME.colors.alpha.pending,
-                              border: `1px solid ${THEME.colors.status.pending}4D`,
-                              borderRadius: THEME.radius.card,
-                              fontSize: '10px',
-                              color: THEME.colors.status.pending,
-                              fontWeight: 500
-                            }}
-                          >
-                            Re-litigate
-                          </span>
-                        )}
-
-                        <StatusPill status={mapResultToStatus(entry.result)} label={entry.result} />
-                      </div>
-                    </div>
-
-                    {/* Card Title */}
-                    <h3 style={{ fontSize: '13px', fontWeight: 500, margin: '0 0 10px 0', color: THEME.colors.textPrimary, lineHeight: 1.4 }}>
-                      {entry.title}
-                    </h3>
-
-                    {/* Card Snippet excerpt */}
-                    <p style={{ margin: '0 0 12px 0', fontSize: '12px', color: THEME.colors.textSecondary }}>
-                      {entry.snippet}
-                    </p>
-
-                    {/* Card Bottom Row Metadata */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: `1px solid ${THEME.colors.surface3}`, paddingTop: '10px' }}>
-                      <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
-                        <span style={{ fontSize: '10px', color: THEME.colors.textTertiary }}>
-                          Date: {new Date(entry.date).toLocaleDateString()}
-                        </span>
-                        <span style={{ fontSize: '10px', color: THEME.colors.textTertiary, fontFamily: THEME.fonts.mono }}>
-                          Cost: ${entry.cost_usd.toFixed(2)}
-                        </span>
-                        
-                        {auditMode && (
-                          <span style={{ fontSize: '11px', color: THEME.colors.textSecondary, fontWeight: 600 }}>
-                            Impact: {entry.downstream_citations} citations
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Uncertainty Quantification meter */}
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <span style={{ fontSize: '10px', color: THEME.colors.textTertiary }}>UQ:</span>
-                        {renderUncertaintyBar(entry.uncertainty_val, entry.uncertainty_range)}
-                      </div>
-                    </div>
-
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-        </div>
-
-        {/* Slide-over details drawer from right */}
-        {selectedEntry && (
-          <aside 
-            className="surface-1 scrollbar-custom"
-            style={{
-              position: 'absolute',
-              right: 0,
-              top: 0,
-              bottom: 0,
-              width: '460px',
-              borderLeft: THEME.borders.subtle,
-              display: 'flex',
-              flexDirection: 'column',
-              boxShadow: '-10px 0 30px rgba(0,0,0,0.5)',
-              zIndex: 10,
-              animation: 'slideIn 0.25s ease-out'
-            }}
-          >
-            {/* Drawer Header */}
-            <div 
-              style={{
-                padding: '16px 20px',
-                borderBottom: THEME.borders.subtle,
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                backgroundColor: THEME.colors.surface2
-              }}
-            >
-              <div>
-                <span style={{ fontSize: '10px', color: THEME.colors.textTertiary, textTransform: 'uppercase' }}>Evidence Details</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <h3 style={{ margin: 0, fontSize: '14px', fontFamily: THEME.fonts.mono }}>{selectedEntry.hypothesis_id}</h3>
-                  <StatusPill status={mapResultToStatus(selectedEntry.result)} label={selectedEntry.result} />
-                </div>
-              </div>
-              <button 
-                onClick={() => setSelectedEntryId(null)}
-                style={{ backgroundColor: 'transparent', border: 'none', color: THEME.colors.textSecondary, cursor: 'pointer', padding: '4px' }}
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            {/* Drawer Content */}
-            <div style={{ padding: '20px', flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '20px' }}>
-              
-              {/* Core Claim */}
-              <div>
-                <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, textTransform: 'uppercase', display: 'block', marginBottom: '6px' }}>Verified Claim</span>
-                <p style={{ margin: 0, fontSize: '13px', fontWeight: 500, lineHeight: 1.5 }}>{selectedEntry.title}</p>
-              </div>
-
-              {/* Provenance Audit */}
-              <div>
-                <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, textTransform: 'uppercase', display: 'block', marginBottom: '8px' }}>
-                  Cryptographic Provenance
-                </span>
-                
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', backgroundColor: THEME.colors.surface2, padding: '12px', border: THEME.borders.subtle, borderRadius: THEME.radius.card }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px' }}>
-                    <span style={{ color: THEME.colors.textTertiary }}>Code Hash:</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <code style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.accent }}>{selectedEntry.provenance.code_hash}</code>
-                      <button onClick={() => copyToClipboard(selectedEntry.provenance.code_hash)} style={{ background: 'none', border: 'none', color: THEME.colors.textTertiary, cursor: 'pointer' }}>
-                        <Copy size={12} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px' }}>
-                    <span style={{ color: THEME.colors.textTertiary }}>Env Hash:</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <code style={{ fontFamily: THEME.fonts.mono }}>{selectedEntry.provenance.env_hash}</code>
-                      <button onClick={() => copyToClipboard(selectedEntry.provenance.env_hash)} style={{ background: 'none', border: 'none', color: THEME.colors.textTertiary, cursor: 'pointer' }}>
-                        <Copy size={12} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px' }}>
-                    <span style={{ color: THEME.colors.textTertiary }}>Container SHA:</span>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                      <code style={{ fontFamily: THEME.fonts.mono }} title={selectedEntry.provenance.container_sha}>
-                        {selectedEntry.provenance.container_sha.substring(0, 16)}...
-                      </code>
-                      <button onClick={() => copyToClipboard(selectedEntry.provenance.container_sha)} style={{ background: 'none', border: 'none', color: THEME.colors.textTertiary, cursor: 'pointer' }}>
-                        <Copy size={12} />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px' }}>
-                    <span style={{ color: THEME.colors.textTertiary }}>Execution Seed:</span>
-                    <span style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.textSecondary }}>{selectedEntry.provenance.seed}</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Uncertainty Quantification Details */}
-              <div>
-                <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, textTransform: 'uppercase', display: 'block', marginBottom: '8px' }}>
-                  Uncertainty Quantification (UQ)
-                </span>
-                
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px' }}>
-                    <span>Bayesian Error Bounds:</span>
-                    <strong style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.accent }}>
-                      ±{(selectedEntry.uncertainty_range[1] - selectedEntry.uncertainty_val).toFixed(2)}
-                    </strong>
-                  </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px' }}>
-                    <span>Point Estimate Risk:</span>
-                    <strong style={{ fontFamily: THEME.fonts.mono }}>{(selectedEntry.uncertainty_val * 100).toFixed(0)}%</strong>
-                  </div>
-                  
-                  <div style={{ fontSize: '11px', color: THEME.colors.textTertiary, lineHeight: 1.4 }}>
-                    Derived from 4 parallel simulations on the high-fidelity ladder grid. Meets the standard deviation target bound of &lt; 0.15 for publication.
-                  </div>
-                </div>
-              </div>
-
-              {/* Relitigation Criteria */}
-              <div>
-                <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, textTransform: 'uppercase', display: 'block', marginBottom: '8px' }}>
-                  Relitigation Checklists
-                </span>
-
-                {selectedEntry.relitigate_eligible ? (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    {selectedEntry.relitigate_if.map((item, idx) => (
-                      <div 
-                        key={idx}
-                        style={{ 
-                          display: 'flex', 
-                          alignItems: 'flex-start', 
-                          gap: '8px', 
-                          fontSize: '12px',
-                          padding: '8px',
-                          borderRadius: THEME.radius.card,
-                          backgroundColor: item.status === 'met' ? THEME.colors.alpha.passed : THEME.colors.surface2,
-                          border: item.status === 'met' ? `1px solid ${THEME.colors.status.passed}2A` : THEME.borders.subtle
-                        }}
-                      >
-                        <span style={{ marginTop: '2px' }}>
-                          {item.status === 'met' ? (
-                            <CheckCircle size={14} color={THEME.colors.status.passed} />
-                          ) : (
-                            <AlertTriangle size={14} color={THEME.colors.status.pending} />
-                          )}
-                        </span>
-                        <div>
-                          <span style={{ display: 'block', color: THEME.colors.textPrimary }}>{item.condition}</span>
-                          <span style={{ fontSize: '10px', color: item.status === 'met' ? THEME.colors.status.passed : THEME.colors.textTertiary }}>
-                            Status: {item.status === 'met' ? 'Trigger condition met' : 'Awaiting parameters'}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                    
-                    {selectedEntry.relitigate_ready && (
-                      <button
-                        className="btn btn-primary"
-                        onClick={() => {
-                          logUIAction('EvidenceLedger', 're_litigate_click', { id: selectedEntry.hypothesis_id });
-                          alert(`Re-litigation queue scheduled for cycle ${selectedEntry.hypothesis_id}`);
-                        }}
-                        style={{ width: '100%', marginTop: '8px' }}
-                      >
-                        Re-litigate Invalidate Run
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  <span style={{ fontSize: '12px', color: THEME.colors.textSecondary }}>
-                    No automated relitigation rules bound to this hypothesis spec.
-                  </span>
-                )}
-              </div>
-
-            </div>
-          </aside>
+            ))}
+          </DetailSection>
         )}
 
+        {(entry.council_verdict_hashes.length > 0 || entry.run_report_hash) && (
+          <DetailSection title="Linked Artifacts">
+            {entry.council_verdict_hashes.map((h) => (
+              <KeyVal key={h} k="Council verdict" v={h.substring(0, 16)} />
+            ))}
+            {entry.run_report_hash && <KeyVal k="Run report" v={entry.run_report_hash.substring(0, 16)} />}
+          </DetailSection>
+        )}
       </div>
     </div>
   );
 };
+
+const DetailSection: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
+  <div style={{ marginBottom: '24px', borderTop: `1px solid ${THEME.colors.surface3}`, paddingTop: '16px' }}>
+    <h4 style={{ fontSize: '11px', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: THEME.colors.textTertiary, margin: '0 0 12px' }}>{title}</h4>
+    {children}
+  </div>
+);
+
+const KeyVal: React.FC<{ k: string; v: string }> = ({ k, v }) => (
+  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', marginBottom: '6px', fontSize: '12px' }}>
+    <span style={{ color: THEME.colors.textTertiary }}>{k}</span>
+    <span style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.textPrimary, textAlign: 'right', wordBreak: 'break-all' }}>{v}</span>
+  </div>
+);
+
+const CopyableRow: React.FC<{ label: string; value: string; copied: boolean; onCopy: () => void }> = ({ label, value, copied, onCopy }) => (
+  <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', marginBottom: '6px', fontSize: '12px', alignItems: 'center' }}>
+    <span style={{ color: THEME.colors.textTertiary }}>{label}</span>
+    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+      <span style={{ fontFamily: THEME.fonts.mono, color: THEME.colors.textSecondary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '260px' }}>{value}</span>
+      <button onClick={onCopy} aria-label={`Copy ${label}`} style={{ background: 'none', border: 'none', color: THEME.colors.textTertiary, cursor: 'pointer', padding: 0, flexShrink: 0 }}>
+        {copied ? <Check size={12} color={THEME.colors.status.passed} /> : <Copy size={12} />}
+      </button>
+    </div>
+  </div>
+);

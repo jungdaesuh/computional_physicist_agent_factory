@@ -13,6 +13,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { THEME, logUIAction } from '../components/theme';
+import { apiGet, apiMutate, toErrorMessage } from '../api/client';
 import { StatusPill } from '../components/StatusPill';
 
 // Types aligning with the backend schema
@@ -36,6 +37,15 @@ export interface ReportDetailResponse {
   stale: boolean;
   served_at: string;
   report: RunReport;
+}
+
+/** POST /api/approve and /api/reject response (responses.G6DecisionResponse). */
+interface G6DecisionResult {
+  decision: 'approve' | 'reject';
+  target_id: string;
+  operator: string;
+  recorded: boolean;
+  event_id: string;
 }
 
 export interface RunReportReaderProps {
@@ -104,6 +114,8 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
   const [rejectionReason, setRejectionReason] = useState<string>('');
   const [showTriageModal, setShowTriageModal] = useState<'approve' | 'reject' | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
+  // Surfaced approve/reject failure shown inside the triage modal (replaces alert()).
+  const [triageError, setTriageError] = useState<string | null>(null);
 
   // Fetch report payload on mount or hash change
   useEffect(() => {
@@ -113,19 +125,17 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
 
     async function fetchReport() {
       try {
-        const response = await fetch(`/api/reports/${reportId}`);
-        if (!response.ok) {
-          throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const data: ReportDetailResponse = await response.json();
+        const data = await apiGet<ReportDetailResponse>(
+          `/api/reports/${encodeURIComponent(reportId)}`
+        );
         if (active) {
           setReport(data.report);
           setLoading(false);
         }
       } catch (err) {
-        logUIAction('RunReportReader', 'fetchError', { error: String(err) });
+        logUIAction('RunReportReader', 'fetchError', { error: toErrorMessage(err) });
         if (active) {
-          setError(String(err));
+          setError(toErrorMessage(err));
           setLoading(false);
         }
       }
@@ -145,22 +155,15 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
     e.preventDefault();
     if (!report || !operatorName || !signingKey) return;
     
-    logUIAction('RunReportReader', 'handleApprove', { reportId, operatorName });
+    logUIAction('RunReportReader', 'handleApprove', { reportId });
     setIsSubmitting(true);
+    setTriageError(null);
 
     try {
-      const response = await fetch(`/api/approve/${report.provenance_hash}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          operator: operatorName,
-          signature: signingKey,
-        }),
+      await apiMutate<G6DecisionResult>(`/api/approve/${encodeURIComponent(report.provenance_hash)}`, {
+        operator: operatorName,
+        signature: signingKey,
       });
-
-      if (!response.ok) {
-        throw new Error(`Approve API returned status: ${response.status}`);
-      }
 
       // Success transition
       setReport((prev) => {
@@ -177,8 +180,9 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
         onTriageComplete('approved');
       }
     } catch (err) {
-      console.error('Approve failed:', err);
-      alert(`Approval transmission error: ${err}`);
+      const message = toErrorMessage(err);
+      logUIAction('RunReportReader', 'approveError', { error: message });
+      setTriageError(message);
     } finally {
       setIsSubmitting(false);
     }
@@ -192,30 +196,24 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
     e.preventDefault();
     if (!report || !operatorName || !rejectionReason) return;
     
-    logUIAction('RunReportReader', 'handleReject', { reportId, operatorName, rejectionReason });
+    logUIAction('RunReportReader', 'handleReject', { reportId });
     setIsSubmitting(true);
+    setTriageError(null);
 
     try {
-      const response = await fetch(`/api/reject/${report.provenance_hash}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          operator: operatorName,
-          reason: rejectionReason,
-        }),
+      await apiMutate<G6DecisionResult>(`/api/reject/${encodeURIComponent(report.provenance_hash)}`, {
+        operator: operatorName,
+        reason: rejectionReason,
       });
-
-      if (!response.ok) {
-        throw new Error(`Reject API returned status: ${response.status}`);
-      }
 
       setShowTriageModal(null);
       if (onTriageComplete) {
         onTriageComplete('rejected');
       }
     } catch (err) {
-      console.error('Rejection failed:', err);
-      alert(`Rejection transmission error: ${err}`);
+      const message = toErrorMessage(err);
+      logUIAction('RunReportReader', 'rejectError', { error: message });
+      setTriageError(message);
     } finally {
       setIsSubmitting(false);
     }
@@ -246,14 +244,6 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
     );
   }
 
-  // Define structured simulation parameters representing standard stellarator metrics
-  const physicsMetadata = {
-    magneticAxisResidue: '1.42e-6',
-    volumeAveragedBeta: '4.85%',
-    forceBalanceResidual: '3.12e-5 T/m',
-    provenanceTag: report.provenance_hash.substring(0, 7)
-  };
-
   return (
     <div style={{ backgroundColor: THEME.colors.background, minHeight: '100vh', padding: '24px', color: THEME.colors.textPrimary }}>
       
@@ -278,7 +268,7 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px', fontSize: '12px', color: THEME.colors.textSecondary, fontFamily: THEME.fonts.mono }}>
           <span>Candidate: {report.hypothesis_id}</span>
           <span>•</span>
-          <span>Hash: <span className="hash-chip" title={report.provenance_hash}>{physicsMetadata.provenanceTag}</span></span>
+          <span>Hash: <span className="hash-chip" title={report.provenance_hash}>{report.provenance_hash.substring(0, 7)}</span></span>
           <span>•</span>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
             Status: 
@@ -301,35 +291,6 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
             <p style={{ fontSize: '12.5px', lineHeight: 1.6, color: THEME.colors.textPrimary, fontStyle: 'italic', textAlign: 'justify' }}>
               {report.abstract}
             </p>
-          </div>
-
-          {/* Physics Metadata Tri-column */}
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(3, 1fr)',
-              gap: '16px',
-              marginBottom: '24px'
-            }}
-          >
-            <div className="surface-1" style={{ padding: '12px 16px', border: THEME.borders.subtle, textAlign: 'center' }}>
-              <span style={{ fontSize: '10px', color: THEME.colors.textTertiary, textTransform: 'uppercase', display: 'block' }}>Magnetic Axis Residue</span>
-              <span style={{ fontFamily: THEME.fonts.mono, fontSize: '16px', fontWeight: 700, color: THEME.colors.accent, marginTop: '4px', display: 'block' }}>
-                {physicsMetadata.magneticAxisResidue}
-              </span>
-            </div>
-            <div className="surface-1" style={{ padding: '12px 16px', border: THEME.borders.subtle, textAlign: 'center' }}>
-              <span style={{ fontSize: '10px', color: THEME.colors.textTertiary, textTransform: 'uppercase', display: 'block' }}>Volume-Averaged Beta</span>
-              <span style={{ fontFamily: THEME.fonts.mono, fontSize: '16px', fontWeight: 700, color: THEME.colors.status.passed, marginTop: '4px', display: 'block' }}>
-                {physicsMetadata.volumeAveragedBeta}
-              </span>
-            </div>
-            <div className="surface-1" style={{ padding: '12px 16px', border: THEME.borders.subtle, textAlign: 'center' }}>
-              <span style={{ fontSize: '10px', color: THEME.colors.textTertiary, textTransform: 'uppercase', display: 'block' }}>Force Balance Residual</span>
-              <span style={{ fontFamily: THEME.fonts.mono, fontSize: '16px', fontWeight: 700, color: THEME.colors.status.pending, marginTop: '4px', display: 'block' }}>
-                {physicsMetadata.forceBalanceResidual}
-              </span>
-            </div>
           </div>
 
           {/* LaTeX Block Monospace reader */}
@@ -364,37 +325,22 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
             </pre>
           </div>
 
-          {/* Standard Figure Box */}
-          <div className="surface-1" style={{ padding: '16px', border: THEME.borders.subtle, marginTop: '24px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-            <span style={{ fontSize: '11px', color: THEME.colors.textSecondary, textTransform: 'uppercase', alignSelf: 'flex-start', marginBottom: '12px' }}>
-              Embedded Artifact Plot
+          {/* Figure artifacts referenced by the manuscript (real paths) */}
+          <div className="surface-1" style={{ padding: '16px', border: THEME.borders.subtle, marginTop: '24px' }}>
+            <span style={{ fontSize: '11px', color: THEME.colors.textSecondary, textTransform: 'uppercase', display: 'block', marginBottom: '12px' }}>
+              Figure Artifacts ({report.figure_paths.length})
             </span>
-            <div
-              style={{
-                width: '100%',
-                maxWidth: '500px',
-                height: '240px',
-                backgroundColor: THEME.colors.surface2,
-                border: '1px dashed #222226',
-                borderRadius: THEME.radius.card,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                flexDirection: 'column',
-                gap: '8px'
-              }}
-            >
-              {/* Simulation grid mockup vector */}
-              <svg width="200" height="120" viewBox="0 0 200 120" style={{ opacity: 0.8 }}>
-                <path d="M10 110 Q 50 10, 100 80 T 190 20" fill="none" stroke={THEME.colors.accent} strokeWidth="2" />
-                <path d="M10 110 Q 70 40, 120 100 T 190 40" fill="none" stroke={THEME.colors.status.running} strokeWidth="1.5" strokeDasharray="3,3" />
-                <line x1="10" y1="10" x2="10" y2="110" stroke="#222226" />
-                <line x1="10" y1="110" x2="190" y2="110" stroke="#222226" />
-              </svg>
-              <span style={{ fontSize: '11px', fontFamily: THEME.fonts.mono, color: THEME.colors.textSecondary }}>
-                Figure 1: Fourier convergence vs. scaling penalty (DESC solver)
-              </span>
-            </div>
+            {report.figure_paths.length === 0 ? (
+              <span style={{ fontSize: '12px', color: THEME.colors.textTertiary }}>No figures attached to this report.</span>
+            ) : (
+              <ul style={{ margin: 0, paddingLeft: '18px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {report.figure_paths.map((path) => (
+                  <li key={path} style={{ fontFamily: THEME.fonts.mono, fontSize: '12px', color: THEME.colors.textSecondary, wordBreak: 'break-all' }}>
+                    {path}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
 
           {/* Manuscript BibTeX */}
@@ -448,6 +394,7 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
                   style={{ width: '100%' }}
                   onClick={() => {
                     logUIAction('RunReportReader', 'trigger_approve_modal', {});
+                    setTriageError(null);
                     setShowTriageModal('approve');
                   }}
                 >
@@ -458,6 +405,7 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
                   style={{ width: '100%', borderColor: THEME.colors.status.failed, color: THEME.colors.status.failed }}
                   onClick={() => {
                     logUIAction('RunReportReader', 'trigger_reject_modal', {});
+                    setTriageError(null);
                     setShowTriageModal('reject');
                   }}
                 >
@@ -550,6 +498,20 @@ export const RunReportReader: React.FC<RunReportReaderProps> = ({
                   </div>
                 )}
               </div>
+
+              {triageError && (
+                <p
+                  role="alert"
+                  style={{
+                    fontSize: '12px',
+                    fontFamily: THEME.fonts.mono,
+                    color: THEME.colors.status.failed,
+                    margin: '0 0 16px',
+                  }}
+                >
+                  {triageError}
+                </p>
+              )}
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px' }}>
                 <button

@@ -26,13 +26,14 @@ import {
 } from 'lucide-react';
 
 import { THEME, logUIAction } from './components/theme';
+import { apiGet } from './api/client';
 import { MissionControl } from './views/MissionControl';
 import { DeliberationView } from './views/DeliberationView';
 import { RunReportReader } from './views/RunReportReader';
 import { Settings } from './views/Settings';
 import { CatalogBrowser } from './views/CatalogBrowser';
 import { EvidenceLedger } from './views/EvidenceLedger';
-import { ComponentShowcase } from './components/ComponentShowcase';
+import { CycleDetail } from './views/CycleDetail';
 
 /**
  * Route wrapper for DeliberationView to extract sessionId parameter.
@@ -53,6 +54,23 @@ const ReportRouteWrapper: React.FC = () => {
 };
 
 /**
+ * Route wrapper for CycleDetail to extract the cycleId parameter.
+ * @returns React.JSX.Element
+ */
+const CycleRouteWrapper: React.FC = () => {
+  const { cycleId } = useParams<{ cycleId: string }>();
+  return <CycleDetail cycleId={cycleId || ''} />;
+};
+
+/** Real build/runtime identity from GET /api/provenance. */
+interface ProvenanceData {
+  git_commit: string;
+  git_commit_full: string;
+  git_branch: string;
+  factory_running: boolean;
+}
+
+/**
  * The Root App Component with Sidebar Layout.
  * @returns React.JSX.Element
  */
@@ -60,12 +78,26 @@ export default function App(): React.JSX.Element {
   const location = useLocation();
   const [isCollapsed, setIsCollapsed] = useState<boolean>(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [provenance, setProvenance] = useState<ProvenanceData | null>(null);
 
-  // Mock provenance hashes for the running system
-  const provenance = {
-    gitCommit: 'a1b2c3d4e5f6',
-    containerSha: 'sha256:8f2d1e0c3b9a...'
-  };
+  // Fetch real build/runtime identity for the footer; poll for the live flag.
+  useEffect(() => {
+    let active = true;
+    async function fetchProvenance() {
+      try {
+        const json = await apiGet<ProvenanceData>('/api/provenance');
+        if (active) setProvenance(json);
+      } catch {
+        /* footer omits provenance if the server is unreachable */
+      }
+    }
+    fetchProvenance();
+    const interval = setInterval(fetchProvenance, 10000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, []);
 
   useEffect(() => {
     logUIAction('App', 'mount', { path: location.pathname });
@@ -155,6 +187,7 @@ export default function App(): React.JSX.Element {
                 transition: 'color 0.15s ease'
               }}
               title="Collapse Sidebar"
+              aria-label="Collapse sidebar"
             >
               <ChevronLeft size={16} />
             </button>
@@ -179,6 +212,7 @@ export default function App(): React.JSX.Element {
                 backgroundColor: THEME.colors.surface2
               }}
               title="Expand Sidebar"
+              aria-label="Expand sidebar"
             >
               <ChevronRight size={14} />
             </button>
@@ -236,22 +270,27 @@ export default function App(): React.JSX.Element {
           {isCollapsed ? (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px' }}>
               <button
-                onClick={() => copyProvenanceHash('git', provenance.gitCommit)}
+                onClick={() => provenance && copyProvenanceHash('git', provenance.git_commit_full)}
                 style={{ background: 'none', border: 'none', color: THEME.colors.textTertiary, cursor: 'pointer', padding: '2px' }}
-                title="Copy Commit Hash"
+                title="Copy commit hash"
+                aria-label="Copy full git commit hash"
               >
                 {copiedField === 'git' ? <Check size={12} color={THEME.colors.status.passed} /> : <Copy size={12} />}
               </button>
+              <span
+                title={provenance?.factory_running ? 'Factory running' : 'Factory idle'}
+                style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: provenance?.factory_running ? THEME.colors.status.passed : THEME.colors.status.pending }}
+              />
             </div>
           ) : (
             <>
-              {/* Copyable Commit Hash */}
+              {/* Commit (real git HEAD) */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span>commit:</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <span style={{ color: THEME.colors.textSecondary }}>{provenance.gitCommit.substring(0, 7)}</span>
+                  <span style={{ color: THEME.colors.textSecondary }}>{provenance ? provenance.git_commit.substring(0, 7) : '—'}</span>
                   <button
-                    onClick={() => copyProvenanceHash('git', provenance.gitCommit)}
+                    onClick={() => provenance && copyProvenanceHash('git', provenance.git_commit_full)}
                     style={{
                       background: 'none',
                       border: 'none',
@@ -261,39 +300,24 @@ export default function App(): React.JSX.Element {
                       display: 'flex',
                       alignItems: 'center'
                     }}
-                    title="Copy Git Commit Hash"
+                    title="Copy git commit hash"
+                    aria-label="Copy full git commit hash"
                   >
                     {copiedField === 'git' ? <Check size={10} color={THEME.colors.status.passed} /> : <Copy size={10} />}
                   </button>
                 </div>
               </div>
 
-              {/* Copyable Container SHA */}
+              {/* Branch (real) */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>container:</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <span style={{ color: THEME.colors.textSecondary }}>{provenance.containerSha.substring(7, 14)}</span>
-                  <button
-                    onClick={() => copyProvenanceHash('container', provenance.containerSha)}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: THEME.colors.textTertiary,
-                      cursor: 'pointer',
-                      padding: '2px',
-                      display: 'flex',
-                      alignItems: 'center'
-                    }}
-                    title="Copy Container SHA"
-                  >
-                    {copiedField === 'container' ? <Check size={10} color={THEME.colors.status.passed} /> : <Copy size={10} />}
-                  </button>
-                </div>
+                <span>branch:</span>
+                <span style={{ color: THEME.colors.textSecondary }}>{provenance ? provenance.git_branch : '—'}</span>
               </div>
 
-              <div style={{ borderTop: `1px solid ${THEME.colors.surface3}`, paddingTop: '8px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                <div>daemon: running</div>
-                <div>mhd: healthy</div>
+              {/* Live factory activity (real) */}
+              <div style={{ borderTop: `1px solid ${THEME.colors.surface3}`, paddingTop: '8px', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: provenance?.factory_running ? THEME.colors.status.passed : THEME.colors.status.pending }} />
+                <span>factory: {provenance ? (provenance.factory_running ? 'running' : 'idle') : '—'}</span>
               </div>
             </>
           )}
@@ -310,8 +334,8 @@ export default function App(): React.JSX.Element {
           <Route path="/deliberation/:sessionId" element={<DeliberationRouteWrapper />} />
           <Route path="/report" element={<ReportRouteWrapper />} />
           <Route path="/report/:reportId" element={<ReportRouteWrapper />} />
+          <Route path="/cycle/:cycleId" element={<CycleRouteWrapper />} />
           <Route path="/settings" element={<Settings />} />
-          <Route path="/showcase" element={<ComponentShowcase />} />
         </Routes>
       </main>
     </div>

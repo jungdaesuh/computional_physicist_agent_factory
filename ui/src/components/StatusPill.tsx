@@ -6,7 +6,6 @@
  *
  * Use Cases:
  * - Rendered in data tables to summarize execution outcomes (G2 worthiness, G4 validation, etc.).
- * - Embedded inside the PipelineVisual nodes to show gate state.
  * - Used in sidebars or detail pages to track human triage decisions (G6 queue).
  */
 
@@ -37,6 +36,47 @@ export interface StatusPillProps {
   onClick?: (event: React.MouseEvent<HTMLSpanElement>) => void;
   /** Inline style overrides */
   style?: React.CSSProperties;
+}
+
+/**
+ * The terminal-decision vocabulary a council/gate verdict can carry on the wire.
+ * Mirrors `RecentVerdictInfo.outcome` (operator responses.py): live cycles emit the
+ * chairman decision (`approve` | `reject` | `qualified` | `no_consensus`) while gate
+ * status projections emit `passed` | `failed`.
+ */
+export type VerdictOutcome =
+  | 'approve'
+  | 'reject'
+  | 'qualified'
+  | 'no_consensus'
+  | 'passed'
+  | 'failed';
+
+/**
+ * Canonical map from a backend verdict outcome to a StatusPill visual token (SSOT).
+ * `approve`/`reject`/`no_consensus` are not status tokens themselves, so they are
+ * folded onto the matching visual category. Unknown strings return `null` so callers
+ * can fall back to a neutral chip rather than indexing THEME with an unvalidated key.
+ * @param outcome Raw outcome string from the operator API
+ * @returns The mapped StatusType, or null when the outcome is unrecognized
+ */
+export function mapOutcomeToStatus(outcome: string): StatusType | null {
+  switch (outcome) {
+    case 'approve':
+    case 'passed':
+    case 'pass':
+      return 'passed';
+    case 'reject':
+    case 'failed':
+    case 'fail':
+      return 'failed';
+    case 'qualified':
+      return 'qualified';
+    case 'no_consensus':
+      return 'dissent';
+    default:
+      return null;
+  }
 }
 
 /**
@@ -117,4 +157,45 @@ export const StatusPill: React.FC<StatusPillProps> = ({
       {displayText}
     </span>
   );
+};
+
+/**
+ * A neutral, non-status chip for free-form labels that are NOT execution states
+ * (e.g. a gate name like "G3 — Surrogate"). Shares the StatusPill geometry but uses
+ * tertiary text + a subtle border so it reads as informational rather than a verdict.
+ */
+export const LabelChip: React.FC<{ label: string; className?: string }> = ({ label, className = '' }) => (
+  <span
+    className={`label-chip ${className}`}
+    style={{
+      display: 'inline-flex',
+      alignItems: 'center',
+      fontFamily: THEME.fonts.mono,
+      fontSize: '11px',
+      fontWeight: 600,
+      textTransform: 'uppercase',
+      letterSpacing: '0.05em',
+      padding: '3px 7px',
+      borderRadius: THEME.radius.pill,
+      color: THEME.colors.textTertiary,
+      border: THEME.borders.subtle,
+      userSelect: 'none',
+      whiteSpace: 'nowrap',
+    }}
+  >
+    {label}
+  </span>
+);
+
+/**
+ * Renders a backend verdict outcome as a correctly-colored StatusPill when the token
+ * is recognized, falling back to a neutral LabelChip for anything unmapped. This keeps
+ * the raw outcome text visible while guaranteeing a defined visual token (SSOT for the
+ * "outcome string → pill" rendering used across the dashboards).
+ */
+export const OutcomePill: React.FC<{ outcome: string }> = ({ outcome }) => {
+  const mapped = mapOutcomeToStatus(outcome);
+  if (mapped === null) return <LabelChip label={outcome} />;
+  const label = outcome === 'no_consensus' ? 'no consensus' : outcome;
+  return <StatusPill status={mapped} label={label} />;
 };

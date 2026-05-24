@@ -64,13 +64,19 @@ export const THEME = {
 } as const;
 
 /**
- * Logs a component function call with its parameters to preserve the audit trail of UI interactions.
- * Helps with debuggability of asynchronous actions and view switches.
+ * Logs a component function call with its parameters to aid debuggability of
+ * asynchronous actions and view switches.
+ *
+ * Development-only: this is gated behind `import.meta.env.DEV`, so it is a no-op
+ * in the production bundle (and the dead branch is tree-shaken out). This keeps
+ * the production console clean and avoids writing operator inputs to the browser
+ * console. Callers must still never pass secrets or free-text operator content.
  * @param componentName The name of the React component making the call.
  * @param functionName The name of the function or event being triggered.
  * @param params Arbitrary payload representing arguments passed to the function.
  */
 export function logUIAction(componentName: string, functionName: string, params: Record<string, unknown>): void {
+  if (!import.meta.env.DEV) return;
   console.info(
     `[UI-INFO] Component: ${componentName} | Function: ${functionName} | Params:`,
     JSON.stringify(params, (_, val) => (typeof val === 'function' ? 'Function' : val), 2)

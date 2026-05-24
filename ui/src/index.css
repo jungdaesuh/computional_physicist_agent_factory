@@ -25,7 +25,21 @@
  * 7. custom Scrollbars: Customize scroll containers (.custom-scrollbar) to avoid browser defaults.
  */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+/*
+ * Self-hosted fonts (bundled via @fontsource) — no runtime CDN dependency, no
+ * external SRI surface, works offline and behind a strict CSP. Only the upright
+ * weights actually used by the design system are imported (latin subset) to
+ * keep the bundle lean. Inter = UI text; JetBrains Mono = numbers/hashes/code.
+ */
+@import '@fontsource/inter/300.css';
+@import '@fontsource/inter/400.css';
+@import '@fontsource/inter/500.css';
+@import '@fontsource/inter/600.css';
+@import '@fontsource/inter/700.css';
+@import '@fontsource/jetbrains-mono/400.css';
+@import '@fontsource/jetbrains-mono/500.css';
+@import '@fontsource/jetbrains-mono/600.css';
+@import '@fontsource/jetbrains-mono/700.css';
 
 /* ==========================================================================
    1. CSS VARIABLES (DESIGN TOKENS)
