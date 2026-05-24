@@ -1,0 +1,37 @@
+# genver.yaml — generator-verifier loop + sandbox configuration.
+#
+# All thresholds are configuration, never code. Loaded by
+# factory.genver.config.load_genver_config in the trusted parent. A genuinely
+# absent file uses the in-code defaults; a present-but-malformed file raises
+# GenVerConfigError (integrity boundary — never a silent downgrade).
+
+# --- ReAct loop bounds ------------------------------------------------------
+# NOTE: code constant AUTO_COMPACT_TOKEN_LIMIT == 24_000 (compaction.py); spec
+# 008 cites 200_000. The genver-design blueprint reconciles to the on-disk
+# constant here and flags the spec for W2-C. max_turns mirrors turn_loop.MAX_TURNS.
+max_turns: 25
+auto_compact_token_limit: 24000
+
+prompt:
+  max_tokens_per_call: 8192
+
+model:
+  # FIX_PLAN §25.5 + §27.2: agentic LLM default is google/gemini-3.5-flash via OpenRouter.
+  model_id: google/gemini-3.5-flash
+  vendor: google
+
+# --- Sandbox execution ------------------------------------------------------
+# Wall-clock default for a sandbox RUN_TESTS / harness execution. Bounded above
+# by the gate timeout (G2.5=300s, G4=3600s) when the W2-B adapter passes one.
+run_python_default_timeout_s: 1800
+
+sandbox:
+  imports_whitelist_path: config/sandbox_imports.yaml
+  # POSIX resource-limit floor applied in the child preexec_fn (portable to
+  # macOS + Linux; RLIMIT_AS is best-effort on macOS where it is unsettable).
+  cpu_seconds: 60
+  address_space_bytes: 2147483648    # 2 GiB virtual memory cap (RLIMIT_AS)
+  file_size_bytes: 67108864          # 64 MiB single-file write cap (RLIMIT_FSIZE)
+  open_files: 256                    # RLIMIT_NOFILE
+  max_processes: 128                 # RLIMIT_NPROC (best-effort on macOS)
+  output_byte_cap: 262144            # 256 KiB stdout/stderr capture before truncation

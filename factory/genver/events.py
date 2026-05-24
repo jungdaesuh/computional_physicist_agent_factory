@@ -13,8 +13,13 @@ NAMESPACE: str = "factory.genver"
 REGISTERED_EVENTS: tuple[str, ...] = (
     "iteration_start",
     "iteration_end",
+    "turn_start",
+    "turn_end",
+    "tool_call_start",
+    "tool_call_end",
     "sandbox_open",
     "sandbox_exit",
+    "sandbox_killed",
     "promote_attempt",
     "promote_succeeded",
     "promote_failed",

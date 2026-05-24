@@ -1,0 +1,77 @@
+# sandbox_imports.yaml — default-DENY import allowlist for the genver sandbox.
+#
+# Code written by an LLM is untrusted. The static AST safety gate
+# (factory.genver.tools.validate_python_safety) and the child runner's import
+# finder (factory.genver.sandbox_runner) both consult this file. Any top-level
+# package NOT listed here is REJECTED before execution — default-deny, never
+# default-warn.
+#
+# Deliberately EXCLUDED (these are the attack surface, denied by omission):
+#   subprocess, os.system, socket, http, urllib, requests, ftplib, smtplib,
+#   asyncio (network), ctypes, cffi, mmap, multiprocessing, threading (fork/exec
+#   surface), importlib, pickle/shelve (code-exec via deserialization),
+#   builtins.exec/eval/compile/__import__ (gated separately by the AST walk).
+#
+# The allowlist keys are top-level package names. A dotted import like
+# `numpy.linalg` is matched on its first segment (`numpy`).
+
+# --- Pure-stdlib computation / data shaping (no I/O escape surface) ---------
+allowed:
+  - math
+  - cmath
+  - statistics
+  - decimal
+  - fractions
+  - random
+  - itertools
+  - functools
+  - operator
+  - collections
+  - heapq
+  - bisect
+  - array
+  - dataclasses
+  - enum
+  - typing
+  - types
+  - copy
+  - numbers
+  - string
+  - re
+  - textwrap
+  - json
+  - csv
+  - struct
+  - base64
+  - hashlib
+  - hmac
+  - secrets
+  - uuid
+  - datetime
+  - time
+  - zoneinfo
+  - contextlib
+  - abc
+  - warnings
+  - logging
+  - sys
+  - traceback
+  - pprint
+  - unicodedata
+  # pathlib is allowed for path *construction*; the write-root shim + RLIMIT_FSIZE
+  # + ephemeral cwd are what actually contain writes. open()/os.open are gated by
+  # the AST walk (write-mode to abs/'..' paths rejected) and the runtime shim.
+  - pathlib
+
+# --- Scientific stack (the simulation harness's real toolbox) ---------------
+  - numpy
+  - scipy
+  - sympy
+  - pandas
+
+# --- A NARROW, explicitly-safe subset of `os` is permitted at import time -----
+# `os` is allowed to be imported (numpy/pathlib pull it in transitively and
+# harnesses legitimately need os.path), but the AST gate independently rejects
+# the dangerous attributes (os.system, os.popen, os.fork, os.exec*, os.spawn*,
+# os.setuid, os.kill, os.remove outside sandbox handled by the runtime shim).
+  - os

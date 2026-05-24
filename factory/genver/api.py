@@ -11,6 +11,12 @@ from factory.genver.compaction import (
     context_budget,
     should_auto_compact,
 )
+from factory.genver.errors import (
+    GenVerConfigError,
+    GenVerError,
+    SandboxLaunchError,
+    SandboxPolicyViolation,
+)
 from factory.genver.promote import (
     PromotionCandidate,
     PromotionResult,
@@ -19,6 +25,13 @@ from factory.genver.promote import (
     promote_candidate,
     validate_candidate,
 )
+from factory.genver.result import (
+    GeneratedFile,
+    GenVerOutcome,
+    GenVerResult,
+    StageOutcome,
+)
+from factory.genver.runner import run
 from factory.genver.tools import (
     GenVerToolName,
     ToolCall,
@@ -26,6 +39,7 @@ from factory.genver.tools import (
     ToolValidation,
     react_tool_surface,
     validate_python_ast,
+    validate_python_safety,
     validate_sql,
     validate_tool_call,
 )
@@ -40,6 +54,7 @@ from factory.genver.turn_loop import (
     TurnStatus,
     run_turn_loop,
 )
+from factory.genver.types import GenVerPurpose
 from factory.module_contracts import ModuleContract
 
 MODULE_CONTRACT = ModuleContract(
@@ -65,11 +80,20 @@ __all__ = [
     "ContextBudget",
     "ContextMessage",
     "GenVerAgent",
+    "GenVerConfigError",
+    "GenVerError",
+    "GenVerOutcome",
+    "GenVerPurpose",
+    "GenVerResult",
     "GenVerToolName",
+    "GeneratedFile",
     "MAX_TURNS",
     "MODULE_CONTRACT",
     "PromotionCandidate",
     "PromotionResult",
+    "SandboxLaunchError",
+    "SandboxPolicyViolation",
+    "StageOutcome",
     "StageResult",
     "ToolCall",
     "ToolSpec",
@@ -86,10 +110,12 @@ __all__ = [
     "describe_contract",
     "promote_candidate",
     "react_tool_surface",
+    "run",
     "run_turn_loop",
     "should_auto_compact",
     "validate_candidate",
     "validate_python_ast",
+    "validate_python_safety",
     "validate_sql",
     "validate_tool_call",
 ]
