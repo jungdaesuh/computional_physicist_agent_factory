@@ -35,6 +35,7 @@ from factory.catalog import (
     EntryStatus,
     SimulatorManifest,
 )
+from factory.paths import config_file
 from factory.selector.errors import (
     CatalogStaleError,
     SelectorConfigError,
@@ -353,9 +354,14 @@ class Selector:
         catalog: Catalog,
         weights: SelectorWeights | None = None,
         telemetry: TelemetryReader | None = None,
-        weights_path: Path = Path("config/selector/weights.yaml"),
+        weights_path: Path | None = None,
         mock_mode: bool = False,
     ) -> None:
+        # Resolve the bundled config lazily so FACTORY_CONFIG_DIR and the
+        # packaged/dev layout apply at call time rather than import time.
+        weights_path = (
+            weights_path if weights_path is not None else config_file("selector", "weights.yaml")
+        )
         logger.info(
             "Initializing Selector(weights_path=%s, mock_mode=%s)",
             weights_path,
@@ -826,6 +832,6 @@ class Selector:
         return cls(
             catalog=catalog,
             telemetry=TelemetryStub.no_history(),
-            weights_path=Path("config/selector/weights.yaml"),
+            weights_path=config_file("selector", "weights.yaml"),
             mock_mode=True,
         )

@@ -54,8 +54,8 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
     )
     parser.add_argument(
         "--weights-path",
-        default="config/selector/weights.yaml",
-        help="Path to selector weights configuration",
+        default=None,
+        help="Path to selector weights configuration (default: bundled config)",
     )
     parser.add_argument(
         "--mock-mode", action="store_true", help="Force mock mode with mock builders"
@@ -149,10 +149,11 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
                 assert isinstance(hyp_fixture, HypothesisSpec)
                 hyp = hyp_fixture
 
+            # weights_path None => Selector resolves the bundled config itself.
             selector = Selector(
                 catalog=catalog,
                 telemetry=TelemetryStub.no_history(),
-                weights_path=Path(args.weights_path),
+                weights_path=Path(args.weights_path) if args.weights_path is not None else None,
                 mock_mode=args.mock_mode or (args.catalog_fixture is not None),
             )
 

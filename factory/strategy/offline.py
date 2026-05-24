@@ -10,12 +10,13 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+
+from factory.artifacts.persist import write_json_atomic
 
 logger = logging.getLogger("factory.strategy.offline")
 
@@ -65,6 +66,11 @@ def distill_offline_strategies(
     """
     logger.info("distill_offline_strategies(db_path=%s, k=%d)", db_path, k)
     with closing(sqlite3.connect(db_path)) as conn:
+        # WAL + busy_timeout so this offline reader coexists with a concurrent
+        # writer (the live pipeline) on the same archive file without hitting
+        # "database is locked" / OperationalError. Matches the ledger opener.
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
         cursor = conn.cursor()
         rows = cursor.execute(
             """
@@ -90,15 +96,14 @@ def distill_offline_strategies(
         for row in rows
     )
 
-    # Write output JSON library
+    # Write the library atomically (temp -> fsync -> os.replace -> fsync dir) so a
+    # concurrent reader never observes a half-written or truncated JSON file and
+    # the replacement survives a crash mid-write.
     out_path = Path(library_output_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(
-            {"distilled_strategies": [item.as_json_object() for item in distilled]},
-            f,
-            indent=2,
-        )
+    write_json_atomic(
+        out_path,
+        {"distilled_strategies": [item.as_json_object() for item in distilled]},
+    )
 
     logger.info("Successfully distilled %d strategies to %s", len(distilled), out_path)
     return len(distilled)

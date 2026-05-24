@@ -297,6 +297,12 @@ class Catalog:
         if not mock_mode:
             self.registry_path.parent.mkdir(parents=True, exist_ok=True)
             self._db_conn = sqlite3.connect(self.registry_path)
+            # WAL + busy_timeout so the operator's on-demand catalog readers can
+            # coexist with a concurrent writer on the same registry file without
+            # "database is locked". WAL is a no-op for the in-memory mock DB, so
+            # it is only applied to the file-backed connection.
+            self._db_conn.execute("PRAGMA journal_mode = WAL;")
+            self._db_conn.execute("PRAGMA busy_timeout = 5000;")
         else:
             self._db_conn = sqlite3.connect(":memory:")
 
