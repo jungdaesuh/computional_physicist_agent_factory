@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 from dataclasses import asdict
 
 from factory.artifacts import ExperimentSpec
@@ -16,6 +17,8 @@ from factory.fidelity.api import (
     promote_tier_results,
     run_next_tier,
 )
+
+logger = logging.getLogger("factory.fidelity.cli")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -37,7 +40,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command is None:
         if args.mock_mode:
-            print("fidelity mock mode ready")
+            logger.info("fidelity mock mode ready")
             return
         parser.print_help()
         return

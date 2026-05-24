@@ -16,10 +16,7 @@ def main() -> None:
     parser.add_argument("--mock-mode", action="store_true", help="Run in mock mode")
     args = parser.parse_args()
 
-    if args.mock_mode:
-        print("Running writer in mock mode.")
-    else:
-        print("Running writer in live mode.")
+    logger.info("Running writer in %s mode.", "mock" if args.mock_mode else "live")
 
 
 if __name__ == "__main__":
