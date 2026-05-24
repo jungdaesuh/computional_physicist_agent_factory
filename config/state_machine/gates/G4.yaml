@@ -1,0 +1,8 @@
+gate: G4
+timeout_seconds: 3600
+implementing_module: factory.fidelity
+required_artifacts: [ExperimentSpec]
+output_artifact: ValidationResult
+# The 3600 s outer timeout bounds the whole gate. The cross-simulator subcheck
+# inside G4 inherits its own sub-timeout from spec 009 and does NOT extend this
+# outer cap (spec §4.2, §8).

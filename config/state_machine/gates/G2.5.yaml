@@ -1,0 +1,5 @@
+gate: G2.5
+timeout_seconds: 300
+implementing_module: factory.selector
+required_artifacts: [HypothesisSpec]
+output_artifact: ExperimentSpec

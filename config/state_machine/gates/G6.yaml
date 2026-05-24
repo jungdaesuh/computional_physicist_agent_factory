@@ -1,0 +1,7 @@
+gate: G6
+timeout_seconds: 0
+implementing_module: factory.operator
+required_artifacts: [RunReport]
+output_artifact: RunReport
+# timeout_seconds: 0 == unbounded (the human approval gate, spec §8). Flagged: a
+# cycle parked at G6 awaits an operator decision via a control event.

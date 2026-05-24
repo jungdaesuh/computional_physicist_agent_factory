@@ -1,0 +1,6 @@
+gate: G1
+timeout_seconds: 5
+implementing_module: factory.council
+required_artifacts: [GapCandidate]
+output_artifact: HypothesisSpec
+council_id: C1

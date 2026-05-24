@@ -1,0 +1,82 @@
+{
+  "_comment": [
+    "Canonical reference cycle for the PRD-003 acceptance test (spec 003 §7).",
+    "Produced by running StateMachine.run_cycle in mock_mode against the default",
+    "'published_external' scenario in ../mock_outcomes.yaml, seeded by the gap whose",
+    "gap_hypothesis_fingerprint is recorded in seed_gap_fingerprint below.",
+    "",
+    "This is the deterministic, content-addressed shape a full mock cycle MUST",
+    "reproduce: the ordered gate_sequence (each gate's outcome, the provenance hash of",
+    "the artifact it emitted, and the route-resolved successor), the terminal state and",
+    "its EvidenceResult, and the terminal EvidenceLedgerEntry hash. Artifact hashes are",
+    "reproducible across runs because compute_hash() excludes created_at /",
+    "provenance_hash / schema_version / surprise_bits (factory.artifacts.core).",
+    "",
+    "test_state_machine_typical_usage.py::test_mock_cycle_reproduces_the_reference_cycle",
+    "regenerates the cycle and asserts byte-equality against this file. If a deliberate",
+    "change to the mock fixtures or the orchestrator changes these hashes, regenerate",
+    "this file (see that test's module docstring) and review the diff."
+  ],
+  "cycle_id": "cycle-reference",
+  "scenario": "published_external",
+  "seed_gap_fingerprint": "hyp-ebdc3d83d22ed1158d25f25413ad798f",
+  "gate_sequence": [
+    {
+      "gate": "G0",
+      "outcome": "pass",
+      "output_artifact_hash": null,
+      "next_step": "G1"
+    },
+    {
+      "gate": "G1",
+      "outcome": "pass",
+      "output_artifact_hash": "a3c38e239869479c62c7487aaaf058893f964e5fa5d34102cb8ffaac8f58f8a8",
+      "next_step": "G1.5"
+    },
+    {
+      "gate": "G1.5",
+      "outcome": "pass",
+      "output_artifact_hash": null,
+      "next_step": "G2"
+    },
+    {
+      "gate": "G2",
+      "outcome": "pass",
+      "output_artifact_hash": "a3c38e239869479c62c7487aaaf058893f964e5fa5d34102cb8ffaac8f58f8a8",
+      "next_step": "G2.5"
+    },
+    {
+      "gate": "G2.5",
+      "outcome": "pass",
+      "output_artifact_hash": "6ece7be7a6ca6c9bb43bb4efe206aef5d1dcc31876b074b66f9a087bea8dfcbf",
+      "next_step": "G3"
+    },
+    {
+      "gate": "G3",
+      "outcome": "pass",
+      "output_artifact_hash": "b90675116c788cedb077e353535e65cc4d1c5d39779c4a4e83fb41dbbc6f1e80",
+      "next_step": "G4"
+    },
+    {
+      "gate": "G4",
+      "outcome": "pass",
+      "output_artifact_hash": "55258fcc7d8554bac7430229ba91271219a2202235d6b0bb3ba8af319508ed5e",
+      "next_step": "G5"
+    },
+    {
+      "gate": "G5",
+      "outcome": "pass",
+      "output_artifact_hash": "0033a2b2f9a6ed27b7fe93d06f250fafd89583b4a5479d44e9c54c1e2cb4c99b",
+      "next_step": "G6"
+    },
+    {
+      "gate": "G6",
+      "outcome": "pass",
+      "output_artifact_hash": "0033a2b2f9a6ed27b7fe93d06f250fafd89583b4a5479d44e9c54c1e2cb4c99b",
+      "next_step": "terminate_published_external"
+    }
+  ],
+  "terminal_state": "terminate_published_external",
+  "result": "passed",
+  "ledger_entry_hash": "c5a01a6cb1622548c71f29a5bd98b0132608b65369633013b483024e00a98049"
+}

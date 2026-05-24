@@ -1,0 +1,40 @@
+{
+  "_comment": [
+    "Illustrative cycle-trace fixture (spec 003 §1 'open first'; CLI mock example",
+    "`python -m factory.state_machine run-cycle --gap-fixture sample --mock-mode`).",
+    "",
+    "Purpose: show a fresh reader the shape of ONE full cycle end-to-end without",
+    "running anything — the seed GapCandidate that enters at G0, then the ordered",
+    "gate trace the orchestrator walks to a terminal state. This mirrors the on-disk",
+    "MANIFEST.json (spec §4.3) plus the seed it was run from.",
+    "",
+    "This file is documentary. The machine-checked acceptance trace is",
+    "reference_cycle.json (asserted by test_state_machine_typical_usage.py). The",
+    "happy-path gate_sequence here is the same canonical 'published_external' walk, so",
+    "the two stay consistent."
+  ],
+  "seed_gap": {
+    "artifact_type": "GapCandidate",
+    "gap_type": "structural_hole",
+    "rationale": "A mock structural hole between two well-studied regimes.",
+    "source_papers": ["W-MOCK-1", "W-MOCK-2"],
+    "confidence": 0.8,
+    "seed_query": "mock stellarator transport",
+    "hypothesis_fingerprint": "hyp-ebdc3d83d22ed1158d25f25413ad798f"
+  },
+  "cycle_id": "cycle-sample",
+  "scenario": "published_external",
+  "gate_sequence": [
+    {"gate": "G0", "outcome": "pass", "emits": null, "next_step": "G1", "note": "domain accept; dedup pre-check found no prior"},
+    {"gate": "G1", "outcome": "pass", "emits": "HypothesisSpec", "next_step": "G1.5", "note": "falsifiable; mints HypothesisSpec from the gap fingerprint"},
+    {"gate": "G1.5", "outcome": "pass", "emits": null, "next_step": "G2", "note": "a simulator family covers the metric"},
+    {"gate": "G2", "outcome": "pass", "emits": "HypothesisSpec", "next_step": "G2.5", "note": "worthy; qualified would set qualified_track=True"},
+    {"gate": "G2.5", "outcome": "pass", "emits": "ExperimentSpec", "next_step": "G3", "note": "tractable within budget; experiment harness committed"},
+    {"gate": "G3", "outcome": "pass", "emits": "SurrogateProbeResult", "next_step": "G4", "note": "surrogate passes; ood_escalation would set skip_surrogate=True"},
+    {"gate": "G4", "outcome": "pass", "emits": "ValidationResult", "next_step": "G5", "note": "validation portfolio passes"},
+    {"gate": "G5", "outcome": "pass", "emits": "RunReport", "next_step": "G6", "note": "C3 interpretation + C4 peer review accept"},
+    {"gate": "G6", "outcome": "pass", "emits": "RunReport", "next_step": "terminate_published_external", "note": "human approval recorded; published externally"}
+  ],
+  "terminal_state": "terminate_published_external",
+  "result": "passed"
+}

@@ -1,0 +1,5 @@
+gate: G1.5
+timeout_seconds: 5
+implementing_module: factory.selector
+required_artifacts: [HypothesisSpec]
+output_artifact: null

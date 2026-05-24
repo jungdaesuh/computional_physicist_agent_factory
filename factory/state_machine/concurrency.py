@@ -7,7 +7,7 @@ from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
-GateName = Literal["G1", "G2", "G3", "G4", "G5", "G6"]
+GateName = Literal["G0", "G1", "G1.5", "G2", "G2.5", "G3", "G4", "G5", "G6"]
 GateStatus = Literal["passed", "failed", "skipped"]
 
 

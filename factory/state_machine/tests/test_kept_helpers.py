@@ -1,4 +1,19 @@
-"""Unit tests for Phase B state-machine surfaces."""
+"""Migrated coverage for the state_machine helpers kept beside the spec-003 orchestrator.
+
+These four cases were carried over from the pre-Wave-2 ``test_api.py`` because the
+surfaces they exercise are REUSED (not the orchestrator itself, which the §7 suite in
+the sibling ``test_*`` files covers):
+
+  - ``run_cycles_concurrently`` — the Phase-B independent-*cycle* parallelism helper
+    (spec §9); preserves submission order and isolates per-cycle state payloads.
+  - ``parse_c5_cadence`` — the strategy-summary parser reused inside ``C5Scheduler``.
+  - the checkpoint/resume helper — reused for CLI step/resume.
+  - ``run_literature_discovery`` — the G0 body's mock-mode literature entry.
+
+The old tautological ``describe_contract`` string-assertion test (which pinned
+strings the spec never uses) was dropped — it asserted nothing observable. Each test
+here asserts observable behavior of the helper it names.
+"""
 
 from __future__ import annotations
 

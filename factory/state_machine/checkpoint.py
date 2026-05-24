@@ -14,9 +14,15 @@ from factory.state_machine.errors import StateMachineError
 type JsonScalar = str | int | float | bool | None
 type JsonValue = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 
+# All nine gate ids (RISK-10): the original map omitted G0/G1.5/G2.5, so step/
+# resume on those gates raised StateMachineError. The keys mirror the Gate enum's
+# values; GateName already enumerates all nine, so this map is now exhaustive.
 _GATE_NAMES: dict[str, GateName] = {
+    "G0": "G0",
     "G1": "G1",
+    "G1.5": "G1.5",
     "G2": "G2",
+    "G2.5": "G2.5",
     "G3": "G3",
     "G4": "G4",
     "G5": "G5",

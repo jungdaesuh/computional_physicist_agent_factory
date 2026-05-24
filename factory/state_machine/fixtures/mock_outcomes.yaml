@@ -1,0 +1,148 @@
+# mock_outcomes.yaml — Scripted per-gate outcomes for mock-mode cycles (spec §5.2).
+#
+# A "scenario" is one full G0..G6 outcome script. build_mock_dispatchers(scenario)
+# selects one; StateMachine(mock_mode=True) uses `default_scenario`. Each gate entry
+# is { outcome: <GateOutcome>, notes?: str, metadata?: {flag: scalar} }. The mock
+# dispatcher persists the gate's configured output artifact and returns this
+# outcome; the orchestrator resolves the real successor from gate_routes.yaml, so
+# these scenarios stay consistent with the route table.
+#
+# Coverage (spec §7): the default exercises PASS end-to-end; the other scenarios
+# exercise QUALIFIED (G2), OOD_ESCALATION (G3), and INCONCLUSIVE (G4) plus the
+# cross-gate metadata flags (qualified_track, skip_surrogate) so propagation and
+# recovery routing are testable.
+
+default_scenario: published_external
+
+scenarios:
+  # Happy path: every gate passes; G6 approves -> terminate_published_external.
+  published_external:
+    G0: {outcome: pass, notes: "mock G0 domain accept"}
+    G1: {outcome: pass, notes: "mock G1 falsifiable"}
+    G1.5: {outcome: pass, notes: "mock G1.5 simulable"}
+    G2: {outcome: pass, notes: "mock G2 worthy"}
+    G2.5: {outcome: pass, notes: "mock G2.5 tractable"}
+    G3: {outcome: pass, notes: "mock G3 surrogate pass"}
+    G4: {outcome: pass, notes: "mock G4 validated"}
+    G5: {outcome: pass, notes: "mock G5 peer review accept"}
+    G6: {outcome: pass, notes: "mock G6 human approve"}
+
+  # C1 worthiness issued `qualified`: the HypothesisSpec carries qualified_track so
+  # G2.5 runs the intensified profile. Route G2 -> G2.5 in both pass and qualified.
+  qualified_track:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: qualified, notes: "mock G2 qualified", metadata: {qualified_track: true}}
+    G2.5: {outcome: pass}
+    G3: {outcome: pass}
+    G4: {outcome: pass}
+    G5: {outcome: pass}
+    G6: {outcome: pass}
+
+  # G3 surrogate flags an OOD candidate: skip_surrogate carries so G4 runs oracle-
+  # only. Route G3 -> G4 in both pass and ood_escalation.
+  ood_escalation:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: pass}
+    G2.5: {outcome: pass}
+    G3: {outcome: ood_escalation, notes: "mock G3 OOD", metadata: {skip_surrogate: true}}
+    G4: {outcome: pass}
+    G5: {outcome: pass}
+    G6: {outcome: pass}
+
+  # G4 portfolio non-decisive -> terminate_inconclusive (the cycle ends at G4).
+  inconclusive:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: pass}
+    G2.5: {outcome: pass}
+    G3: {outcome: pass}
+    G4: {outcome: inconclusive, notes: "mock G4 inconclusive"}
+
+  # ----------------------------------------------------------------------
+  # Per-gate FAIL scenarios (added by W2-D for test_recovery_routes.py).
+  #
+  # Each scenario passes every gate up to the named gate, then fails there, so the
+  # (gate, fail) route is exercised in isolation against the real route table. Only
+  # the gates up to and including the failing gate are scripted — the cycle
+  # terminates at the fail, so downstream gates are never dispatched. Together with
+  # `published_external` (every pass route), `qualified_track` (G2 qualified),
+  # `ood_escalation` (G3 ood_escalation), and `inconclusive` (G4 inconclusive),
+  # these cover all 21 (gate, outcome) pairs in gate_routes.yaml.
+  # ----------------------------------------------------------------------
+
+  # G0 fail -> terminate_parked_for_scope_expansion.
+  fail_at_g0:
+    G0: {outcome: fail, notes: "mock G0 domain reject"}
+
+  # G1 fail -> terminate_discarded.
+  fail_at_g1:
+    G0: {outcome: pass}
+    G1: {outcome: fail, notes: "mock G1 not falsifiable"}
+
+  # G1.5 fail -> terminate_parked_for_lack_of_tooling.
+  fail_at_g1_5:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: fail, notes: "mock G1.5 no simulator"}
+
+  # G2 fail -> terminate_discarded.
+  fail_at_g2:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: fail, notes: "mock G2 not worthy"}
+
+  # G2.5 fail -> terminate_intractable.
+  fail_at_g2_5:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: pass}
+    G2.5: {outcome: fail, notes: "mock G2.5 over budget / dry-run failed"}
+
+  # G3 fail -> terminate_falsified.
+  fail_at_g3:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: pass}
+    G2.5: {outcome: pass}
+    G3: {outcome: fail, notes: "mock G3 surrogate falsified"}
+
+  # G4 fail -> terminate_falsified.
+  fail_at_g4:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: pass}
+    G2.5: {outcome: pass}
+    G3: {outcome: pass}
+    G4: {outcome: fail, notes: "mock G4 validation falsified"}
+
+  # G5 fail -> terminate_inconclusive (C4 peer review rejected).
+  fail_at_g5:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: pass}
+    G2.5: {outcome: pass}
+    G3: {outcome: pass}
+    G4: {outcome: pass}
+    G5: {outcome: fail, notes: "mock G5 peer review reject"}
+
+  # G6 fail -> terminate_published_internal_only (human declined external pub).
+  fail_at_g6:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: pass}
+    G2.5: {outcome: pass}
+    G3: {outcome: pass}
+    G4: {outcome: pass}
+    G5: {outcome: pass}
+    G6: {outcome: fail, notes: "mock G6 internal only"}

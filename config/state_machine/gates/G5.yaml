@@ -1,0 +1,12 @@
+gate: G5
+timeout_seconds: 240
+implementing_module: factory.council
+# G5 requires only the ValidationResult: it PRODUCES the RunReport (writer draft +
+# C3 interpretation + C4 peer review) as its output. The design §4 table listed
+# RunReport as both a required input and the output, which cannot hold in the
+# linear flow (no upstream gate emits a RunReport) — the satisfiable contract is
+# ValidationResult in -> RunReport out, matching spec §4.3's gate-by-gate artifact
+# flow. G6 then consumes this RunReport.
+required_artifacts: [ValidationResult]
+output_artifact: RunReport
+council_id: C3+C4

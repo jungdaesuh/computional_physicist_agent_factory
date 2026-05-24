@@ -1,0 +1,6 @@
+gate: G2
+timeout_seconds: 120
+implementing_module: factory.council
+required_artifacts: [HypothesisSpec]
+output_artifact: HypothesisSpec
+council_id: C1

@@ -1,0 +1,5 @@
+gate: G0
+timeout_seconds: 5
+implementing_module: factory.literature
+required_artifacts: [GapCandidate]
+output_artifact: null

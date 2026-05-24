@@ -1,0 +1,6 @@
+gate: G3
+timeout_seconds: 600
+implementing_module: factory.surrogate
+required_artifacts: [ExperimentSpec]
+output_artifact: SurrogateProbeResult
+ood_threshold_percentile: 0.85

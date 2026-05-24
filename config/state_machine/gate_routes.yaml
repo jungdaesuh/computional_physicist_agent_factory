@@ -1,0 +1,48 @@
+# config/state_machine/gate_routes.yaml
+# Authoritative (gate, outcome) -> successor map (spec 003 §4.1). The successor is
+# either a Gate value (e.g. "G1") or a TerminalState value (e.g.
+# "terminate_discarded"). This is the SINGLE source of control flow: a fresh reader
+# sees every transition in one file.
+#
+# Rules:
+#   - Loops are forbidden; the table is validated as a DAG at startup
+#     (RouteCycleDetected) — see factory.state_machine.api.validate_routes.
+#   - An outcome a gate can emit but is NOT keyed here raises GateRouteUndefined at
+#     run time — routes are never silently defaulted (spec §5.3).
+#   - Cross-gate metadata flags (qualified_track, skip_surrogate, skip_dedup) are
+#     set by the implementing module on the GateResult, NOT encoded here.
+#
+# GateOutcome has 7 values, but each gate routes only the subset it can emit.
+# `parked` and `intractable` are not direct route keys: `parked` is realized via
+# metadata/terminal branches, and `intractable` is reached through
+# `terminate_intractable` targets plus the budget/timeout auto-route (spec §6).
+G0:
+  pass: G1
+  fail: terminate_parked_for_scope_expansion
+G1:
+  pass: G1.5
+  fail: terminate_discarded
+G1.5:
+  pass: G2
+  fail: terminate_parked_for_lack_of_tooling
+G2:
+  pass: G2.5
+  qualified: G2.5                  # qualified_track=True carried on HypothesisSpec
+  fail: terminate_discarded
+G2.5:
+  pass: G3
+  fail: terminate_intractable
+G3:
+  pass: G4
+  ood_escalation: G4               # G4 runs skip_surrogate=True via GateResult.metadata
+  fail: terminate_falsified
+G4:
+  pass: G5
+  fail: terminate_falsified
+  inconclusive: terminate_inconclusive
+G5:
+  pass: G6
+  fail: terminate_inconclusive     # C4 peer review rejected
+G6:
+  pass: terminate_published_external
+  fail: terminate_published_internal_only
