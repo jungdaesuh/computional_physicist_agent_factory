@@ -3,6 +3,7 @@
 # This file implements tests for hashing, immutability, validation constraints,
 # schemas, and error boundaries.
 
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,10 @@ from factory.artifacts.core import (
     ArtifactHashFormatError,
     ArtifactHashStr,
     ArtifactSerializationError,
+)
+from factory.artifacts.migration import (
+    CURRENT_ARTIFACT_SCHEMA_VERSION,
+    migrate_artifact_json,
 )
 
 
@@ -127,16 +132,64 @@ def test_schema_generation() -> None:
     assert "provenance_hash" in schema["properties"]
 
 
-def test_evidence_ledger_v1_without_surprise_bits_migrates_without_mutating_input() -> None:
+def _genuine_v1_evidence_payload() -> dict[str, object]:
+    """A v1 EvidenceLedgerEntry: no surprise_bits, no schema_version, hash over its own fields.
+
+    Reproduces what a pre-surprise_bits producer actually wrote: the provenance_hash
+    is computed over the v1 field set (NOT including surprise_bits / schema_version),
+    exactly as that producer would have computed it.
+    """
     fixture_path = (
         Path(__file__).resolve().parents[1] / "fixtures" / "evidenceledgerentry" / "typical.json"
     )
-    raw_entry = json.loads(fixture_path.read_text())
-    raw_entry.pop("surprise_bits", None)
-    original_entry = dict(raw_entry)
+    raw: dict[str, object] = json.loads(fixture_path.read_text())
+    raw.pop("surprise_bits", None)
+    raw.pop("schema_version", None)
+
+    payload_for_hash = {
+        k: v for k, v in raw.items() if k not in ("provenance_hash", "created_at")
+    }
+    canonical = json.dumps(
+        payload_for_hash, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+    raw["provenance_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return raw
+
+
+def test_v1_entry_verifies_after_migration() -> None:
+    """A genuine v1 entry (no surprise_bits) must verify after migration, not read as corrupt.
+
+    Regression for the migration hash break: migration injects surprise_bits=None and
+    stamps schema_version, both hash-excluded, so the recomputed hash equals the v1
+    producer's declared hash. Before the fix this raised ArtifactProvenanceMismatch.
+    """
+    raw_entry = _genuine_v1_evidence_payload()
+    declared_v1_hash = raw_entry["provenance_hash"]
 
     migrated_entry = EvidenceLedgerEntry.from_json(raw_entry)
 
+    # The integrity boundary must hold: no mismatch is raised.
+    migrated_entry.verify_self()
+    assert migrated_entry.compute_hash() == declared_v1_hash
     assert migrated_entry.surprise_bits is None
+    assert migrated_entry.schema_version == CURRENT_ARTIFACT_SCHEMA_VERSION
+
+
+def test_migration_does_not_mutate_input_mapping() -> None:
+    """migrate_artifact_json returns a new dict; the caller's mapping is untouched."""
+    raw_entry = _genuine_v1_evidence_payload()
+    raw_entry.pop("surprise_bits", None)
+    original_entry = dict(raw_entry)
+
+    migrated = migrate_artifact_json(raw_entry)
+
     assert raw_entry == original_entry
     assert "surprise_bits" not in raw_entry
+    assert migrated["surprise_bits"] is None
+
+
+def test_surprise_bits_is_not_part_of_content_hash() -> None:
+    """surprise_bits is post-hoc mutable metadata; changing it must not change the hash."""
+    entry = EvidenceLedgerEntry.from_fixture("typical")
+    rescored = entry.model_copy(update={"surprise_bits": (entry.surprise_bits or 0.0) + 99.0})
+    assert rescored.compute_hash() == entry.compute_hash()

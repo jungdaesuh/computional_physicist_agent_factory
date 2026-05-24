@@ -59,10 +59,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.command is not None:
         parser.error(f"unsupported command: {args.command}")
 
-    if args.mock_mode:
-        print("Running ledger in mock mode.")
-    else:
-        print("Running ledger in live mode.")
+    logger.info("Running ledger in %s mode.", "mock" if args.mock_mode else "live")
 
 
 if __name__ == "__main__":

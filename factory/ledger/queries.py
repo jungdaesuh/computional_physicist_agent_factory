@@ -11,8 +11,8 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +21,16 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger("factory.ledger.queries")
+
+
+class UnknownTriggerCheck(Exception):
+    """Raised when a relitigation trigger names a check_fn outside the allowed registry.
+
+    Trigger check functions are derived from ledger-row data; resolving them by
+    dynamic import would let whoever can write a row choose code to execute. The
+    set of permissible checks is therefore a fixed, audited registry — any other
+    check_fn is rejected loudly rather than imported.
+    """
 
 
 def run_top_cited_entries(conn: sqlite3.Connection, k: int, min_uncertainty: float) -> list[Any]:
@@ -106,16 +116,34 @@ def run_top_high_surprise_with_dependents(conn: sqlite3.Connection, k: int) -> l
     return cursor.fetchall()
 
 
-def resolve_dotted_path(path: str) -> Any:
-    """Dynamically resolves a dotted path to a Python function/callable."""
-    logger.info("resolve_dotted_path(path=%s)", path)
-    try:
-        module_name, func_name = path.rsplit(".", 1)
-        module = importlib.import_module(module_name)
-        return getattr(module, func_name)
-    except Exception as e:
-        logger.error("Failed to resolve dotted path %s: %s", path, e)
-        raise ImportError(f"Cannot resolve path: {path}") from e
+# A trigger check answers "is this re-litigation condition currently met?" given the
+# entry under evaluation. Phase-A checks have no live external signal yet, so each
+# returns False (condition not met); the registry exists so unknown check_fn values
+# are rejected rather than imported from data.
+TriggerCheck = Callable[[str, str, Path], bool]
+
+
+def _phase_a_not_yet_met(_entry_hash: str, _cycle_id: str, _artifact_root: Path) -> bool:
+    """Phase-A trigger check: the external signal is not wired, so never satisfied.
+
+    Args are positional per the TriggerCheck contract; unused until the live
+    external signals (simulator version, container sha, etc.) are wired.
+    """
+    return False
+
+
+# Fixed, audited registry of permissible relitigation check functions. Keyed by the
+# exact check_fn string stored on the ledger row. This is the ONLY resolution path —
+# there is no dynamic import (code-from-data) fallback.
+_TRIGGER_CHECKS: dict[str, TriggerCheck] = {
+    "factory.ledger.triggers.simulator_version_changed": _phase_a_not_yet_met,
+    "factory.ledger.triggers.container_sha_changed": _phase_a_not_yet_met,
+    "factory.ledger.triggers.surrogate_retrained_after": _phase_a_not_yet_met,
+    "factory.ledger.triggers.domain_scope_expanded": _phase_a_not_yet_met,
+    # Parked-for-lack-of-tooling re-entry: a catalog simulator was added that
+    # supports the parked hypothesis (emitted by the state-machine terminal mapping).
+    "factory.ledger.triggers.catalog_simulator_added": _phase_a_not_yet_met,
+}
 
 
 def evaluate_trigger_state(
@@ -125,24 +153,20 @@ def evaluate_trigger_state(
     cycle_id: str,
     artifact_root: Path,
 ) -> bool:
-    """Resolves and evaluates a trigger check function."""
+    """Evaluate a relitigation trigger via the typed check registry.
+
+    Returns whether the trigger condition is currently satisfied. Raises
+    UnknownTriggerCheck if ``check_fn_path`` is not a registered check — the
+    caller must surface that loudly (integrity boundary), never silently retain
+    the prior state.
+    """
     logger.info(
         "evaluate_trigger_state(entry_hash=%s, trigger_index=%s, check_fn_path=%s)",
         entry_hash,
         trigger_index,
         check_fn_path,
     )
-    # Built-in fallback implementations for Phase A
-    if check_fn_path == "factory.ledger.triggers.simulator_version_changed":
-        # Returns False by default in mock/Phase A
-        return False
-    elif (
-        check_fn_path == "factory.ledger.triggers.container_sha_changed"
-        or check_fn_path == "factory.ledger.triggers.surrogate_retrained_after"
-        or check_fn_path == "factory.ledger.triggers.domain_scope_expanded"
-    ):
-        return False
-
-    # Otherwise try dynamic import
-    func = resolve_dotted_path(check_fn_path)
-    return bool(func(entry_hash=entry_hash, cycle_id=cycle_id, artifact_root=artifact_root))
+    check = _TRIGGER_CHECKS.get(check_fn_path)
+    if check is None:
+        raise UnknownTriggerCheck(f"Unregistered relitigation check_fn: {check_fn_path!r}")
+    return check(entry_hash, cycle_id, artifact_root)

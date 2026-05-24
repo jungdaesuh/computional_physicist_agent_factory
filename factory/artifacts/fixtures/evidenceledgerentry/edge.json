@@ -1,7 +1,7 @@
 {
   "artifact_type": "EvidenceLedgerEntry",
   "created_at": "2026-05-23T12:00:00Z",
-  "provenance_hash": "92e4fc76452ae410acfceb0e77c057a081edfc5b51ed8b1b6cdfa203725f5810",
+  "provenance_hash": "3ed8b21bfc6de3e24a7438072cbea0a3d301e7307f0764912d6d70b8c2aef6c7",
   "parent_hashes": [],
   "hypothesis_id": "HYP-EDGE",
   "result": "intractable",

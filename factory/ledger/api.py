@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import shutil
 import sqlite3
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -39,6 +42,21 @@ from factory.ledger.queries import (
 logger = logging.getLogger("factory.ledger.api")
 
 CURRENT_SCHEMA_VERSION = "2"
+
+
+def _fsync_dir(directory: Path) -> None:
+    """fsync a directory so a contained rename is durable across a crash (POSIX)."""
+    dir_fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _remove_dir_tree(path: str) -> None:
+    """Remove a staging directory and its contents, tolerating prior cleanup."""
+    shutil.rmtree(path, ignore_errors=True)
+
 
 # --------------------------------------------------------------------------
 # Exceptions
@@ -272,15 +290,16 @@ class Ledger:
         self._cycle_id = cycle_id or CycleId("cycle-default")
         self._artifact_root = artifact_root
         self._verify_on_read = verify_on_read
-        self._allow_stale = False
 
         # Setup connection
         self._conn = sqlite3.connect(self._db_path)
         self._conn.row_factory = sqlite3.Row
 
-        # Apply Pragmas
+        # Apply Pragmas. synchronous=FULL (not NORMAL): the ledger is the system of
+        # record for durable evidence, so a committed entry must survive power loss
+        # rather than risk losing the last WAL frames.
         self._conn.execute("PRAGMA journal_mode = WAL;")
-        self._conn.execute("PRAGMA synchronous = NORMAL;")
+        self._conn.execute("PRAGMA synchronous = FULL;")
         self._conn.execute("PRAGMA foreign_keys = ON;")
         self._conn.execute("PRAGMA busy_timeout = 5000;")
 
@@ -474,10 +493,22 @@ class Ledger:
         json_rel_path = f"{self._cycle_id}/artifacts/{entry.provenance_hash}.json"
         full_json_path = self._artifact_root / json_rel_path
 
-        # Write JSON file first (source of truth)
+        # Crash-consistency (append-only audit store): stage the JSON sidecar in a
+        # temp file (fsynced), commit the DB rows, THEN os.replace the sidecar into
+        # its canonical path and fsync the directory. The canonical file only
+        # appears once the DB row is durable, so a crash never leaves a torn file
+        # nor an orphaned sidecar without a row. If the DB write fails, the temp
+        # dir is removed and no canonical file is created.
+        payload = entry.model_dump_json(indent=2).encode("utf-8")
         full_json_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(full_json_path, "w", encoding="utf-8") as f:
-            f.write(entry.model_dump_json(indent=2))
+        stage_dir = tempfile.mkdtemp(
+            dir=full_json_path.parent, prefix=f".{entry.provenance_hash}."
+        )
+        staged_path = Path(stage_dir) / f"{entry.provenance_hash}.json"
+        with staged_path.open("xb") as staged_file:
+            staged_file.write(payload)
+            staged_file.flush()
+            os.fsync(staged_file.fileno())
 
         try:
             with self._conn:
@@ -562,23 +593,43 @@ class Ledger:
                         (entry.provenance_hash, entry.run_report_hash),
                     )
 
-                # Citations
+                # Citations. Insert every parent edge UNCONDITIONALLY: under
+                # interleaved cycle/gate writes a child can be inserted before its
+                # parent, so guarding on the parent already existing silently drops
+                # real lineage. entry_citations.cited_hash intentionally has no FK
+                # (the cited entry may arrive later); citing_hash is this entry,
+                # which is inserted above, so its FK is always satisfied.
                 for parent_hash in entry.parent_hashes:
-                    cursor.execute("SELECT 1 FROM entries WHERE entry_hash = ?", (parent_hash,))
-                    if cursor.fetchone():
-                        self._conn.execute(
-                            "INSERT INTO entry_citations (cited_hash, citing_hash) VALUES (?, ?)",
-                            (parent_hash, entry.provenance_hash),
-                        )
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO entry_citations (cited_hash, citing_hash) "
+                        "VALUES (?, ?)",
+                        (parent_hash, entry.provenance_hash),
+                    )
         except sqlite3.OperationalError as e:
+            # Commit failed: no canonical sidecar was published, so drop the stage.
+            _remove_dir_tree(stage_dir)
             logger.error("Ledger write failed: %s", e)
             raise LedgerWriteFailed(f"Database write failed: {e}") from e
 
+        # DB rows are durably committed; publish the sidecar atomically, then fsync
+        # the directory so the rename survives a crash and drop the empty stage dir.
+        os.replace(staged_path, full_json_path)
+        _fsync_dir(full_json_path.parent)
+        _remove_dir_tree(stage_dir)
+
         return entry.provenance_hash
 
-    def get_by_hash(self, entry_hash: ArtifactHash) -> EvidenceLedgerEntry:
-        """Retrieves and verifies a ledger entry."""
-        logger.info("get_by_hash(entry_hash=%s)", entry_hash)
+    def get_by_hash(
+        self, entry_hash: ArtifactHash, allow_stale: bool = False
+    ) -> EvidenceLedgerEntry:
+        """Retrieve and verify a ledger entry.
+
+        Raises DowngradedDueToStaleness if the entry is flagged stale and the
+        caller did not pass allow_stale=True. Staleness is an explicit per-call
+        decision (no hidden instance state), so concurrent readers cannot affect
+        one another's stale-visibility.
+        """
+        logger.info("get_by_hash(entry_hash=%s, allow_stale=%s)", entry_hash, allow_stale)
         cursor = self._conn.cursor()
         cursor.execute(
             "SELECT json_path, is_stale FROM entries WHERE entry_hash = ?", (entry_hash,)
@@ -586,7 +637,7 @@ class Ledger:
         row = cursor.fetchone()
         if not row:
             raise EntryNotFound(f"No entry found for hash: {entry_hash}")
-        if row["is_stale"] and not self._allow_stale:
+        if row["is_stale"] and not allow_stale:
             raise DowngradedDueToStaleness(f"Entry {entry_hash} is stale.")
 
         path = self._artifact_root / row["json_path"]
@@ -663,13 +714,13 @@ class Ledger:
         cursor.execute(sql, params)
         rows = cursor.fetchall()
 
-        entries = []
-        for r in rows:
-            try:
-                entries.append(self.get_by_hash(ArtifactHash(r[0])))
-            except DowngradedDueToStaleness:
-                continue
-        return entries
+        # Thread include_stale through to the read so stale rows the SQL admitted are
+        # actually returned. Previously get_by_hash always rejected stale entries and
+        # the DowngradedDueToStaleness was swallowed here, so include_stale=True
+        # silently yielded zero stale entries.
+        return [
+            self.get_by_hash(ArtifactHash(r[0]), allow_stale=q.include_stale) for r in rows
+        ]
 
     def update_relitigate_status(
         self,
@@ -677,7 +728,7 @@ class Ledger:
         trigger_index: int,
         currently_satisfied: bool,
     ) -> None:
-        """Updates the satisfaction status of a specific trigger index."""
+        """Record a successful trigger evaluation; clears any prior last_error."""
         logger.info(
             "update_relitigate_status(entry_hash=%s, idx=%d, satisfied=%s)",
             entry_hash,
@@ -688,7 +739,7 @@ class Ledger:
             self._conn.execute(
                 """
                 UPDATE relitigate_triggers
-                SET currently_satisfied = ?, last_evaluated_at = ?
+                SET currently_satisfied = ?, last_evaluated_at = ?, last_error = NULL
                 WHERE entry_hash = ? AND trigger_index = ?
                 """,
                 (
@@ -781,16 +832,12 @@ class Ledger:
         ]
 
     def flagged_stale_entries(self) -> list[EvidenceLedgerEntry]:
-        """Gets all stale entries."""
+        """Gets all stale entries (staleness gate explicitly bypassed for this read)."""
         logger.info("flagged_stale_entries")
-        self._allow_stale = True
-        try:
-            cursor = self._conn.cursor()
-            cursor.execute("SELECT entry_hash FROM entries WHERE is_stale = 1")
-            rows = cursor.fetchall()
-            return [self.get_by_hash(ArtifactHash(r[0])) for r in rows]
-        finally:
-            self._allow_stale = False
+        cursor = self._conn.cursor()
+        cursor.execute("SELECT entry_hash FROM entries WHERE is_stale = 1")
+        rows = cursor.fetchall()
+        return [self.get_by_hash(ArtifactHash(r[0]), allow_stale=True) for r in rows]
 
     # ------------- Verification -------------
 
@@ -806,7 +853,13 @@ class Ledger:
         self,
         entry_hashes: Sequence[ArtifactHash] | None = None,
     ) -> list[TriggerEvaluationReport]:
-        """Evaluates triggers for given entries and updates DB."""
+        """Evaluate relitigation triggers and persist the new satisfaction state.
+
+        Re-litigation is a correctness boundary: it decides whether a prior finding
+        must be re-examined. A check that fails to evaluate is therefore surfaced
+        loudly — the offending trigger's last_error is persisted and a
+        RelitigateCheckFailed is raised — never collapsed to "state unchanged".
+        """
         logger.info("evaluate_triggers(entry_hashes=%s)", entry_hashes)
         reports = []
         cursor = self._conn.cursor()
@@ -835,10 +888,11 @@ class Ledger:
                 new_state = evaluate_trigger_state(
                     e_hash, idx, check_fn, self._cycle_id, self._artifact_root
                 )
-                err = None
             except Exception as e:
-                new_state = curr_sat
-                err = str(e)
+                self._record_trigger_error(ArtifactHash(e_hash), idx, str(e))
+                raise RelitigateCheckFailed(
+                    f"Trigger {idx} on entry {e_hash} (check_fn={check_fn!r}) failed: {e}"
+                ) from e
 
             self.update_relitigate_status(ArtifactHash(e_hash), idx, new_state)
             reports.append(
@@ -848,11 +902,28 @@ class Ledger:
                     condition=cond,
                     previous_state=curr_sat,
                     new_state=new_state,
-                    error=err,
+                    error=None,
                 )
             )
 
         return reports
+
+    def _record_trigger_error(
+        self, entry_hash: ArtifactHash, trigger_index: int, error: str
+    ) -> None:
+        """Persist a trigger evaluation error without touching its satisfaction state."""
+        logger.error(
+            "trigger eval error (entry=%s, idx=%d): %s", entry_hash, trigger_index, error
+        )
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE relitigate_triggers
+                SET last_error = ?, last_evaluated_at = ?
+                WHERE entry_hash = ? AND trigger_index = ?
+                """,
+                (error, datetime.now(UTC).isoformat(), entry_hash, trigger_index),
+            )
 
     # ------------- Backup / Export -------------
 

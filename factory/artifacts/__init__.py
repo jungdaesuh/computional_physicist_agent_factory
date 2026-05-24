@@ -124,3 +124,12 @@ from factory.artifacts.api import __all__ as __all__
 from factory.artifacts.api import (
     _ArtifactBase as _ArtifactBase,
 )
+from factory.artifacts.api import (
+    load_artifact_verified as load_artifact_verified,
+)
+from factory.artifacts.api import (
+    write_artifact_atomic as write_artifact_atomic,
+)
+from factory.artifacts.api import (
+    write_json_atomic as write_json_atomic,
+)

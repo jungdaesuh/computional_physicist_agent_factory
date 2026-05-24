@@ -39,6 +39,11 @@ from factory.artifacts.dedup import (
     DedupStoreEntry,
     sha256_bytes,
 )
+from factory.artifacts.persist import (
+    load_artifact_verified,
+    write_artifact_atomic,
+    write_json_atomic,
+)
 from factory.artifacts.results import (
     CheckOutcome,
     CouncilId,
@@ -94,6 +99,9 @@ __all__ = [
     "ContentAddressedStore",
     "DedupStoreEntry",
     "sha256_bytes",
+    "write_artifact_atomic",
+    "load_artifact_verified",
+    "write_json_atomic",
     # Enums
     "GapType",
     "PersonaName",

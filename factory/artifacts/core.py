@@ -110,10 +110,31 @@ class FixtureNotFoundError(FactoryError):
 # --------------------------------------------------------------------------
 
 
+# Fields excluded from the content-addressed provenance hash.
+#
+# These are envelope/audit metadata that are NOT part of an artifact's content
+# identity, so two artifacts that differ ONLY in these fields hash identically:
+#   - provenance_hash : the digest itself (cannot hash its own output).
+#   - created_at      : audit timestamp; stamped at write time, never content.
+#   - schema_version  : envelope version; a v1 payload and the same payload after
+#                       migration to a later version must hash identically so legacy
+#                       artifacts round-trip and verify (see migration.py).
+#   - surprise_bits   : computed/updated AFTER an entry is written
+#                       (Ledger.update_surprise mutates it in place), so it is
+#                       post-hoc mutable metadata, not immutable content. Present
+#                       only on EvidenceLedgerEntry; harmlessly ignored elsewhere.
+_HASH_EXCLUDED_FIELDS: frozenset[str] = frozenset(
+    {"provenance_hash", "created_at", "schema_version", "surprise_bits"}
+)
+
+
 class _ArtifactBase(BaseModel):
     """Common base model for all factory artifacts.
 
-    Enforces immutability and content-addressable provenance hashing.
+    Enforces immutability and content-addressable provenance hashing. The hash
+    covers content fields only; envelope/audit metadata in _HASH_EXCLUDED_FIELDS
+    is excluded so timestamps, schema migrations, and post-hoc surprise scoring
+    never perturb an artifact's content identity.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -121,6 +142,7 @@ class _ArtifactBase(BaseModel):
     artifact_type: str
     created_at: datetime
     provenance_hash: ArtifactHash
+    schema_version: int = 1
     parent_hashes: tuple[ArtifactHash, ...] = Field(default_factory=tuple)
 
     @classmethod
@@ -155,12 +177,14 @@ class _ArtifactBase(BaseModel):
     def to_canonical_json(self) -> bytes:
         """Deterministic JSON serialization for hashing.
 
-        Audit metadata is excluded; keys are sorted, whitespace is stripped,
-        and NaN/Infinity is disallowed.
+        Envelope/audit metadata (_HASH_EXCLUDED_FIELDS) is excluded; keys are
+        sorted, whitespace is stripped, and NaN/Infinity is disallowed.
         """
         logger.info("to_canonical_json(self=%s)", self.__class__.__name__)
-        # Mode='json' serializes datetime, Enum, and nested models properly
-        payload = self.model_dump(exclude={"provenance_hash", "created_at"}, mode="json")
+        # Mode='json' serializes datetime, Enum, and nested models properly.
+        # exclude= silently ignores fields absent on a given subclass, so the
+        # one excluded set is correct for all 13 artifact types.
+        payload = self.model_dump(exclude=set(_HASH_EXCLUDED_FIELDS), mode="json")
         try:
             canonical = json.dumps(
                 payload,
@@ -177,7 +201,7 @@ class _ArtifactBase(BaseModel):
             ) from e
 
     def compute_hash(self) -> ArtifactHash:
-        """SHA-256 of canonical JSON excluding provenance_hash and created_at."""
+        """SHA-256 of canonical JSON over content fields (see _HASH_EXCLUDED_FIELDS)."""
         logger.info("compute_hash(self=%s)", self.__class__.__name__)
         canonical_bytes = self.to_canonical_json()
         return hashlib.sha256(canonical_bytes).hexdigest()

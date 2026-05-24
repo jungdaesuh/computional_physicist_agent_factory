@@ -1,7 +1,7 @@
 {
   "artifact_type": "EvidenceLedgerEntry",
   "created_at": "2026-05-23T12:00:00Z",
-  "provenance_hash": "f6f4f6d110b46e2a525fa65e8c1034482f6a535258fa4fd0a15cfc45cc932b3e",
+  "provenance_hash": "0fd9519fd8d341cb0fc93ca1c315aa37ca8cbad5943212f6efeaeaa2d4af1004",
   "parent_hashes": [
     "ada26da85bd38c7fbdebfb8345437b86b463c9a4af9b2c8e6ae147fdb1b2d91a"
   ],
@@ -28,7 +28,7 @@
   "relitigate_if": [
     {
       "condition": "simulator_version > v0.11",
-      "check_fn": "check_version",
+      "check_fn": "factory.ledger.triggers.simulator_version_changed",
       "last_evaluated_at": null,
       "currently_satisfied": false
     }
