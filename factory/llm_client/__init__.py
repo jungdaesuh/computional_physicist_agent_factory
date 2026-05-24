@@ -15,8 +15,10 @@ from factory.llm_client.api import (
     OpenRouterRateLimitError,
     OpenRouterResponse,
     OpenRouterResponseFormat,
+    OpenRouterRetryConfig,
     RateLimitedDecisionClient,
     TransientAPIError,
+    record_transcript,
 )
 from factory.llm_client.limiter import TokenBucket, get_process_token_bucket
 from factory.llm_client.pricing import (
@@ -48,6 +50,7 @@ __all__ = [
     "OpenRouterRateLimitError",
     "OpenRouterResponse",
     "OpenRouterResponseFormat",
+    "OpenRouterRetryConfig",
     "PricingConfigError",
     "PricingDocument",
     "RateLimitedDecisionClient",
@@ -59,6 +62,7 @@ __all__ = [
     "load_pricing_document",
     "load_pricing_table",
     "parse_openrouter_models_payload",
+    "record_transcript",
     "require_model_pricing",
     "update_openrouter_pricing",
     "update_pricing_config",

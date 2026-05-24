@@ -18,13 +18,14 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import logging
+import os
 import random
 import time
 import uuid
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 import yaml
 
@@ -35,6 +36,11 @@ from factory.artifacts import (
     DissentEntry,
     HypothesisId,
     PersonaName,
+)
+from factory.budget import (
+    BudgetError,
+    BudgetTracker,
+    Reservation,
 )
 from factory.council.chairman import (
     NLIDissentValidator,
@@ -62,16 +68,50 @@ from factory.council.types import (
 )
 from factory.llm_client import (
     DecisionClient,
+    LLMClientError,
+    OpenRouterAuthError,
     OpenRouterClient,
+    OpenRouterConnectError,
     OpenRouterMessage,
+    OpenRouterRateLimitError,
     OpenRouterResponse,
     OpenRouterResponseFormat,
+    RateLimitedDecisionClient,
 )
+from factory.llm_client import (
+    OpenRouterModelUnavailable as LLMOpenRouterModelUnavailable,
+)
+from factory.paths import config_file
 
 logger = logging.getLogger("factory.council.deliberation")
 
-if TYPE_CHECKING:
-    from factory.budget import BudgetTracker
+# Process-wide OpenRouter request rate (requests/second) for the live council
+# call path. Sourced from COUNCIL_OPENROUTER_RPS when set so deployment can
+# match its provider tier; otherwise the limiter's Paid-tier default applies.
+_RATE_LIMIT_ENV_VAR = "COUNCIL_OPENROUTER_RPS"
+
+
+def _resolve_rate_limited_client(client: DecisionClient) -> DecisionClient:
+    """Wrap a live client in the process-wide token-bucket rate limiter.
+
+    The council fans out 4 vendor calls per stage across a thread pool; the
+    shared bucket throttles the aggregate outbound request rate to OpenRouter.
+    Returns ``client`` unchanged when no positive rate is configured.
+
+    Args:
+        client: The live DecisionClient that issues OpenRouter requests.
+
+    Returns:
+        A RateLimitedDecisionClient sharing the process bucket, or the input
+        client when COUNCIL_OPENROUTER_RPS is unset/non-positive.
+    """
+    raw_rps = os.environ.get(_RATE_LIMIT_ENV_VAR)
+    if raw_rps is None:
+        return RateLimitedDecisionClient(client)
+    rps = float(raw_rps)
+    if rps <= 0.0:
+        return client
+    return RateLimitedDecisionClient(client, rps=rps)
 
 
 class SycophancyDetector:
@@ -223,7 +263,7 @@ class Council:
         """
         self.session_dir.mkdir(parents=True, exist_ok=True)
         log_file = self.session_dir / f"{session_id}.jsonl"
-        payload = {"ts": datetime.utcnow().isoformat(), **event_data}
+        payload = {"ts": datetime.now(UTC).isoformat(), **event_data}
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(payload) + "\n")
 
@@ -250,26 +290,41 @@ class Council:
         return any(kw in text_lower for kw in refusal_keywords)
 
     def _raise_mapped_exception(self, model: str, exc: Exception) -> None:
-        """Maps standard exceptions to council-specific hierarchy.
+        """Maps a caught LLM-call exception to the council exception hierarchy.
+
+        Dispatch is by exception *type* (the typed taxonomy raised by
+        ``factory.llm_client``), never by sniffing the error message string.
+        ``BudgetError`` (which includes the cap hard-stops and the
+        ``BudgetTokenUsageMissing`` usage-integrity fault) is re-raised unchanged
+        so it is never reclassified.
 
         Args:
             model: The target model ID.
             exc: The caught raw exception.
+
+        Raises:
+            BudgetError: Propagated unchanged (cap hard stop or usage-integrity fault).
+            ModelTimeout: For connection/timeout failures.
+            PersonaRefusal: For a JSON parse failure whose body reads as a refusal.
+            OpenRouterError: For all other auth/rate-limit/model/transient failures.
         """
-        exc_str = str(exc).lower()
-        if "timeout" in exc_str or "connection" in exc_str:
+        if isinstance(exc, BudgetError):
+            raise exc
+        if isinstance(exc, OpenRouterConnectError):
             raise ModelTimeout(f"Model call to {model} timed out: {exc}") from exc
-        if "unauthorized" in exc_str or "auth" in exc_str:
+        if isinstance(exc, OpenRouterAuthError):
             raise OpenRouterError(f"Authentication failed for {model}: {exc}") from exc
-        if "rate limit" in exc_str:
+        if isinstance(exc, OpenRouterRateLimitError):
             raise OpenRouterError(f"Rate limit exceeded for {model}: {exc}") from exc
+        if isinstance(exc, LLMOpenRouterModelUnavailable):
+            raise OpenRouterError(f"Model unavailable for {model}: {exc}") from exc
         if isinstance(exc, json.JSONDecodeError):
             raw_text = getattr(exc, "doc", "")
             if self._is_refusal(raw_text):
                 raise PersonaRefusal(f"Persona refusal from {model}: {raw_text}") from exc
             raise OpenRouterError(f"Failed to parse JSON response from {model}: {exc}") from exc
-        if isinstance(exc, BudgetTokenUsageMissing):
-            raise exc
+        if isinstance(exc, LLMClientError):
+            raise OpenRouterError(f"OpenRouter error for {model}: {exc}") from exc
 
         raise OpenRouterError(f"OpenRouter error for {model}: {exc}") from exc
 
@@ -279,18 +334,43 @@ class Council:
         question: str,
         context: CouncilContext,
         parent_hashes: Sequence[ArtifactHash] = (),
+        *,
+        budget_tracker: BudgetTracker | None = None,
+        cost_cap_usd: float | None = None,
     ) -> CouncilVerdict:
         """Runs the three-stage decision deliberation protocol.
+
+        Budget enforcement is opt-in and applied per call. When ``budget_tracker``
+        is supplied (here or via the constructor), every live LLM call reserves an
+        estimate through ``BudgetTracker.check_and_deduct`` *before* invoking the
+        model and commits the actual spend after; a breached cap raises
+        ``BudgetExhausted``/``AggregateCapTriggered`` as a hard stop that aborts the
+        deliberation and is never swallowed. ``cost_cap_usd`` is a soft per-session
+        ceiling checked between stages.
 
         Args:
             council_id: The ID representing the specific gate.
             question: The objective scientific question.
             context: Serialized parent artifact details.
             parent_hashes: Optional list of parent artifact hashes.
+            budget_tracker: Budget governor enforced before/after each LLM call.
+                Overrides the constructor value for this call when provided;
+                defaults to the constructor-supplied tracker (or None).
+            cost_cap_usd: Soft per-session USD ceiling checked between stages.
+                Overrides the constructor value for this call when provided;
+                defaults to the constructor-supplied cap (or None).
 
         Returns:
             A finalized CouncilVerdict.
+
+        Raises:
+            BudgetExhausted: When a per-hypothesis or per-day cap would be breached.
+            AggregateCapTriggered: When the program-wide aggregate cap is hit.
         """
+        effective_budget_tracker = (
+            budget_tracker if budget_tracker is not None else self.budget_tracker
+        )
+        effective_cost_cap_usd = cost_cap_usd if cost_cap_usd is not None else self.cost_cap_usd
         logger.info(
             "Council.deliberate called: council_id=%s, question=%r, parent_hashes_count=%d",
             council_id,
@@ -299,7 +379,6 @@ class Council:
         )
         session_start_time = time.perf_counter()
         session_id = f"session_{uuid.uuid4().hex[:12]}"
-        project_root = Path(__file__).resolve().parents[2]
 
         # Extract hypothesis ID for budget tracking
         hypothesis_id_val = context.get("hypothesis_id")
@@ -330,16 +409,72 @@ class Council:
         running_cost = 0.0
         total_tokens = 0
 
-        # Choose Client
+        # Choose Client. The live client is wrapped in the process-wide
+        # token-bucket limiter so the 4-way fan-out per stage stays within the
+        # configured OpenRouter request rate. The mock client is never throttled.
         client: DecisionClient
         if self.mock_mode:
             from factory.council.mock import MockOpenRouterClient
 
             client = MockOpenRouterClient()
         elif self.http_referer is None:
-            client = OpenRouterClient()
+            client = _resolve_rate_limited_client(OpenRouterClient())
         else:
-            client = OpenRouterClient(http_referer=self.http_referer)
+            client = _resolve_rate_limited_client(OpenRouterClient(http_referer=self.http_referer))
+
+        def cost_of(model_spec: ModelSpec, response: OpenRouterResponse) -> float:
+            """USD cost of one completion, priced on the requested model ID."""
+            input_price_1m = self.pricing_table.lookup(model_spec.openrouter_id, "input")
+            output_price_1m = self.pricing_table.lookup(model_spec.openrouter_id, "output")
+            return (response.input_tokens * input_price_1m / 1_000_000.0) + (
+                response.output_tokens * output_price_1m / 1_000_000.0
+            )
+
+        def reserve_estimate(model_spec: ModelSpec, stage_desc: str) -> Reservation | None:
+            """Hold a conservative budget estimate before a call (None if untracked).
+
+            The estimate prices ``max_tokens`` on both the input and output rates,
+            an upper bound on the real cost, so the reservation never under-holds.
+            A breached cap raises ``BudgetExhausted``/``AggregateCapTriggered`` here,
+            before any model is invoked.
+            """
+            if effective_budget_tracker is None or hypothesis_id is None:
+                return None
+            input_price_1m = self.pricing_table.lookup(model_spec.openrouter_id, "input")
+            output_price_1m = self.pricing_table.lookup(model_spec.openrouter_id, "output")
+            estimated_cost = (
+                model_spec.max_tokens * (input_price_1m + output_price_1m) / 1_000_000.0
+            )
+            return effective_budget_tracker.check_and_deduct(
+                hypothesis_id=hypothesis_id,
+                module="council",
+                estimated_cost_usd=estimated_cost,
+                estimated_tokens=model_spec.max_tokens,
+                estimated_wall_clock_seconds=model_spec.timeout_s,
+                description=f"{stage_desc}: {model_spec.openrouter_id}",
+            )
+
+        def commit_spend(
+            reservation: Reservation | None,
+            response: OpenRouterResponse,
+            call_cost: float,
+            duration: float,
+        ) -> None:
+            """Commit the real spend of one billed attempt to its held reservation.
+
+            ``reservation`` is None only on the untracked path (no budget_tracker),
+            where there is nothing to record. When present, the held estimate is
+            reconciled to the actual cost. Called for *every* attempt that returned
+            a usage block — including a first attempt that billed tokens before
+            failing JSON validation — so retried spend is never undercounted.
+            """
+            if reservation is None:
+                return
+            reservation.commit(
+                actual_cost_usd=call_cost,
+                actual_tokens=response.input_tokens + response.output_tokens,
+                wall_clock_seconds=duration,
+            )
 
         # Shared LLM invoker helper
         def call_llm(
@@ -351,23 +486,27 @@ class Council:
             nonlocal running_cost, total_tokens
             logger.info("Calling LLM model=%s for %s", model_spec.openrouter_id, stage_desc)
 
-            t_start = time.perf_counter()
             response: OpenRouterResponse | None = None
             last_err: Exception | None = None
 
             for attempt in range(2):
+                # Reserve budget BEFORE the call. A breached cap raises a budget
+                # hard stop here, which propagates uncaught (never retried).
+                reservation = reserve_estimate(model_spec, stage_desc)
+                attempt_start = time.perf_counter()
                 try:
-                    response = client.invoke(
+                    candidate = client.invoke(
                         messages=messages,
                         model=model_spec.openrouter_id,
                         max_tokens=model_spec.max_tokens,
                         response_format=response_format,
                     )
-                    if response_format and response_format.get("type") == "json_object":
-                        # Validate JSON correctness
-                        json.loads(response.text)
-                    break
                 except Exception as e:
+                    # The call never returned a usage block: release the hold and
+                    # retry/raise. No spend is recorded for an attempt that billed
+                    # nothing.
+                    if reservation is not None:
+                        reservation.cancel()
                     last_err = e
                     if attempt == 0:
                         logger.warning(
@@ -381,41 +520,53 @@ class Council:
                             model_spec.openrouter_id,
                             e,
                         )
+                    continue
+
+                duration = time.perf_counter() - attempt_start
+
+                if candidate.input_tokens is None or candidate.output_tokens is None:
+                    if reservation is not None:
+                        reservation.cancel()
+                    raise BudgetTokenUsageMissing(
+                        module="council",
+                        model_id=model_spec.openrouter_id,
+                        description="usage block absent",
+                    )
+
+                # This attempt reached the provider and billed tokens: record its
+                # real spend now, even if JSON validation below then fails and we
+                # retry. This closes the failed-then-retried undercount.
+                call_cost = cost_of(model_spec, candidate)
+                running_cost += call_cost
+                total_tokens += candidate.input_tokens + candidate.output_tokens
+                commit_spend(reservation, candidate, call_cost, duration)
+
+                if response_format and response_format.get("type") == "json_object":
+                    try:
+                        json.loads(candidate.text)
+                    except json.JSONDecodeError as e:
+                        last_err = e
+                        if attempt == 0:
+                            logger.warning(
+                                "Call to %s returned invalid JSON: %s. Retrying once.",
+                                model_spec.openrouter_id,
+                                e,
+                            )
+                        else:
+                            logger.error(
+                                "Retry call to %s returned invalid JSON: %s",
+                                model_spec.openrouter_id,
+                                e,
+                            )
+                        continue
+
+                response = candidate
+                break
 
             if response is None:
                 assert last_err is not None
                 self._raise_mapped_exception(model_spec.openrouter_id, last_err)
                 raise RuntimeError("Unreachable")  # satisfy typechecker
-
-            t_end = time.perf_counter()
-            duration = t_end - t_start
-
-            if response.input_tokens is None or response.output_tokens is None:
-                raise BudgetTokenUsageMissing(
-                    module="council",
-                    model_id=model_spec.openrouter_id,
-                    description="usage block absent",
-                )
-
-            # Pricing lookup & cost aggregation
-            input_price_1m = self.pricing_table.lookup(model_spec.openrouter_id, "input")
-            output_price_1m = self.pricing_table.lookup(model_spec.openrouter_id, "output")
-            call_cost = (response.input_tokens * input_price_1m / 1_000_000.0) + (
-                response.output_tokens * output_price_1m / 1_000_000.0
-            )
-
-            running_cost += call_cost
-            total_tokens += response.input_tokens + response.output_tokens
-
-            if self.budget_tracker and hypothesis_id:
-                self.budget_tracker.record(
-                    hypothesis_id=hypothesis_id,
-                    module="council",
-                    cost_usd=call_cost,
-                    tokens=response.input_tokens + response.output_tokens,
-                    wall_clock_seconds=duration,
-                    description=f"{stage_desc}: {model_spec.openrouter_id}",
-                )
 
             return response
 
@@ -423,7 +574,7 @@ class Council:
         # STAGE 1: First Opinions
         # ----------------------------------------------------------------------
         logger.info("Executing Council Stage 1 (First Opinions)")
-        if self.cost_cap_usd is not None and running_cost > self.cost_cap_usd:
+        if effective_cost_cap_usd is not None and running_cost > effective_cost_cap_usd:
             return self._build_no_consensus_verdict(
                 council_id, question, parent_hashes, session_id, running_cost, 0.0
             )
@@ -432,9 +583,7 @@ class Council:
 
         def run_stage1_model(model_spec: ModelSpec) -> FirstOpinion:
             persona = self.lineup.persona_assignment[model_spec.openrouter_id]
-            template_path = (
-                project_root / "config" / "council" / "personas" / f"{persona.lower()}.md"
-            )
+            template_path = config_file("council", "personas", f"{persona.lower()}.md")
             with open(template_path, encoding="utf-8") as f:
                 template_content = f.read()
 
@@ -514,6 +663,10 @@ class Council:
                 try:
                     opinion = fut.result()
                     first_opinions.append(opinion)
+                except BudgetError:
+                    # Budget hard stops and the usage-integrity fault propagate
+                    # unchanged; they must never be reclassified as CouncilError.
+                    raise
                 except Exception as e:
                     logger.error("Stage 1 failed for model %s: %s", m.openrouter_id, e)
                     raise CouncilError(
@@ -545,7 +698,7 @@ class Council:
         # STAGE 2: Anonymized Cross-Review
         # ----------------------------------------------------------------------
         logger.info("Executing Council Stage 2 (Anonymized Cross-Review)")
-        if self.cost_cap_usd is not None and running_cost > self.cost_cap_usd:
+        if effective_cost_cap_usd is not None and running_cost > effective_cost_cap_usd:
             return self._build_no_consensus_verdict(
                 council_id,
                 question,
@@ -670,6 +823,10 @@ class Council:
                 try:
                     m_id, res = fut_s2.result()
                     reviewer_results[m_id] = res
+                except BudgetError:
+                    # Budget hard stops and the usage-integrity fault propagate
+                    # unchanged; they must never be reclassified as CouncilError.
+                    raise
                 except Exception as e:
                     logger.error("Stage 2 failed for model %s: %s", m.openrouter_id, e)
                     raise CouncilError(
@@ -687,7 +844,7 @@ class Council:
         # STAGE 3: Chairman Synthesis
         # ----------------------------------------------------------------------
         logger.info("Executing Council Stage 3 (Chairman Synthesis)")
-        if self.cost_cap_usd is not None and running_cost > self.cost_cap_usd:
+        if effective_cost_cap_usd is not None and running_cost > effective_cost_cap_usd:
             return self._build_no_consensus_verdict(
                 council_id,
                 question,
@@ -743,9 +900,7 @@ class Council:
             reviews_with_labels += "\n"
 
         chairman_persona = self.lineup.persona_assignment[chairman_model.openrouter_id]
-        template_path = (
-            project_root / "config" / "council" / "personas" / f"{chairman_persona.lower()}.md"
-        )
+        template_path = config_file("council", "personas", f"{chairman_persona.lower()}.md")
         with open(template_path, encoding="utf-8") as f:
             template_content = f.read()
 
@@ -933,7 +1088,7 @@ class Council:
 
         verdict = CouncilVerdict(
             artifact_type="CouncilVerdict",
-            created_at=datetime.utcnow(),
+            created_at=datetime.now(UTC),
             provenance_hash="0" * 64,
             parent_hashes=tuple(parent_hashes),
             council_id=council_id,
@@ -976,7 +1131,7 @@ class Council:
         """Construct a no-consensus fallback verdict."""
         verdict = CouncilVerdict(
             artifact_type="CouncilVerdict",
-            created_at=datetime.utcnow(),
+            created_at=datetime.now(UTC),
             provenance_hash="0" * 64,
             parent_hashes=tuple(parent_hashes),
             council_id=council_id,
@@ -999,8 +1154,7 @@ class Council:
         probe_set: Path | None = None,
     ) -> CalibrationReport:
         """Run divisive probes against the current lineup."""
-        project_root = Path(__file__).resolve().parents[2]
-        probes_path = probe_set or project_root / "config" / "council" / "probes.yaml"
+        probes_path = probe_set or config_file("council", "probes.yaml")
 
         logger.info("Council.calibrate called with probes_path=%s", probes_path)
 
@@ -1033,9 +1187,7 @@ class Council:
                 probe_question: str = probe_question,
             ) -> FirstOpinion:
                 persona = self.lineup.persona_assignment[model_spec.openrouter_id]
-                template_path = (
-                    project_root / "config" / "council" / "personas" / f"{persona.lower()}.md"
-                )
+                template_path = config_file("council", "personas", f"{persona.lower()}.md")
                 with open(template_path, encoding="utf-8") as f:
                     template_content = f.read()
 
@@ -1124,7 +1276,7 @@ class Council:
         flagged_sycophancy = overall_disagreement < 0.40
 
         notes = [
-            f"Calibration run at {datetime.utcnow().isoformat()} UTC",
+            f"Calibration run at {datetime.now(UTC).isoformat()} UTC",
             "Embedding model: sentence-transformers/all-mpnet-base-v2",
             "Disagreement rate acceptance floor: 0.40",
             f"Overall disagreement rate: {overall_disagreement:.4f}",

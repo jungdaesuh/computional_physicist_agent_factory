@@ -17,7 +17,8 @@ import logging
 import os
 import threading
 import uuid
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,6 +37,7 @@ from factory.budget.types import (
     Reservation,
     TimeWindowCaps,
 )
+from factory.paths import config_file
 
 logger = logging.getLogger("factory.budget.api")
 
@@ -92,8 +94,32 @@ class BudgetLedgerCorrupted(BudgetError):
     pass
 
 
+class BudgetConfigError(BudgetError):
+    """Raised when the budget config file cannot be parsed into valid caps.
+
+    The budget is a safety control; a malformed config is an integrity-boundary
+    failure and must be loud rather than silently reverting to in-code defaults.
+    """
+
+    pass
+
+
+class BudgetStateError(BudgetError):
+    """Raised when the persisted budget state file cannot be parsed.
+
+    A corrupt/partial ``state.json`` could otherwise silently drop accrued spend
+    and re-open headroom; this is an integrity boundary and must be loud.
+    """
+
+    pass
+
+
 class ReservationExpired(BudgetError):
-    """Raised when a reservation is no longer valid."""
+    """Raised when a reservation is committed after its TTL has elapsed.
+
+    The reserved headroom is presumed released (the holding operation is
+    presumed crashed); committing stale actuals against it is rejected.
+    """
 
     pass
 
@@ -111,6 +137,23 @@ class Clock:
         return datetime.now(UTC)
 
 
+@dataclass(frozen=True)
+class _HeldEstimates:
+    """Reserved (held-but-not-yet-recorded) headroom across the relevant tiers.
+
+    Module-private aggregation of the active reservation pool. ``all_dollars`` is
+    the program-wide held estimate (for the aggregate tier); the ``hyp_*`` fields
+    are scoped to a single hypothesis (which also covers the day tier, since
+    every reservation belongs to a hypothesis within the current day window).
+    """
+
+    all_dollars: float
+    hyp_dollars: float
+    hyp_tokens: int
+    hyp_wall_clock: float
+    hyp_iterations: int
+
+
 # --------------------------------------------------------------------------
 # BudgetTracker Class
 # --------------------------------------------------------------------------
@@ -121,14 +164,16 @@ class BudgetTracker:
 
     def __init__(
         self,
-        config_path: Path = Path("config/budget.yaml"),
+        config_path: Path | None = None,
         state_path: Path = Path("runs/_budget/state.json"),
         ledger_path: Path = Path("runs/_budget/ledger.jsonl"),
         clock: Clock | None = None,
         mock_mode: bool = False,
     ) -> None:
         logger.info("BudgetTracker.__init__")
-        self._config_path = config_path
+        # Resolve the bundled config location lazily (at call time, not import
+        # time) so a FACTORY_CONFIG_DIR override and packaged/dev layout apply.
+        self._config_path = config_path if config_path is not None else config_file("budget.yaml")
         self._state_path = state_path
         self._ledger_path = ledger_path
         self._clock = clock or Clock()
@@ -165,6 +210,10 @@ class BudgetTracker:
         self._default_hyp_wall_clock = 7_200.0
         self._default_hyp_iterations = 10
 
+        # Reservation TTL (seconds). Infrastructure config, externalized to
+        # config/budget.yaml (reservation.ttl_seconds); spec 013 §4.1 default.
+        self._reservation_ttl_seconds = 300.0
+
         # In-memory hypothesis tracking
         self._hypotheses_caps: dict[HypothesisId, HypothesisCaps] = {}
         self._hypotheses_used_dollars: dict[HypothesisId, float] = {}
@@ -179,13 +228,25 @@ class BudgetTracker:
         self._load_state()
 
     def _load_config(self) -> None:
-        """Loads configuration from YAML."""
+        """Loads caps from the YAML config.
+
+        A genuinely absent config file leaves the in-code defaults in place
+        (greenfield install). A config file that exists but cannot be parsed
+        into valid caps is an integrity-boundary failure and raises
+        ``BudgetConfigError`` — never a silent fallback to defaults.
+        """
         logger.info("_load_config() called")
         if not self._config_path.exists():
             return
         try:
             with open(self._config_path, encoding="utf-8") as f:
                 data = yaml.safe_load(f)
+
+            if not isinstance(data, dict):
+                raise BudgetConfigError(
+                    f"Budget config {self._config_path} did not parse to a mapping "
+                    f"(got {type(data).__name__})."
+                )
 
             p = data.get("program", {})
             self._aggregate_dollar_cap = p.get("aggregate_dollar_cap", 500.0)
@@ -200,8 +261,15 @@ class BudgetTracker:
             self._default_hyp_tokens = dh.get("tokens", 2_000_000)
             self._default_hyp_wall_clock = dh.get("wall_clock_seconds", 7200.0)
             self._default_hyp_iterations = dh.get("iterations", 10)
-        except Exception as e:
-            logger.error("Failed to load config: %s", e)
+
+            r = data.get("reservation", {})
+            self._reservation_ttl_seconds = r.get("ttl_seconds", 300.0)
+        except BudgetConfigError:
+            raise
+        except (yaml.YAMLError, OSError, AttributeError, TypeError, ValueError) as e:
+            raise BudgetConfigError(
+                f"Failed to load budget config {self._config_path}: {type(e).__name__}: {e}"
+            ) from e
 
     def _load_state(self) -> None:
         """Loads tracker state and verifies ledger integrity."""
@@ -214,10 +282,18 @@ class BudgetTracker:
             self._program_halted = True
 
         if self._state_path.exists():
-            # Load state JSON
+            # Load state JSON. A corrupt/partial snapshot could silently drop
+            # accrued spend and re-open headroom — an integrity boundary, so
+            # parse failures raise BudgetStateError rather than resetting to 0.
             try:
                 with open(self._state_path, encoding="utf-8") as f:
                     state = json.load(f)
+
+                if not isinstance(state, dict):
+                    raise BudgetStateError(
+                        f"Budget state {self._state_path} did not parse to a mapping "
+                        f"(got {type(state).__name__})."
+                    )
 
                 self._program_halted = state.get("halted", False) or self._program_halted
 
@@ -225,7 +301,7 @@ class BudgetTracker:
                 self._aggregate_used_dollars = agg.get("used", {}).get("dollars", 0.0)
 
                 day_data = state.get("day", {})
-                self._day_window_start = datetime.fromisoformat(day_data.get("window_start"))
+                self._day_window_start = datetime.fromisoformat(day_data["window_start"])
                 self._day_used_dollars = day_data.get("used", {}).get("dollars", 0.0)
                 self._day_used_tokens = day_data.get("used", {}).get("tokens", 0)
                 self._day_used_wall_clock = day_data.get("used", {}).get("wall_clock_seconds", 0.0)
@@ -249,8 +325,19 @@ class BudgetTracker:
                         "wall_clock_seconds", 0.0
                     )
                     self._hypotheses_used_iterations[h_id] = used_data.get("iterations", 0)
-            except Exception as e:
-                logger.error("Error reading state file: %s", e)
+            except BudgetStateError:
+                raise
+            except (
+                json.JSONDecodeError,
+                OSError,
+                KeyError,
+                AttributeError,
+                TypeError,
+                ValueError,
+            ) as e:
+                raise BudgetStateError(
+                    f"Failed to load budget state {self._state_path}: {type(e).__name__}: {e}"
+                ) from e
 
         # Validate ledger
         if self._ledger_path.exists():
@@ -354,6 +441,48 @@ class BudgetTracker:
             self._day_used_tokens = 0
             self._day_used_wall_clock = 0.0
 
+    def _prune_expired_reservations(self) -> None:
+        """Drops reservations whose TTL has elapsed so they stop holding headroom.
+
+        A reservation that expires without commit/cancel is presumed crashed
+        (spec 013 §6); its held estimate is released here. MUST be called while
+        holding ``self._lock``.
+        """
+        now = self._clock.now()
+        expired = [r_id for r_id, res in self._reservations.items() if now >= res.expires_at]
+        for r_id in expired:
+            logger.info("Reservation %s expired (TTL elapsed); releasing held estimate.", r_id)
+            del self._reservations[r_id]
+
+    def _held_estimates(self, hypothesis_id: HypothesisId) -> _HeldEstimates:
+        """Sums the estimates of all active reservations (the reserved pool).
+
+        Returns program-wide held dollars (every active reservation) and the
+        held dollars/tokens/wall-clock/iterations scoped to ``hypothesis_id``.
+        The ``_reservations`` table is the single source of truth for held
+        headroom, so this is computed on demand rather than via a parallel
+        accumulator that could drift. MUST be called while holding ``self._lock``.
+        """
+        all_dollars = 0.0
+        hyp_dollars = 0.0
+        hyp_tokens = 0
+        hyp_wall_clock = 0.0
+        hyp_iterations = 0
+        for res in self._reservations.values():
+            all_dollars += res.estimated_cost_usd
+            if res.hypothesis_id == hypothesis_id:
+                hyp_dollars += res.estimated_cost_usd
+                hyp_tokens += res.estimated_tokens
+                hyp_wall_clock += res.estimated_wall_clock_seconds
+                hyp_iterations += res.estimated_iterations
+        return _HeldEstimates(
+            all_dollars=all_dollars,
+            hyp_dollars=hyp_dollars,
+            hyp_tokens=hyp_tokens,
+            hyp_wall_clock=hyp_wall_clock,
+            hyp_iterations=hyp_iterations,
+        )
+
     def open_hypothesis(
         self,
         hypothesis_id: HypothesisId,
@@ -402,7 +531,15 @@ class BudgetTracker:
         estimated_iterations: int = 0,
         description: str = "",
     ) -> Reservation:
-        """Verifies caps and creates a Reservation."""
+        """Atomically check all three tiers and hold the estimate as a reservation.
+
+        Available headroom is cap minus recorded spend minus the estimates of all
+        active reservations. If this estimate fits on every tier, a Reservation is
+        registered (holding the estimate against subsequent checks until commit,
+        cancel, or TTL expiry) and returned; otherwise the first breaching tier
+        raises ``BudgetExhausted`` (per-hypothesis/day) or ``AggregateCapTriggered``
+        (program aggregate). The caller MUST ``commit`` or ``cancel`` the result.
+        """
         logger.info(
             "check_and_deduct(hypothesis_id=%s, estimated_cost_usd=%f, description=%s)",
             hypothesis_id,
@@ -411,37 +548,56 @@ class BudgetTracker:
         )
         with self._lock:
             self._lazy_reset_day()
+            self._prune_expired_reservations()
+
+            # Headroom is consumed by both recorded spend AND outstanding
+            # reservations (the held pool). Including the held pool in every
+            # comparison is what prevents two concurrent callers from each
+            # passing the check against the same headroom and jointly breaching
+            # the cap (spec 013 §5.2). Computed under the lock from the
+            # reservation table (its single source of truth).
+            held = self._held_estimates(hypothesis_id)
 
             # 1. Check aggregate halt
             if self._program_halted or self._halt_sentinel.exists():
                 raise AggregateCapTriggered("Program halted: aggregate cap sentinel active.")
 
-            # 2. Check aggregate dollar cap
-            if self._aggregate_used_dollars + estimated_cost_usd > self._aggregate_dollar_cap:
+            # 2. Check aggregate dollar cap (recorded + held + this estimate)
+            agg_committed = self._aggregate_used_dollars + held.all_dollars + estimated_cost_usd
+            if agg_committed > self._aggregate_dollar_cap:
                 self.halt_program("aggregate_cap_reached")
                 raise AggregateCapTriggered("Breached aggregate dollar cap.")
 
-            # 3. Check daily caps
-            if self._day_used_dollars + estimated_cost_usd > self._day_cap_dollars:
+            # 3. Check daily caps (recorded + held + this estimate)
+            day_committed_dollars = (
+                self._day_used_dollars + held.hyp_dollars + estimated_cost_usd
+            )
+            if day_committed_dollars > self._day_cap_dollars:
                 raise BudgetExhausted(
                     "day",
                     "dollars",
                     estimated_cost_usd,
-                    self._day_cap_dollars - self._day_used_dollars,
+                    self._day_cap_dollars - self._day_used_dollars - held.hyp_dollars,
                 )
-            if self._day_used_tokens + estimated_tokens > self._day_cap_tokens:
+            if self._day_used_tokens + held.hyp_tokens + estimated_tokens > self._day_cap_tokens:
                 raise BudgetExhausted(
-                    "day", "tokens", estimated_tokens, self._day_cap_tokens - self._day_used_tokens
+                    "day",
+                    "tokens",
+                    estimated_tokens,
+                    self._day_cap_tokens - self._day_used_tokens - held.hyp_tokens,
                 )
-            if self._day_used_wall_clock + estimated_wall_clock_seconds > self._day_cap_wall_clock:
+            day_committed_wall_clock = (
+                self._day_used_wall_clock + held.hyp_wall_clock + estimated_wall_clock_seconds
+            )
+            if day_committed_wall_clock > self._day_cap_wall_clock:
                 raise BudgetExhausted(
                     "day",
                     "wall_clock",
                     estimated_wall_clock_seconds,
-                    self._day_cap_wall_clock - self._day_used_wall_clock,
+                    self._day_cap_wall_clock - self._day_used_wall_clock - held.hyp_wall_clock,
                 )
 
-            # 4. Check hypothesis caps
+            # 4. Check hypothesis caps (recorded + held + this estimate)
             h_caps = self._hypotheses_caps.get(hypothesis_id)
             if h_caps:
                 h_used_dollars = self._hypotheses_used_dollars.get(hypothesis_id, 0.0)
@@ -449,30 +605,44 @@ class BudgetTracker:
                 h_used_wall_clock = self._hypotheses_used_wall_clock.get(hypothesis_id, 0.0)
                 h_used_iterations = self._hypotheses_used_iterations.get(hypothesis_id, 0)
 
-                if h_used_dollars + estimated_cost_usd > h_caps.dollars:
+                if h_used_dollars + held.hyp_dollars + estimated_cost_usd > h_caps.dollars:
                     raise BudgetExhausted(
-                        "hypothesis", "dollars", estimated_cost_usd, h_caps.dollars - h_used_dollars
+                        "hypothesis",
+                        "dollars",
+                        estimated_cost_usd,
+                        h_caps.dollars - h_used_dollars - held.hyp_dollars,
                     )
-                if h_used_tokens + estimated_tokens > h_caps.tokens:
+                if h_used_tokens + held.hyp_tokens + estimated_tokens > h_caps.tokens:
                     raise BudgetExhausted(
-                        "hypothesis", "tokens", estimated_tokens, h_caps.tokens - h_used_tokens
+                        "hypothesis",
+                        "tokens",
+                        estimated_tokens,
+                        h_caps.tokens - h_used_tokens - held.hyp_tokens,
                     )
-                if h_used_wall_clock + estimated_wall_clock_seconds > h_caps.wall_clock_seconds:
+                if (
+                    h_used_wall_clock + held.hyp_wall_clock + estimated_wall_clock_seconds
+                    > h_caps.wall_clock_seconds
+                ):
                     raise BudgetExhausted(
                         "hypothesis",
                         "wall_clock",
                         estimated_wall_clock_seconds,
-                        h_caps.wall_clock_seconds - h_used_wall_clock,
+                        h_caps.wall_clock_seconds - h_used_wall_clock - held.hyp_wall_clock,
                     )
-                if h_used_iterations + estimated_iterations > h_caps.iterations:
+                if (
+                    h_used_iterations + held.hyp_iterations + estimated_iterations
+                    > h_caps.iterations
+                ):
                     raise BudgetExhausted(
                         "hypothesis",
                         "iterations",
                         estimated_iterations,
-                        h_caps.iterations - h_used_iterations,
+                        h_caps.iterations - h_used_iterations - held.hyp_iterations,
                     )
 
-            # Create Reservation
+            # All tiers have headroom: hold the estimate by registering the
+            # reservation. It now counts against subsequent checks until it is
+            # committed, cancelled, or expires after its TTL.
             res_id = str(uuid.uuid4())
             res = Reservation(
                 reservation_id=res_id,
@@ -482,7 +652,7 @@ class BudgetTracker:
                 estimated_tokens=estimated_tokens,
                 estimated_wall_clock_seconds=estimated_wall_clock_seconds,
                 estimated_iterations=estimated_iterations,
-                expires_at=self._clock.now(),  # ignored simple TTL for Phase A tests
+                expires_at=self._clock.now() + timedelta(seconds=self._reservation_ttl_seconds),
                 tracker=self,
             )
             self._reservations[res_id] = res
@@ -503,14 +673,26 @@ class BudgetTracker:
         description: str,
         reservation: Reservation | None = None,
     ) -> BudgetLedgerEntry:
-        """Records actual spend and flushes to disk."""
+        """Records actual spend and flushes to disk.
+
+        When a ``reservation`` is supplied (the commit path), the held estimate
+        is released and the actual numbers replace it in the running totals. A
+        reservation whose TTL has elapsed (or that was already released) is
+        rejected with ``ReservationExpired`` — its headroom is presumed freed,
+        so committing stale actuals against it is not allowed.
+        """
         logger.info("record(hypothesis_id=%s, cost_usd=%f)", hypothesis_id, cost_usd)
         with self._lock:
             self._lazy_reset_day()
 
-            # If reservation exists, release it
-            if reservation:
-                self._reservations.pop(reservation.reservation_id, None)
+            # Release the held estimate on commit; reject stale reservations.
+            if reservation is not None:
+                self._prune_expired_reservations()
+                if self._reservations.pop(reservation.reservation_id, None) is None:
+                    raise ReservationExpired(
+                        f"Reservation {reservation.reservation_id} is no longer active "
+                        f"(expired or already released); cannot commit actual spend."
+                    )
 
             # Update running totals
             self._aggregate_used_dollars += cost_usd

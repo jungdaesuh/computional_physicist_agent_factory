@@ -4,9 +4,11 @@
 
 from factory.budget.api import (
     AggregateCapTriggered,
+    BudgetConfigError,
     BudgetError,
     BudgetExhausted,
     BudgetLedgerCorrupted,
+    BudgetStateError,
     BudgetTokenUsageMissing,
     BudgetTracker,
     ReservationExpired,
@@ -26,6 +28,8 @@ __all__ = [
     "AggregateCapTriggered",
     "BudgetTokenUsageMissing",
     "BudgetLedgerCorrupted",
+    "BudgetConfigError",
+    "BudgetStateError",
     "ReservationExpired",
     "HypothesisCaps",
     "TimeWindowCaps",

@@ -24,7 +24,7 @@ import concurrent.futures
 import json
 import logging
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -40,6 +40,7 @@ from factory.council.types import (
     ProbeResult,
 )
 from factory.llm_client import DecisionClient, OpenRouterClient
+from factory.paths import config_file
 
 if TYPE_CHECKING:
     from sentence_transformers import SentenceTransformer
@@ -183,8 +184,7 @@ def run_calibration(
         mock_mode,
         probe_set,
     )
-    project_root = Path(__file__).resolve().parents[2]
-    probes_path = probe_set or project_root / "config" / "council" / "probes.yaml"
+    probes_path = probe_set or config_file("council", "probes.yaml")
 
     logger.info("Reading probes from path: %s", probes_path)
     with open(probes_path, encoding="utf-8") as f:
@@ -216,8 +216,8 @@ def run_calibration(
         ) -> FirstOpinion:
             logger.info("run_probe_model called for model=%s", model_spec.openrouter_id)
             persona = lineup.persona_assignment[model_spec.openrouter_id]
-            template_path = (
-                project_root / "config" / "council" / "personas" / f"{persona.value.lower()}.md"
+            template_path = config_file(
+                "council", "personas", f"{persona.value.lower()}.md"
             )
             with open(template_path, encoding="utf-8") as f_temp:
                 template_content = f_temp.read()
@@ -316,7 +316,7 @@ def run_calibration(
     flagged_sycophancy = overall_disagreement < 0.40
 
     notes = [
-        f"Calibration run at {datetime.utcnow().isoformat()} UTC",
+        f"Calibration run at {datetime.now(UTC).isoformat()} UTC",
         "Embedding model: sentence-transformers/all-mpnet-base-v2",
         "Disagreement rate acceptance floor: 0.40",
         f"Overall disagreement rate: {overall_disagreement:.4f}",

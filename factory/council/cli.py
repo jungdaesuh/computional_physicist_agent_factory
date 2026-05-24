@@ -30,6 +30,7 @@ from factory.council.types import (
     ModelSpec,
 )
 from factory.llm_client import OpenRouterClient, OpenRouterMessage, OpenRouterModelUnavailable
+from factory.paths import config_file
 
 logger = logging.getLogger("factory.council.cli")
 
@@ -300,8 +301,7 @@ def handle_show_lineup(args: argparse.Namespace) -> None:
         args: Parsed CLI arguments.
     """
     logger.info("handle_show_lineup called with field=%s", args.field)
-    project_root = pathlib.Path(__file__).resolve().parents[2]
-    lineup_path = project_root / "config" / "council" / "lineup.yaml"
+    lineup_path = config_file("council", "lineup.yaml")
     lineup = load_lineup(lineup_path)
 
     field = args.field
@@ -334,7 +334,7 @@ def handle_deliberate(args: argparse.Namespace) -> None:
     """
     logger.info("handle_deliberate called")
     project_root = pathlib.Path(__file__).resolve().parents[2]
-    lineup_path = project_root / "config" / "council" / "lineup.yaml"
+    lineup_path = config_file("council", "lineup.yaml")
     lineup = load_lineup(lineup_path)
     c_id = _parse_council_id(args.council_id)
     question, context = _resolve_deliberation_input(args)
@@ -395,7 +395,7 @@ def handle_certify_live(args: argparse.Namespace) -> None:
     """Run the live production-readiness certification for council deliberation."""
     logger.info("handle_certify_live called")
     project_root = pathlib.Path(__file__).resolve().parents[2]
-    lineup_path = project_root / "config" / "council" / "lineup.yaml"
+    lineup_path = config_file("council", "lineup.yaml")
     lineup = load_lineup(lineup_path)
     _validate_live_lineup(lineup)
 
@@ -418,7 +418,7 @@ def handle_certify_live(args: argparse.Namespace) -> None:
     context["hypothesis_id"] = str(hypothesis_id)
 
     tracker = BudgetTracker(
-        config_path=project_root / "config" / "budget.yaml",
+        config_path=config_file("budget.yaml"),
         state_path=budget_dir / "state.json",
         ledger_path=budget_dir / "ledger.jsonl",
     )
@@ -540,13 +540,11 @@ def handle_calibrate(args: argparse.Namespace) -> None:
     """
     logger.info("handle_calibrate called")
     project_root = pathlib.Path(__file__).resolve().parents[2]
-    lineup_path = project_root / "config" / "council" / "lineup.yaml"
+    lineup_path = config_file("council", "lineup.yaml")
     lineup = load_lineup(lineup_path)
 
     probes_path = (
-        pathlib.Path(args.probe_set)
-        if args.probe_set
-        else project_root / "config" / "council" / "probes.yaml"
+        pathlib.Path(args.probe_set) if args.probe_set else config_file("council", "probes.yaml")
     )
     if not probes_path.exists():
         print(f"Error: Calibration probes file not found at {probes_path}")
@@ -647,8 +645,7 @@ def handle_promote_calibration(args: argparse.Namespace) -> None:
         print(f"Error: File at {report_path} is not a valid JSON calibration report: {e}")
         sys.exit(1)
 
-    project_root = pathlib.Path(__file__).resolve().parents[2]
-    dest = project_root / "config" / "council" / "active_report.json"
+    dest = config_file("council", "active_report.json")
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(report_path, dest)

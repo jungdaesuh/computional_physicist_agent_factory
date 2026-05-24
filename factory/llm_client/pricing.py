@@ -13,10 +13,18 @@ import yaml
 
 from factory.artifacts import FactoryError
 from factory.budget import BudgetTokenUsageMissing
+from factory.paths import config_file
 
-DEFAULT_OPENROUTER_PRICING_PATH = (
-    Path(__file__).resolve().parents[2] / "config" / "pricing" / "openrouter.yaml"
-)
+
+def _default_pricing_path() -> Path:
+    """Resolve the bundled OpenRouter pricing config at call time.
+
+    Lazy (not a module-level constant) so the FACTORY_CONFIG_DIR override and the
+    packaged/dev layout apply when the caller does not pass an explicit path.
+    """
+    return config_file("pricing", "openrouter.yaml")
+
+
 INPUT_RATE_KEY = "input_per_1m_tokens_usd"
 OUTPUT_RATE_KEY = "output_per_1m_tokens_usd"
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
@@ -122,9 +130,11 @@ def _parse_last_updated(value: object) -> str | None:
 
 
 def load_pricing_document(
-    path: Path = DEFAULT_OPENROUTER_PRICING_PATH,
+    path: Path | None = None,
 ) -> PricingDocument:
     """Load and validate the complete OpenRouter pricing YAML document."""
+    if path is None:
+        path = _default_pricing_path()
     if not path.exists():
         raise PricingConfigError(f"OpenRouter pricing config is missing: {path}")
 
@@ -149,7 +159,7 @@ def load_pricing_document(
 
 
 def load_pricing_table(
-    path: Path = DEFAULT_OPENROUTER_PRICING_PATH,
+    path: Path | None = None,
 ) -> dict[str, dict[str, float]]:
     """Load pricing as the legacy model-id-to-rate mapping without defaults."""
     document = load_pricing_document(path)
@@ -187,9 +197,11 @@ def calculate_model_cost(
 
 def write_pricing_document(
     document: PricingDocument,
-    path: Path = DEFAULT_OPENROUTER_PRICING_PATH,
+    path: Path | None = None,
 ) -> None:
     """Write a complete replacement OpenRouter pricing YAML document."""
+    if path is None:
+        path = _default_pricing_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         yaml.safe_dump(document.as_yaml_mapping(), sort_keys=False),
@@ -199,7 +211,7 @@ def write_pricing_document(
 
 def update_openrouter_pricing(
     models: Mapping[str, ModelPricing],
-    path: Path = DEFAULT_OPENROUTER_PRICING_PATH,
+    path: Path | None = None,
     *,
     last_updated_iso: str | None = None,
 ) -> PricingDocument:
@@ -285,7 +297,7 @@ def fetch_openrouter_pricing(
 
 def update_pricing_config(
     pricing_data: Mapping[str, Mapping[str, float]],
-    config_path: Path = DEFAULT_OPENROUTER_PRICING_PATH,
+    config_path: Path | None = None,
 ) -> PricingDocument:
     """Replace the local YAML config with a validated pricing table."""
     models = {
