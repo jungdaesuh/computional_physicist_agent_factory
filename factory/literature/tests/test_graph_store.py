@@ -39,7 +39,9 @@ def test_graph_store_caches_work_edges_runs_rankings_and_detects_corruption(
 
     second_run_id = store.start_run(("W1",), TraversalPolicy(1, 2, True).to_json_object())
     store.add_edge("W1", "W2", "backward", second_run_id)
-    assert store.edge_count() == 2
+    store.add_edge("W1", "W3", "backward", second_run_id)
+    assert store.edge_count() == 3
+    assert store.edge_targets("W1", "backward") == ("W2", "W3")
     store.close()
 
     conn = sqlite3.connect(db_path)
@@ -66,7 +68,8 @@ def test_graph_store_validates_table_shape_even_when_hash_matches(tmp_path: Path
         CREATE TABLE edges (
             source_work_id TEXT NOT NULL,
             target_work_id TEXT NOT NULL,
-            edge_kind TEXT NOT NULL
+            edge_kind TEXT NOT NULL,
+            traversal_run_id TEXT NOT NULL
         )
         """
     )

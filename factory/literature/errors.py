@@ -28,6 +28,19 @@ class OpenAlexAPIError(LiteratureError):
     pass
 
 
+class OpenAlexPermanentError(OpenAlexAPIError):
+    """Raised for systematic OpenAlex failures that no retry can clear.
+
+    Carries the offending HTTP `status_code` (e.g. 400 malformed query, 401/403
+    auth/permission) so callers can classify the failure as a configuration or
+    permission fault — and fail loudly — without parsing the message string.
+    """
+
+    def __init__(self, message: str, *, status_code: int) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class GraphStoreCorruption(LiteratureError):
     """Raised when the local OpenAlex graph cache schema marker is invalid."""
 

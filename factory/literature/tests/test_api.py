@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -23,6 +26,7 @@ from factory.literature.errors import (
     BibtexUnavailable,
     GapMinerProducedNoCandidates,
     OpenAlexAPIError,
+    OpenAlexPermanentError,
     PaperStoreLookupError,
     TraversalBudgetExhausted,
 )
@@ -62,6 +66,23 @@ class MutableOpenAlexClient:
 
     def batch_get_works(self, work_ids: Sequence[str]) -> tuple[OpenAlexWork, ...]:
         return tuple(self.get_work(work_id) for work_id in work_ids)
+
+
+class ForwardRecordingOpenAlexClient(MutableOpenAlexClient):
+    def __init__(self, work: OpenAlexWork) -> None:
+        super().__init__(work)
+        self.forward_calls: list[tuple[int, int]] = []
+
+    def get_forward_citations(
+        self,
+        work_id: str,
+        *,
+        limit: int,
+        max_pages: int,
+    ) -> tuple[str, ...]:
+        _ = work_id
+        self.forward_calls.append((limit, max_pages))
+        return ()
 
 
 class ExplodingOpenAlexClient:
@@ -283,6 +304,35 @@ def test_openalex_traversal_enforces_wall_clock_budget() -> None:
         )
 
 
+def test_openalex_traversal_passes_max_pages_to_forward_citation_lookup() -> None:
+    work = OpenAlexWork(
+        work_id="root",
+        title="Root",
+        abstract="root",
+        referenced_work_ids=(),
+        related_work_ids=(),
+        is_open_access=True,
+        doi=None,
+        citation_count=5,
+    )
+    client = ForwardRecordingOpenAlexClient(work)
+
+    asyncio.run(
+        traverse_openalex(
+            ("root",),
+            client,
+            TraversalPolicy(
+                max_depth=1,
+                branch_factor=4,
+                require_open_access=True,
+                max_pages=7,
+            ),
+        )
+    )
+
+    assert client.forward_calls == [(4, 7)]
+
+
 def test_mine_gap_candidates_emits_all_gap_types() -> None:
     work = OpenAlexWork(
         work_id="root",
@@ -380,8 +430,29 @@ def test_paper_store_removes_stale_bibtex_and_verifies_hashes(tmp_path: Path) ->
     with pytest.raises(BibtexUnavailable):
         store.get_bibtex("root")
 
+    entry_path = tmp_path / "root" / "entry.json"
+    entry_payload = json.loads(entry_path.read_text(encoding="utf-8"))
+    entry_payload["title"] = "Tampered Title"
+    entry_path.write_text(json.dumps(entry_payload), encoding="utf-8")
+    with pytest.raises(PaperStoreLookupError, match="entry/work mismatch"):
+        store.get("root")
+
+    store.promote(("root",))
+    paper_dir = tmp_path / "root"
+    staging_dir = tmp_path / ".root.staging"
+    backup_dir = tmp_path / ".root.old"
+    shutil.copytree(paper_dir, staging_dir)
+    paper_dir.replace(backup_dir)
+    assert store.get("root").work_id == "root"
+    assert paper_dir.exists()
+    assert not backup_dir.exists()
+
+    shutil.copytree(paper_dir, backup_dir)
+    assert store.query("stellarator", 1)[0].work_id == "root"
+    assert not backup_dir.exists()
+
     (tmp_path / "root" / "work.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(PaperStoreLookupError, match="mismatch"):
+    with pytest.raises(PaperStoreLookupError, match="invalid"):
         store.get("root")
 
 
@@ -439,3 +510,67 @@ def test_paper_store_rejects_unsafe_paths_and_missing_pdf_fetcher(tmp_path: Path
     pdf_path = promoted[0].pdf_path
     assert pdf_path is not None
     assert pdf_path.read_bytes() == b"pdf:https://example.test/paper.pdf"
+
+
+class PermanentFailureClient(MutableOpenAlexClient):
+    def get_work(self, work_id: str) -> OpenAlexWork:
+        raise OpenAlexPermanentError(f"OpenAlex HTTP 403: forbidden ({work_id})", status_code=403)
+
+
+class TransientFailureClient(MutableOpenAlexClient):
+    def __init__(self, work: OpenAlexWork, failing_id: str) -> None:
+        super().__init__(work)
+        self._failing_id = failing_id
+
+    def get_work(self, work_id: str) -> OpenAlexWork:
+        if work_id == self._failing_id:
+            raise OpenAlexAPIError(f"OpenAlex HTTP 404: not found ({work_id})")
+        return super().get_work(work_id)
+
+
+def _root_with_child() -> OpenAlexWork:
+    return OpenAlexWork(
+        work_id="root",
+        title="Root",
+        abstract="root",
+        referenced_work_ids=("child",),
+        related_work_ids=(),
+        is_open_access=True,
+        doi=None,
+        citation_count=5,
+    )
+
+
+def test_traversal_surfaces_permanent_error_instead_of_swallowing() -> None:
+    # A systematic auth/permission fault must abort the traversal loudly rather
+    # than degrade into a quietly empty result.
+    with pytest.raises(OpenAlexPermanentError, match="HTTP 403"):
+        asyncio.run(
+            traverse_openalex(
+                ("root",),
+                PermanentFailureClient(_root_with_child()),
+                TraversalPolicy(max_depth=1, branch_factor=2, require_open_access=True),
+            )
+        )
+
+
+def test_traversal_records_transient_node_miss_with_context(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The seed loads; its child fails transiently. The child is skipped (not the
+    # whole run) and the miss is logged with the node id and depth — not vanished.
+    client = TransientFailureClient(_root_with_child(), failing_id="child")
+
+    with caplog.at_level(logging.WARNING, logger="factory.literature.miner"):
+        traversed = asyncio.run(
+            traverse_openalex(
+                ("root",),
+                client,
+                TraversalPolicy(max_depth=1, branch_factor=2, require_open_access=True),
+            )
+        )
+
+    assert tuple(work.work_id for work in traversed) == ("root",)
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "child" in messages
+    assert "skipped" in messages.lower()

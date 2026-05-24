@@ -10,6 +10,8 @@ from factory.literature.client import (
     OpenAlexResponse,
     OpenAlexTransport,
     OpenAlexWork,
+    RecordingOpenAlexTransport,
+    ReplayOpenAlexTransport,
     UrllibOpenAlexTransport,
     parse_openalex_work,
 )
@@ -57,6 +59,8 @@ __all__ = [
     "OpenAlexWork",
     "PaperStore",
     "PaperStoreEntry",
+    "RecordingOpenAlexTransport",
+    "ReplayOpenAlexTransport",
     "TraversalPolicy",
     "UrlContentFetcher",
     "describe_contract",

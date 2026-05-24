@@ -87,7 +87,9 @@ class PaperStore:
             return ()
         terms = tuple(term for term in topic.lower().split() if term)
         entries = tuple(
-            self.get(path.parent.name) for path in sorted(self.root.glob("*/entry.json"))
+            self.get(path.parent.name)
+            for path in sorted(self.root.glob("*/entry.json"))
+            if not path.parent.name.startswith(".")
         )
         ranked = sorted(
             entries,
@@ -108,7 +110,7 @@ class PaperStore:
             authors=_authors(payload.get("authors")),
             publication_year=_optional_int(payload.get("publication_year")),
             doi=_optional_string(payload.get("doi")),
-            abstract=_string_field(payload, "abstract"),
+            abstract=_string_field(payload, "abstract", allow_empty=True),
             text=_string_field(payload, "text"),
             bibtex=_optional_string(payload.get("bibtex")),
             work_path=Path(_string_field(payload, "work_path")),
@@ -229,7 +231,7 @@ class PaperStore:
             authors=work.authors,
             publication_year=work.publication_year,
             doi=work.doi,
-            abstract=work.abstract,
+            abstract=work.abstract or "",
             text=text,
             bibtex=bibtex,
             work_path=work_path,
@@ -273,10 +275,29 @@ class PaperStore:
         return self._content_fetcher.fetch(work.pdf_url)
 
     def _entry_path(self, work_id: str) -> Path:
+        self._recover_interrupted_promotion(work_id)
         return self._paper_dir(work_id) / "entry.json"
 
     def _paper_dir(self, work_id: str) -> Path:
         return self.root / _safe_work_id(work_id)
+
+    def _recover_interrupted_promotion(self, work_id: str) -> None:
+        paper_dir = self._paper_dir(work_id)
+        safe_work_id = paper_dir.name
+        staging_dir = self.root / f".{safe_work_id}.staging"
+        backup_dir = self.root / f".{safe_work_id}.old"
+        if paper_dir.exists():
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            return
+        if staging_dir.exists():
+            staging_dir.replace(paper_dir)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+        elif backup_dir.exists():
+            backup_dir.replace(paper_dir)
 
     def _verify_entry(self, entry: PaperStoreEntry) -> None:
         paper_dir = self._paper_dir(entry.work_id)
@@ -298,8 +319,21 @@ class PaperStore:
 
         work_json = expected_work_path.read_text(encoding="utf-8")
         work_payload = _read_json_object(expected_work_path)
-        if work_payload.get("work_id") != entry.work_id:
-            raise PaperStoreLookupError(f"PaperStore work ID mismatch: {entry.work_id}")
+        work = _work_from_payload(work_payload, entry.work_id)
+        expected_text = work.abstract or work.title
+        if (
+            entry.work_id != work.work_id
+            or entry.title != work.title
+            or entry.abstract != (work.abstract or "")
+            or entry.text != expected_text
+            or entry.authors != work.authors
+            or entry.publication_year != work.publication_year
+            or entry.doi != work.doi
+        ):
+            raise PaperStoreLookupError(f"PaperStore entry/work mismatch: {entry.work_id}")
+        expected_bibtex = synthesize_bibtex(work)
+        if entry.bibtex != expected_bibtex:
+            raise PaperStoreLookupError(f"PaperStore entry BibTeX mismatch: {entry.work_id}")
         provenance = _read_json_object(paper_dir / "PROVENANCE.json")
         expected_hash = hashlib.sha256(work_json.encode("utf-8")).hexdigest()
         if provenance.get("provider") != "openalex" or provenance.get("work_id") != entry.work_id:
@@ -354,14 +388,21 @@ def _read_json_object(path: Path) -> dict[str, object]:
     return payload
 
 
+def _work_from_payload(payload: dict[str, object], work_id: str) -> OpenAlexWork:
+    try:
+        return OpenAlexWork.from_json_object(payload)
+    except OpenAlexAPIError as exc:
+        raise PaperStoreLookupError(f"PaperStore work snapshot is invalid: {work_id}") from exc
+
+
 def _text_score(entry: PaperStoreEntry, terms: tuple[str, ...]) -> int:
     haystack = f"{entry.title} {entry.abstract} {entry.text}".lower()
     return sum(term in haystack for term in terms)
 
 
-def _string_field(payload: dict[object, object], key: str) -> str:
+def _string_field(payload: dict[object, object], key: str, *, allow_empty: bool = False) -> str:
     value = payload.get(key)
-    if not isinstance(value, str) or value == "":
+    if not isinstance(value, str) or (value == "" and not allow_empty):
         raise PaperStoreLookupError(f"PaperStore field {key} must be a non-empty string")
     return value
 

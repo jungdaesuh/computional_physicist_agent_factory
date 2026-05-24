@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 import pytest
 
 from factory.literature.client import OpenAlexClient, OpenAlexResponse, OpenAlexTransport
-from factory.literature.errors import OpenAlexAPIError, OpenAlexAuthError
+from factory.literature.errors import (
+    OpenAlexAPIError,
+    OpenAlexAuthError,
+    OpenAlexPermanentError,
+)
+
+_MAILTO = "tester@example.edu"
 
 
 @dataclass(frozen=True)
@@ -25,27 +32,78 @@ class ScriptedTransport(OpenAlexTransport):
         return self._responses.pop(0)
 
 
-def test_openalex_client_requires_api_key_and_rejects_obsolete_email_env(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("OPENALEX_API_KEY", raising=False)
-    monkeypatch.delenv("OPENALEX_EMAIL", raising=False)
-    monkeypatch.delenv("OPENALEX_MAILTO", raising=False)
-    with pytest.raises(OpenAlexAuthError, match="OPENALEX_API_KEY"):
+def test_request_joins_polite_pool_with_mailto_and_no_api_key() -> None:
+    transport = ScriptedTransport((_ok(_work_payload("W1")),))
+    client = OpenAlexClient(mailto=_MAILTO, transport=transport)
+
+    work = client.get_work("W1")
+
+    assert work.work_id == "W1"
+    # mailto is always sent (polite pool); api_key is absent when unset.
+    assert transport.requests[0].params["mailto"] == _MAILTO
+    assert "api_key" not in transport.requests[0].params
+
+
+def test_api_key_attached_only_when_configured() -> None:
+    with_key = ScriptedTransport((_ok(_work_payload("W1")),))
+    OpenAlexClient(api_key="premium-key", mailto=_MAILTO, transport=with_key).get_work("W1")
+    assert with_key.requests[0].params["api_key"] == "premium-key"
+    assert with_key.requests[0].params["mailto"] == _MAILTO
+
+
+def test_mailto_resolves_from_mailto_then_email_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENALEX_EMAIL", "fallback@example.edu")
+    email_only = ScriptedTransport((_ok(_work_payload("W1")),))
+    OpenAlexClient(transport=email_only).get_work("W1")
+    assert email_only.requests[0].params["mailto"] == "fallback@example.edu"
+
+    monkeypatch.setenv("OPENALEX_MAILTO", "primary@example.edu")
+    mailto_wins = ScriptedTransport((_ok(_work_payload("W1")),))
+    OpenAlexClient(transport=mailto_wins).get_work("W1")
+    assert mailto_wins.requests[0].params["mailto"] == "primary@example.edu"
+
+
+def test_api_key_resolves_from_env_when_not_passed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENALEX_MAILTO", _MAILTO)
+    monkeypatch.setenv("OPENALEX_API_KEY", "env-premium-key")
+    transport = ScriptedTransport((_ok(_work_payload("W1")),))
+    OpenAlexClient(transport=transport).get_work("W1")
+    assert transport.requests[0].params["api_key"] == "env-premium-key"
+
+
+def test_missing_contact_email_fails_loudly() -> None:
+    # No mailto arg and (via the env-isolation fixture) no OPENALEX_* env vars.
+    with pytest.raises(OpenAlexAuthError, match="contact email"):
         OpenAlexClient(transport=ScriptedTransport(()))
 
-    monkeypatch.setenv("OPENALEX_API_KEY", "test-key")
-    monkeypatch.setenv("OPENALEX_MAILTO", "ignored@example.com")
-    OpenAlexClient(transport=ScriptedTransport(()))
 
-    monkeypatch.setenv("OPENALEX_EMAIL", "old@example.com")
-    with pytest.raises(OpenAlexAuthError, match="OPENALEX_EMAIL"):
-        OpenAlexClient(transport=ScriptedTransport(()))
+def test_api_key_is_redacted_in_retry_log(caplog: pytest.LogCaptureFixture) -> None:
+    transport = ScriptedTransport(
+        (
+            OpenAlexResponse(429, {"Retry-After": "0"}, {"message": "slow down"}),
+            _ok(_work_payload("W1")),
+        )
+    )
+    client = OpenAlexClient(
+        api_key="super-secret-key",
+        mailto=_MAILTO,
+        transport=transport,
+        max_retries=2,
+        sleeper=lambda _seconds: None,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="factory.literature.client"):
+        client.get_work("W1")
+
+    combined = " ".join(record.getMessage() for record in caplog.records)
+    assert combined  # a retry warning was emitted
+    assert "super-secret-key" not in combined
+    assert _MAILTO not in combined
 
 
 def test_parse_work_decodes_inverted_abstract_and_selected_fields() -> None:
     transport = ScriptedTransport((_ok(_work_payload("W1")),))
-    client = OpenAlexClient(api_key="test-key", transport=transport)
+    client = OpenAlexClient(mailto=_MAILTO, transport=transport)
 
     work = client.get_work("W1")
 
@@ -55,7 +113,6 @@ def test_parse_work_decodes_inverted_abstract_and_selected_fields() -> None:
     assert work.related_work_ids == ("W3",)
     assert work.is_open_access is True
     assert work.authors[0].name == "Ada Lovelace"
-    assert transport.requests[0].params["api_key"] == "test-key"
     assert "abstract_inverted_index" in transport.requests[0].params["select"]
 
 
@@ -64,7 +121,7 @@ def test_parse_work_rejects_missing_required_live_fields() -> None:
     del missing_title["title"]
     del missing_title["display_name"]
     title_client = OpenAlexClient(
-        api_key="test-key",
+        mailto=_MAILTO,
         transport=ScriptedTransport((_ok(missing_title),)),
     )
     with pytest.raises(OpenAlexAPIError, match="missing title/display_name"):
@@ -73,7 +130,7 @@ def test_parse_work_rejects_missing_required_live_fields() -> None:
     missing_citations = _work_payload("W2")
     del missing_citations["cited_by_count"]
     citation_client = OpenAlexClient(
-        api_key="test-key",
+        mailto=_MAILTO,
         transport=ScriptedTransport((_ok(missing_citations),)),
     )
     with pytest.raises(OpenAlexAPIError, match="cited_by_count"):
@@ -87,7 +144,7 @@ def test_cursor_pagination_for_search_works() -> None:
             _page((_work_payload("W2"),), next_cursor=None),
         )
     )
-    client = OpenAlexClient(api_key="test-key", transport=transport)
+    client = OpenAlexClient(mailto=_MAILTO, transport=transport)
 
     works = client.search_works("stellarator", {"open_access.is_oa": True}, limit=2)
 
@@ -101,7 +158,7 @@ def test_cursor_pagination_for_search_works() -> None:
 
 def test_forward_citations_use_cites_filter() -> None:
     transport = ScriptedTransport((_page((_work_payload("W9"),), next_cursor=None),))
-    client = OpenAlexClient(api_key="test-key", transport=transport)
+    client = OpenAlexClient(mailto=_MAILTO, transport=transport)
 
     citations = client.get_forward_citations("W1", limit=10, max_pages=1)
 
@@ -120,7 +177,7 @@ def test_batch_get_works_splits_openalex_or_filter_at_one_hundred() -> None:
             _page(second_page, next_cursor=None),
         )
     )
-    client = OpenAlexClient(api_key="test-key", transport=transport)
+    client = OpenAlexClient(mailto=_MAILTO, transport=transport)
 
     works = client.batch_get_works(tuple(f"W{i}" for i in range(101)))
 
@@ -129,33 +186,87 @@ def test_batch_get_works_splits_openalex_or_filter_at_one_hundred() -> None:
     assert transport.requests[1].params["filter"] == "openalex:W100"
 
 
-def test_client_retries_rate_limit_and_server_errors_without_retrying_bad_request() -> None:
+def test_retry_honors_retry_after_and_skips_permanent_status() -> None:
+    # 429 then 500 are transient and retried; the third attempt succeeds.
     retry_transport = ScriptedTransport(
         (
-            OpenAlexResponse(403, {}, {"message": "forbidden"}),
-            OpenAlexResponse(429, {}, {"message": "slow down"}),
+            OpenAlexResponse(429, {"Retry-After": "2"}, {"message": "slow down"}),
             OpenAlexResponse(500, {}, {"message": "server"}),
             _ok(_work_payload("W1")),
         )
     )
     sleeps: list[float] = []
     retry_client = OpenAlexClient(
-        api_key="test-key",
+        mailto=_MAILTO,
         transport=retry_transport,
-        max_retries=4,
+        max_retries=3,
+        backoff_base_seconds=1.0,
+        backoff_cap_seconds=30.0,
         sleeper=sleeps.append,
     )
 
     assert retry_client.get_work("W1").work_id == "W1"
-    assert sleeps == [1.0, 2.0, 4.0]
+    assert len(sleeps) == 2
+    # First sleep obeys the Retry-After header exactly.
+    assert sleeps[0] == 2.0
+    # Second sleep falls back to capped exponential backoff with full jitter.
+    assert 0.0 <= sleeps[1] <= 2.0
 
+
+def test_permanent_forbidden_is_not_retried() -> None:
+    forbidden = ScriptedTransport((OpenAlexResponse(403, {}, {"message": "forbidden"}),))
+    sleeps: list[float] = []
+    client = OpenAlexClient(
+        mailto=_MAILTO,
+        transport=forbidden,
+        max_retries=4,
+        sleeper=sleeps.append,
+    )
+
+    with pytest.raises(OpenAlexPermanentError, match="HTTP 403"):
+        client.get_work("W1")
+    # Permanent failure: a single request, zero backoff sleeps.
+    assert len(forbidden.requests) == 1
+    assert sleeps == []
+
+
+def test_bad_request_is_not_retried() -> None:
     bad_request_transport = ScriptedTransport(
         (OpenAlexResponse(400, {}, {"message": "bad filter"}),)
     )
-    bad_client = OpenAlexClient(api_key="test-key", transport=bad_request_transport)
-    with pytest.raises(OpenAlexAPIError, match="HTTP 400"):
+    bad_client = OpenAlexClient(mailto=_MAILTO, transport=bad_request_transport)
+    with pytest.raises(OpenAlexPermanentError, match="HTTP 400"):
         bad_client.search_works("x", limit=1)
     assert len(bad_request_transport.requests) == 1
+
+
+def test_not_found_is_transient_and_retried_then_raises() -> None:
+    # 404 is a per-node miss (not a systematic auth/config fault): it stays an
+    # ordinary OpenAlexAPIError, not a loud permanent error, so traversal can
+    # record-and-skip it rather than abort the whole run.
+    not_found = ScriptedTransport(
+        (
+            OpenAlexResponse(404, {}, {"message": "not found"}),
+            OpenAlexResponse(404, {}, {"message": "not found"}),
+        )
+    )
+    client = OpenAlexClient(
+        mailto=_MAILTO,
+        transport=not_found,
+        max_retries=2,
+        backoff_base_seconds=0.0,
+        sleeper=lambda _seconds: None,
+    )
+    with pytest.raises(OpenAlexAPIError) as exc_info:
+        client.get_work("missing")
+    assert not isinstance(exc_info.value, OpenAlexPermanentError)
+
+
+def test_invalid_backoff_env_fails_loudly(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENALEX_MAILTO", _MAILTO)
+    monkeypatch.setenv("OPENALEX_MAX_RETRIES", "not-a-number")
+    with pytest.raises(OpenAlexAuthError, match="OPENALEX_MAX_RETRIES"):
+        OpenAlexClient(transport=ScriptedTransport(()))
 
 
 def _ok(payload: Mapping[str, object]) -> OpenAlexResponse:

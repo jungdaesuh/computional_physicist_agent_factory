@@ -12,6 +12,53 @@ from pathlib import Path
 from factory.literature.client import OpenAlexWork
 from factory.literature.errors import GraphStoreCorruption
 
+
+def _normalize_schema_sql(sql: str) -> str:
+    compact = " ".join(sql.strip().split()).lower()
+    return compact.replace("create table if not exists ", "create table ")
+
+
+_SCHEMA_SQL = {
+    "meta": "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "works": """
+        CREATE TABLE IF NOT EXISTS works (
+            work_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            payload_sha256 TEXT NOT NULL,
+            cached_at TEXT NOT NULL
+        )
+    """,
+    "edges": """
+        CREATE TABLE IF NOT EXISTS edges (
+            source_work_id TEXT NOT NULL,
+            target_work_id TEXT NOT NULL,
+            edge_kind TEXT NOT NULL CHECK (edge_kind IN ('backward','forward','related')),
+            traversal_run_id TEXT NOT NULL,
+            PRIMARY KEY (source_work_id, target_work_id, edge_kind, traversal_run_id)
+        )
+    """,
+    "traversal_runs": """
+        CREATE TABLE IF NOT EXISTS traversal_runs (
+            run_id TEXT PRIMARY KEY,
+            seed_ids_json TEXT NOT NULL,
+            policy_json TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            completed_at TEXT,
+            visited_count INTEGER NOT NULL,
+            accepted_count INTEGER NOT NULL
+        )
+    """,
+    "ranking_scores": """
+        CREATE TABLE IF NOT EXISTS ranking_scores (
+            run_id TEXT NOT NULL,
+            work_id TEXT NOT NULL,
+            score REAL NOT NULL,
+            rank INTEGER NOT NULL,
+            PRIMARY KEY (run_id, work_id)
+        )
+    """,
+}
+
 _EXPECTED_COLUMNS: dict[str, tuple[str, ...]] = {
     "meta": ("key", "value"),
     "works": ("work_id", "payload_json", "payload_sha256", "cached_at"),
@@ -28,7 +75,11 @@ _EXPECTED_COLUMNS: dict[str, tuple[str, ...]] = {
     "ranking_scores": ("run_id", "work_id", "score", "rank"),
 }
 _SCHEMA_HASH = hashlib.sha256(
-    json.dumps(_EXPECTED_COLUMNS, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    json.dumps(
+        {table: _normalize_schema_sql(sql) for table, sql in _SCHEMA_SQL.items()},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
 ).hexdigest()
 
 
@@ -49,54 +100,8 @@ class OpenAlexGraphStore:
 
     def _bootstrap(self) -> None:
         cursor = self._conn.cursor()
-        cursor.execute(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-        )
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS works (
-                work_id TEXT PRIMARY KEY,
-                payload_json TEXT NOT NULL,
-                payload_sha256 TEXT NOT NULL,
-                cached_at TEXT NOT NULL
-            )
-            """
-        )
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS edges (
-                source_work_id TEXT NOT NULL,
-                target_work_id TEXT NOT NULL,
-                edge_kind TEXT NOT NULL CHECK (edge_kind IN ('backward','forward','related')),
-                traversal_run_id TEXT NOT NULL,
-                PRIMARY KEY (source_work_id, target_work_id, edge_kind, traversal_run_id)
-            )
-            """
-        )
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS traversal_runs (
-                run_id TEXT PRIMARY KEY,
-                seed_ids_json TEXT NOT NULL,
-                policy_json TEXT NOT NULL,
-                started_at TEXT NOT NULL,
-                completed_at TEXT,
-                visited_count INTEGER NOT NULL,
-                accepted_count INTEGER NOT NULL
-            )
-            """
-        )
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS ranking_scores (
-                run_id TEXT NOT NULL,
-                work_id TEXT NOT NULL,
-                score REAL NOT NULL,
-                rank INTEGER NOT NULL,
-                PRIMARY KEY (run_id, work_id)
-            )
-            """
-        )
+        for schema_sql in _SCHEMA_SQL.values():
+            cursor.execute(schema_sql)
         cursor.execute("SELECT value FROM meta WHERE key = 'schema_hash'")
         row = cursor.fetchone()
         if row is None:
@@ -120,6 +125,16 @@ class OpenAlexGraphStore:
             if observed_columns != expected_columns:
                 raise GraphStoreCorruption(
                     f"OpenAlexGraphStore table {table_name} schema mismatch at {self.db_path}"
+                )
+            row = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (table_name,),
+            ).fetchone()
+            if row is None or _normalize_schema_sql(str(row["sql"])) != _normalize_schema_sql(
+                _SCHEMA_SQL[table_name]
+            ):
+                raise GraphStoreCorruption(
+                    f"OpenAlexGraphStore table {table_name} DDL mismatch at {self.db_path}"
                 )
 
     def upsert_work(self, work: OpenAlexWork) -> None:
@@ -183,7 +198,7 @@ class OpenAlexGraphStore:
         cursor = self._conn.cursor()
         rows = cursor.execute(
             """
-            SELECT target_work_id
+            SELECT DISTINCT target_work_id
             FROM edges
             WHERE source_work_id = ? AND edge_kind = ?
             ORDER BY target_work_id

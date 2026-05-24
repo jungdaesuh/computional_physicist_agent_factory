@@ -9,8 +9,9 @@ from factory.literature.api import OpenAlexClient
 
 @pytest.mark.live
 def test_live_seed_search() -> None:
-    if not os.environ.get("OPENALEX_API_KEY"):
-        pytest.skip("OPENALEX_API_KEY is required for live OpenAlex seed search")
+    # The polite pool only needs a contact email; api_key is optional (premium).
+    if not (os.environ.get("OPENALEX_MAILTO") or os.environ.get("OPENALEX_EMAIL")):
+        pytest.skip("OPENALEX_MAILTO (or OPENALEX_EMAIL) is required for live OpenAlex search")
 
     client = OpenAlexClient()
     works = client.search_works(

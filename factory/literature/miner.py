@@ -1,7 +1,6 @@
-"""OpenAlex traversal, deterministic ranking, and literature gap mining."""
-
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -9,8 +8,15 @@ from datetime import datetime
 
 from factory.artifacts.api import ArtifactHash, GapCandidate, GapType
 from factory.literature.client import OpenAlexClientProtocol, OpenAlexWork
-from factory.literature.errors import GapMinerProducedNoCandidates, TraversalBudgetExhausted
+from factory.literature.errors import (
+    GapMinerProducedNoCandidates,
+    OpenAlexAPIError,
+    OpenAlexPermanentError,
+    TraversalBudgetExhausted,
+)
 from factory.literature.graph_store import OpenAlexGraphStore
+
+logger = logging.getLogger("factory.literature.miner")
 
 _ZERO_HASH: ArtifactHash = "0" * 64
 
@@ -58,6 +64,7 @@ async def traverse_openalex(
     started_at = time.monotonic()
     visited: set[str] = set()
     accepted: list[OpenAlexWork] = []
+    skipped: list[str] = []
     frontier: deque[tuple[str, int]] = deque((work_id, 0) for work_id in seed_work_ids)
     run_id = graph_store.start_run(seed_work_ids, policy.to_json_object()) if graph_store else None
 
@@ -70,7 +77,25 @@ async def traverse_openalex(
         if work_id in visited or depth > policy.max_depth:
             continue
         visited.add(work_id)
-        work, loaded_from_cache = _load_work(work_id, client, graph_store)
+        try:
+            work, loaded_from_cache = _load_work(work_id, client, graph_store)
+        except OpenAlexPermanentError:
+            # Auth/permission/config faults are systematic, not per-node: every
+            # other node would fail the same way, so surface it loudly instead
+            # of degrading into a quietly empty graph. (integrity boundary)
+            raise
+        except OpenAlexAPIError as exc:
+            # A transient miss on one node (not-found, exhausted retries, network
+            # blip) is recorded with context and counted rather than vanishing,
+            # so a partial result is traceable to the nodes it dropped.
+            skipped.append(work_id)
+            logger.warning(
+                "Skipping OpenAlex node %s at depth %d after transient failure: %s",
+                work_id,
+                depth,
+                exc,
+            )
+            continue
         if graph_store is not None:
             graph_store.upsert_work(work)
 
@@ -87,6 +112,12 @@ async def traverse_openalex(
             if next_id not in visited:
                 frontier.append((next_id, depth + 1))
 
+    if skipped:
+        logger.warning(
+            "OpenAlex traversal completed with %d skipped node(s): %s",
+            len(skipped),
+            ", ".join(skipped),
+        )
     ranked = rank_works(tuple(accepted))
     if graph_store is not None and run_id is not None:
         graph_store.store_ranking(run_id, ranked)

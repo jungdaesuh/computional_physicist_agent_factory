@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import random
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -11,11 +14,38 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from json import JSONDecodeError
+from pathlib import Path
 from typing import Protocol
 
-from factory.literature.errors import OpenAlexAPIError, OpenAlexAuthError
+from factory.literature.errors import (
+    OpenAlexAPIError,
+    OpenAlexAuthError,
+    OpenAlexPermanentError,
+)
+
+logger = logging.getLogger("factory.literature.client")
 
 JsonObject = Mapping[str, object]
+
+# Infrastructure config (timeouts, base URL, retry pacing) is owned by the
+# deployment, not the code. Each value is read from the environment with a
+# safe default so a stock checkout still runs against the free public API.
+_DEFAULT_BASE_URL = "https://api.openalex.org"
+_DEFAULT_TIMEOUT_SECONDS = 30
+_DEFAULT_MAX_RETRIES = 3
+_DEFAULT_BACKOFF_BASE_SECONDS = 1.0
+_DEFAULT_BACKOFF_CAP_SECONDS = 30.0
+# Query-string keys whose values must never reach a log line or error message.
+_SECRET_QUERY_KEYS = frozenset({"api_key", "mailto"})
+# Precompiled `key=value` matchers for redacting secrets out of free-form text
+# (e.g. a urllib reason string that happened to capture the request URL).
+_SECRET_PATTERN = {key: re.compile(rf"{key}=[^&\s]*") for key in _SECRET_QUERY_KEYS}
+# Transient HTTP statuses worth retrying; everything else 4xx is permanent.
+_RETRYABLE_STATUS = frozenset({429})
+# Permanent statuses that signal a configuration/auth/permission fault: a bad
+# query (400), or missing/insufficient credentials (401/403). These should stop
+# a traversal loudly rather than be absorbed as an ordinary per-node miss.
+_PERMANENT_LOUD_STATUS = frozenset({400, 401, 403})
 
 _WORK_SELECT_FIELDS = (
     "id",
@@ -155,11 +185,20 @@ class OpenAlexClientProtocol(Protocol):
 
 
 class UrllibOpenAlexTransport:
-    """OpenAlex HTTPS transport using Python's standard library."""
+    """OpenAlex HTTPS transport using Python's standard library.
 
-    def __init__(self, base_url: str = "https://api.openalex.org", timeout_seconds: int = 30):
-        self._base_url = base_url.rstrip("/")
-        self._timeout_seconds = timeout_seconds
+    `base_url` and `timeout_seconds` default to the deployment-owned
+    `OPENALEX_BASE_URL` / `OPENALEX_TIMEOUT_SECONDS` environment values so
+    every outbound request carries an explicit, externally configurable
+    timeout. The `api_key`/`mailto` query values are redacted from any error
+    raised here so a transport failure never echoes a secret.
+    """
+
+    def __init__(self, base_url: str | None = None, timeout_seconds: int | None = None) -> None:
+        self._base_url = (base_url or _env_base_url()).rstrip("/")
+        self._timeout_seconds = (
+            timeout_seconds if timeout_seconds is not None else _env_timeout_seconds()
+        )
 
     def get_json(self, endpoint: str, params: Mapping[str, str]) -> OpenAlexResponse:
         query = urllib.parse.urlencode(params)
@@ -179,30 +218,112 @@ class UrllibOpenAlexTransport:
                 payload=_decode_error_json_object(exc.read()),
             )
         except urllib.error.URLError as exc:
-            raise OpenAlexAPIError(f"OpenAlex request failed: {exc.reason}") from exc
+            raise OpenAlexAPIError(
+                f"OpenAlex request to {_redact_query(endpoint)} failed: {_redact_text(exc.reason)}"
+            ) from exc
+
+
+class RecordingOpenAlexTransport:
+    """Records every OpenAlex response to a fixture file as it proxies a real one.
+
+    The recorded key is the endpoint plus the non-secret query parameters, so
+    `api_key`/`mailto` are never written to disk. Pair with
+    `ReplayOpenAlexTransport` to exercise literature paths offline. Recordings
+    are flushed on `close()` and on interpreter exit (the file is rewritten
+    in full each time, keeping the latest response per logical request).
+    """
+
+    def __init__(self, fixture_path: Path, inner: OpenAlexTransport | None = None) -> None:
+        self._fixture_path = fixture_path
+        self._inner = inner or UrllibOpenAlexTransport()
+        self._recordings: dict[str, OpenAlexResponse] = {}
+
+    def get_json(self, endpoint: str, params: Mapping[str, str]) -> OpenAlexResponse:
+        response = self._inner.get_json(endpoint, params)
+        self._recordings[_fixture_key(endpoint, params)] = response
+        return response
+
+    def close(self) -> None:
+        """Write all recorded responses to the fixture file."""
+
+        ordered = dict(sorted(self._recordings.items()))
+        document = {key: _response_to_json(value) for key, value in ordered.items()}
+        self._fixture_path.parent.mkdir(parents=True, exist_ok=True)
+        self._fixture_path.write_text(
+            json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        )
+
+
+class ReplayOpenAlexTransport:
+    """Serves OpenAlex responses from a fixture recorded by the recording transport.
+
+    A request whose endpoint + non-secret params are absent from the fixture
+    raises loudly rather than silently returning empty data, so a stale or
+    incomplete fixture fails the test instead of masking missing coverage.
+    """
+
+    def __init__(self, fixture_path: Path) -> None:
+        document = _read_fixture_document(fixture_path)
+        self._responses = {key: _response_from_json(value) for key, value in document.items()}
+        self._fixture_path = fixture_path
+
+    def get_json(self, endpoint: str, params: Mapping[str, str]) -> OpenAlexResponse:
+        key = _fixture_key(endpoint, params)
+        response = self._responses.get(key)
+        if response is None:
+            raise OpenAlexAPIError(
+                f"No recorded OpenAlex response for {key} in {self._fixture_path}"
+            )
+        return response
 
 
 class OpenAlexClient:
-    """Typed wrapper over the OpenAlex Works API using API-key auth."""
+    """Typed wrapper over the OpenAlex Works API for the free public endpoint.
+
+    OpenAlex requires no authentication. Every request joins the polite pool by
+    sending a contact email as the `mailto` query parameter (resolved from
+    `mailto`, then `OPENALEX_MAILTO`, then `OPENALEX_EMAIL`); the polite pool is
+    the recommended production posture and lifts the rate limit from 1 to 10
+    req/s. A premium `api_key` (param or `OPENALEX_API_KEY`) is attached only
+    when present, for higher limits / premium filters. Construction fails loudly
+    only when no contact email is configured at all, because an anonymous client
+    is throttled hard enough to make bounded traversal unreliable.
+    """
 
     def __init__(
         self,
         api_key: str | None = None,
         *,
+        mailto: str | None = None,
         transport: OpenAlexTransport | None = None,
-        max_retries: int = 3,
+        max_retries: int | None = None,
+        backoff_base_seconds: float | None = None,
+        backoff_cap_seconds: float | None = None,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
-        if "OPENALEX_EMAIL" in os.environ:
-            raise OpenAlexAuthError("OPENALEX_EMAIL is obsolete; use OPENALEX_API_KEY")
-        resolved_key = api_key or os.environ.get("OPENALEX_API_KEY")
-        if not resolved_key:
-            raise OpenAlexAuthError("OPENALEX_API_KEY is required for live OpenAlex calls")
-        if max_retries < 1:
+        resolved_mailto = mailto or os.environ.get("OPENALEX_MAILTO") or os.environ.get(
+            "OPENALEX_EMAIL"
+        )
+        if not resolved_mailto:
+            raise OpenAlexAuthError(
+                "No OpenAlex contact email configured: set OPENALEX_MAILTO "
+                "(or OPENALEX_EMAIL) so requests join the polite pool"
+            )
+        resolved_retries = max_retries if max_retries is not None else _env_max_retries()
+        if resolved_retries < 1:
             raise ValueError("max_retries must be >= 1")
-        self._api_key = resolved_key
+        self._mailto = resolved_mailto
+        self._api_key = api_key or os.environ.get("OPENALEX_API_KEY") or None
         self._transport = transport or UrllibOpenAlexTransport()
-        self._max_retries = max_retries
+        self._max_retries = resolved_retries
+        self._backoff_base_seconds = (
+            backoff_base_seconds
+            if backoff_base_seconds is not None
+            else _env_backoff_base_seconds()
+        )
+        self._backoff_cap_seconds = (
+            backoff_cap_seconds if backoff_cap_seconds is not None else _env_backoff_cap_seconds()
+        )
         self._sleeper = sleeper
 
     def get_work(self, work_id: str) -> OpenAlexWork:
@@ -296,20 +417,48 @@ class OpenAlexClient:
         return tuple(works[:limit])
 
     def _request(self, endpoint: str, params: Mapping[str, str]) -> JsonObject:
-        request_params = {**params, "api_key": self._api_key}
+        request_params = self._authorized_params(params)
         for attempt in range(self._max_retries):
             response = self._transport.get_json(endpoint, request_params)
             if response.status_code == 200:
                 return response.payload
-            if response.status_code in {400, 404}:
+            if not _is_transient(response.status_code):
+                # Any non-transient status (400/401/403/404/...) fails fast
+                # rather than burning the backoff budget on an error retries
+                # cannot clear. `_api_error` raises the loud OpenAlexPermanentError
+                # for config/auth/permission statuses and a plain error otherwise.
                 raise _api_error(response)
-            if response.status_code in {403, 429} or response.status_code >= 500:
-                if attempt + 1 == self._max_retries:
-                    raise _api_error(response)
-                self._sleeper(float(2**attempt))
-            else:
+            if attempt + 1 == self._max_retries:
                 raise _api_error(response)
+            delay = self._retry_delay(attempt, response)
+            logger.warning(
+                "OpenAlex %s returned HTTP %d (attempt %d/%d); retrying in %.2fs",
+                _redact_query(endpoint),
+                response.status_code,
+                attempt + 1,
+                self._max_retries,
+                delay,
+            )
+            self._sleeper(delay)
         raise OpenAlexAPIError("OpenAlex request exhausted retry loop")
+
+    def _authorized_params(self, params: Mapping[str, str]) -> dict[str, str]:
+        # mailto is always sent (polite pool); api_key only when a premium key
+        # is configured. Callers never see either value — it stays inside the
+        # client and is redacted from logs and errors.
+        authorized = {**params, "mailto": self._mailto}
+        if self._api_key is not None:
+            authorized["api_key"] = self._api_key
+        return authorized
+
+    def _retry_delay(self, attempt: int, response: OpenAlexResponse) -> float:
+        # Honor the server's own pacing first; otherwise use capped exponential
+        # backoff with full jitter so parallel callers do not retry in lockstep.
+        retry_after = _retry_after_seconds(response.headers)
+        if retry_after is not None:
+            return min(retry_after, self._backoff_cap_seconds)
+        ceiling = min(self._backoff_base_seconds * (2**attempt), self._backoff_cap_seconds)
+        return random.uniform(0.0, ceiling)
 
 
 class InMemoryOpenAlexClient:
@@ -430,9 +579,157 @@ def _request_message(payload: JsonObject) -> str:
 
 
 def _api_error(response: OpenAlexResponse) -> OpenAlexAPIError:
-    return OpenAlexAPIError(
-        f"OpenAlex HTTP {response.status_code}: {_request_message(response.payload)}"
+    message = (
+        f"OpenAlex HTTP {response.status_code}: "
+        f"{_redact_text(_request_message(response.payload))}"
     )
+    if response.status_code in _PERMANENT_LOUD_STATUS:
+        return OpenAlexPermanentError(message, status_code=response.status_code)
+    return OpenAlexAPIError(message)
+
+
+def _is_transient(status_code: int) -> bool:
+    """Report whether `status_code` is worth retrying (429 or any 5xx)."""
+
+    return status_code in _RETRYABLE_STATUS or status_code >= 500
+
+
+def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
+    """Return the `Retry-After` delay in seconds, if the header is a valid count.
+
+    Only the delta-seconds form is honored; an HTTP-date or malformed value
+    yields `None` so the caller falls back to jittered backoff.
+    """
+
+    for key, value in headers.items():
+        if key.lower() != "retry-after":
+            continue
+        try:
+            seconds = float(value.strip())
+        except ValueError:
+            return None
+        return seconds if seconds >= 0 else None
+    return None
+
+
+def _redact_query(url_or_endpoint: str) -> str:
+    """Return `url_or_endpoint` with any secret query values masked.
+
+    Used on anything that may carry the request URL into a log/error so an
+    `api_key` or `mailto` value never escapes the client.
+    """
+
+    base, separator, query = url_or_endpoint.partition("?")
+    if not separator:
+        return url_or_endpoint
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    redacted = [
+        (key, "REDACTED" if key in _SECRET_QUERY_KEYS else value) for key, value in pairs
+    ]
+    return f"{base}?{urllib.parse.urlencode(redacted)}"
+
+
+def _redact_text(value: object) -> str:
+    """Mask any embedded `key=value` secret in a free-form diagnostic string."""
+
+    text = str(value)
+    for secret_key in _SECRET_QUERY_KEYS:
+        text = _SECRET_PATTERN[secret_key].sub(rf"{secret_key}=REDACTED", text)
+    return text
+
+
+def _fixture_key(endpoint: str, params: Mapping[str, str]) -> str:
+    """Return a stable record/replay key for one request, free of secrets.
+
+    `api_key`/`mailto` are dropped so the key (and therefore the on-disk
+    fixture) is identical across credentials and never persists a secret.
+    """
+
+    safe_params = sorted(
+        (key, value) for key, value in params.items() if key not in _SECRET_QUERY_KEYS
+    )
+    return f"{endpoint}?{urllib.parse.urlencode(safe_params)}"
+
+
+def _response_to_json(response: OpenAlexResponse) -> dict[str, object]:
+    return {
+        "status_code": response.status_code,
+        "headers": dict(response.headers),
+        "payload": dict(response.payload),
+    }
+
+
+def _response_from_json(value: object) -> OpenAlexResponse:
+    record = _object(value)
+    return OpenAlexResponse(
+        status_code=_required_int(record, "status_code"),
+        headers=_string_mapping(record.get("headers")),
+        payload=_object(record.get("payload")),
+    )
+
+
+def _read_fixture_document(fixture_path: Path) -> dict[str, object]:
+    raw = fixture_path.read_text(encoding="utf-8")
+    document: object = json.loads(raw)
+    if not isinstance(document, dict):
+        raise OpenAlexAPIError(f"OpenAlex fixture must be a JSON object: {fixture_path}")
+    return document
+
+
+def _string_mapping(value: object) -> dict[str, str]:
+    mapping = _object(value)
+    result: dict[str, str] = {}
+    for key, item in mapping.items():
+        if not isinstance(item, str):
+            raise OpenAlexAPIError("OpenAlex fixture header values must be strings")
+        result[key] = item
+    return result
+
+
+def _env_base_url() -> str:
+    return os.environ.get("OPENALEX_BASE_URL") or _DEFAULT_BASE_URL
+
+
+def _env_timeout_seconds() -> int:
+    return _env_int("OPENALEX_TIMEOUT_SECONDS", _DEFAULT_TIMEOUT_SECONDS, minimum=1)
+
+
+def _env_max_retries() -> int:
+    return _env_int("OPENALEX_MAX_RETRIES", _DEFAULT_MAX_RETRIES, minimum=1)
+
+
+def _env_backoff_base_seconds() -> float:
+    return _env_float("OPENALEX_BACKOFF_BASE_SECONDS", _DEFAULT_BACKOFF_BASE_SECONDS, minimum=0.0)
+
+
+def _env_backoff_cap_seconds() -> float:
+    return _env_float("OPENALEX_BACKOFF_CAP_SECONDS", _DEFAULT_BACKOFF_CAP_SECONDS, minimum=0.0)
+
+
+def _env_int(name: str, default: int, *, minimum: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise OpenAlexAuthError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise OpenAlexAuthError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+def _env_float(name: str, default: float, *, minimum: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise OpenAlexAuthError(f"{name} must be a number, got {raw!r}") from exc
+    if value < minimum:
+        raise OpenAlexAuthError(f"{name} must be >= {minimum}, got {value}")
+    return value
 
 
 def _decode_json_object(raw: bytes) -> JsonObject:
