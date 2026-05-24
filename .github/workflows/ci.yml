@@ -6,36 +6,74 @@ on:
   pull_request:
     branches: [ main ]
 
+# All third-party actions are pinned to a full commit SHA (immutable resolution),
+# with the human-readable tag in a trailing comment. Refresh a pin by resolving
+# the new tag -> SHA, never by floating to the tag.
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.12'
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
 
-    - name: Install uv
-      run: curl -LsSf https://astral.sh/uv/install.sh | sh
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: true
 
-    - name: Install dependencies
-      run: |
-        uv pip install --system .
+      # Install from the COMMITTED uv.lock. --frozen makes the job fail if the
+      # lock is out of sync with pyproject.toml rather than silently re-resolving.
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
 
-    - name: Run Ruff Check
-      run: |
-        ruff check .
+      - name: Ruff
+        run: uv run ruff check .
 
-    - name: Run MyPy strict check
-      run: |
-        mypy --strict factory/
+      - name: MyPy (strict)
+        run: uv run mypy --strict factory/
 
-    - name: Run Import Linter
-      run: |
-        import-linter lint --config pyproject.toml
+      - name: Import Linter
+        run: uv run import-linter lint --config pyproject.toml
 
-    - name: Run Pytest
-      run: |
-        pytest -m "not live"
+      - name: Pytest (non-live)
+        run: uv run pytest -m "not live"
+
+      # Report-only dependency audit. Does not gate the build (|| true): surfaces
+      # known CVEs in the locked dependency set without blocking on advisories
+      # that may have no fix yet.
+      - name: pip-audit (report-only)
+        run: uv run --with pip-audit pip-audit || true
+
+  ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      # npm ci is the lockfile-faithful install (refuses to mutate package-lock.json).
+      - name: Install dependencies (frozen lockfile)
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Build
+        run: npm run build
+
+      # Report-only; advisories should not block the build.
+      - name: npm audit (report-only)
+        run: npm audit || true

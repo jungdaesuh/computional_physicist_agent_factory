@@ -1,0 +1,52 @@
+# Build context exclusions for the production image.
+# Keep the context small and deterministic: ship only source + lockfiles + config.
+# (The image builds the UI from ui/ source; the host's prebuilt ui/dist is ignored.)
+
+# Version control / CI / repo meta
+.git
+.gitignore
+.github
+.dockerignore
+Dockerfile
+docker-compose.yml
+
+# Secrets / local env — NEVER bake into an image. The template (.env.sample) is
+# intentionally excluded too; runtime config is injected via --env-file at run time.
+.env
+.env.*
+
+# Python virtualenvs and caches
+.venv
+venv
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.egg-info
+.coverage
+htmlcov
+
+# Node / UI — deps and host-built artifacts are rebuilt inside the image
+node_modules
+ui/node_modules
+ui/dist
+ui/.vite
+
+# Runtime state (SQLite ledger/catalog, cycles, control events) — never seed an image with it
+runs
+data
+
+# Audit / scratch / local working dirs (not part of the deployable)
+.prodready
+scratch
+
+# Docs and editor cruft not needed at runtime
+docs
+*.md
+!README.md
+.vscode
+.idea
+.DS_Store

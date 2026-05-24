@@ -1,0 +1,43 @@
+# Single-host deployment for the Autonomous Co-Computational Physicist Factory.
+#
+# One service, one container, SQLite on a named volume. Bind to loopback on the
+# host and front with a reverse proxy / TLS terminator (see
+# docs/runbooks/deployment.md). Not intended for multi-replica HA — SQLite is a
+# single-writer store.
+#
+# Usage:
+#   cp .env.sample .env        # then fill in real secrets (gitignored)
+#   docker compose up -d --build
+#   docker compose logs -f factory
+
+services:
+  factory:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # Optional: bake a split-origin API base into the UI at build time.
+      # args:
+      #   VITE_API_BASE: /api
+    image: computational-physicist-factory:local
+    # Runtime configuration (secrets, bind, tuning) comes entirely from .env.
+    # Copy .env.sample -> .env first; values there override the image defaults.
+    env_file:
+      - .env
+    # The operator binds inside the container; FACTORY_HOST/FACTORY_PORT default
+    # to 0.0.0.0:8765 in the image. Publish only to host loopback — the reverse
+    # proxy is the public boundary. Change the host side to match FACTORY_PORT.
+    ports:
+      - "127.0.0.1:8765:8765"
+    # Persist all run state (cycles, control events, and the SQLite ledger /
+    # catalog / graph stores). FACTORY_RUNS_DIR=/data/runs lives under /data.
+    volumes:
+      - factory-runs:/data
+    restart: unless-stopped
+    # Reap zombies from any child run process the operator spawns and ensure a
+    # clean SIGTERM on `docker compose stop`.
+    init: true
+    stop_grace_period: 30s
+
+volumes:
+  factory-runs:
+    driver: local
