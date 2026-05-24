@@ -25,7 +25,7 @@ This runbook is load-bearing. If a step does not produce the documented signal, 
 - A single LLM API key exported in the shell that will launch the factory:
   - `OPENROUTER_API_KEY` — OpenRouter API key used by both the council (4 frontier vendors) and every agentic LLM call (Gemini Flash). See FIX_PLAN §25 (which **SUPERSEDES §24**).
 - The legacy keys `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`, and `GEMINI_FLASH` are **no longer required** and must not be set as a fallback path. All LLM access flows through OpenRouter under one env var.
-- `OPENALEX_API_KEY` set for live OpenAlex literature discovery. `OPENALEX_MAILTO` is obsolete for OpenAlex rate-limit behavior and is not required.
+- OpenAlex requires no API key. Set `OPENALEX_MAILTO` (or alias `OPENALEX_EMAIL`) to opt into the free polite pool (recommended for production; selects a higher shared rate limit). `OPENALEX_API_KEY` is optional and only required for Premium-tier access.
 - Never commit keys. Store `OPENROUTER_API_KEY` in `.envrc.local` (gitignored) or your system keychain. The factory reads it at startup only; rotation requires a restart.
 
 ### 1.3 Configuration that must be in place
@@ -134,20 +134,28 @@ If `ConfigurationInvalid` fires, you passed mismatched units or an unknown flag 
 ### Step 6 -- Seed literature discovery
 
 ```bash
-factory discover --seed "<your topic here>"
+python -m factory.literature \
+  --graph-db runs/_graph_store/openalex.sqlite \
+  --paper-store runs/_paper_store \
+  mine-gaps \
+  --seed-query "<your topic here>" \
+  --max-depth 2 \
+  --branch-factor 10 \
+  --max-nodes 500 \
+  --wall-clock-seconds 120
 ```
 
-The seed is a short natural-language phrase (e.g. "quasi-isodynamic stellarator MHD stability margins"). The command enqueues an OpenAlex traversal with the default policy from `config/literature.yaml` and exits as soon as the traversal is scheduled.
+The seed is a short natural-language phrase (e.g. "quasi-isodynamic stellarator MHD stability margins"). The command runs a bounded OpenAlex traversal, promotes the top ranked papers into `runs/_paper_store/`, and prints a JSON summary for the state-machine handoff.
 
-Expected output: a JSON envelope with `run_id`, the chosen `policy_hash`, and `status: "scheduled"`. The traversal itself completes in the background. Tail it with:
+Expected output: a JSON envelope with `gap_types`, `promoted`, and `source_papers`. Inspect the local graph cache with:
 
 ```bash
-factory --format json status | jq '.literature.last_run'
+python -m factory.literature --graph-db runs/_graph_store/openalex.sqlite show-graph
 ```
 
-Wait until `status: "complete"` and `gap_candidates_emitted >= 1`. Per spec 007, the traversal honours `max_depth`, `max_nodes`, and wall-clock caps from the policy. The PRD-003 user-journey explicitly allows an operator-supplied seed but **forbids** an operator-supplied hypothesis -- do not write the hypothesis yourself.
+Confirm the JSON contains non-zero `works` and `traversal_runs`, and that the `mine-gaps` output includes at least one promoted Work ID. Per spec 007, the traversal honours `max_depth`, `max_nodes`, and wall-clock caps from the policy. The PRD-003 user-journey explicitly allows an operator-supplied seed but **forbids** an operator-supplied hypothesis -- do not write the hypothesis yourself.
 
-If `gap_candidates_emitted == 0`, broaden the seed and rerun. If two seeds produce zero candidates, the literature module is misconfigured -- check `runs/_control/operator.jsonl` for `event=discover_failed` entries and consult spec 007.
+If `source_papers` is empty, broaden the seed and rerun. If two seeds produce zero source papers, the literature module is misconfigured -- rerun with `--mock-mode` to isolate OpenAlex/API-key issues and consult spec 007.
 
 ### Step 7 -- Launch the cycle
 

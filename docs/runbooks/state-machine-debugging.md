@@ -9,9 +9,9 @@
 You need the following before you start. If any are missing, fix the prerequisite first — debugging without them is guessing.
 
 - **Cycle ID.** The 7-char-or-longer identifier the state machine generated. Look for it on the UI Mission Control screen, in the `factory status` output, or in `runs/` directory listings (`ls -1 runs/ | sort`).
-- **Repository checkout in dev mode.** `pip install -e .` so that `python -m factory.state_machine` resolves to the live code; otherwise replay will reuse stale wheels and you will chase a phantom bug.
+- **Repository checkout, resolved environment.** Run the CLI through `uv run python -m factory.state_machine ...` (or an editable `pip install -e .`) so it resolves to the live code; otherwise replay will reuse a stale build and you will chase a phantom bug.
 - **Read access to `runs/<cycle-id>/`.** The whole runbook depends on the colocated per-cycle directory. If `runs/<cycle-id>/` is missing the cycle ID is stale, was pruned by an operator, or was never persisted (an infrastructure failure unrelated to this runbook — open a separate bug).
-- **Mock-mode environment.** `FACTORY_MOCK=1` should work end-to-end. Verify with `python -m factory.state_machine run-cycle --gap-fixture sample --mock-mode` *before* using mock to test a hypothesis about live failure.
+- **Mock-mode environment.** Mock mode is the CLI default and makes no network/LLM/OpenAlex call. Verify with `python -m factory.state_machine run-cycle --gap-fixture sample --mock-mode` (terminates at `terminate_published_external` within a few seconds) *before* using mock to test a hypothesis about live failure. A live cycle requires the explicit `--live` flag — the CLI never spends real budget without it.
 - **Per-gate timeout table.** Memorise (or print) the budget defaults from spec 003 §8:
   - G0, G1, G1.5: 5 s each.
   - G2 (council): 120 s.
@@ -60,7 +60,7 @@ wc -l /tmp/gate_events.jsonl
 
 You should see paired `gate_enter` / `gate_exit` records for every completed gate, plus a single trailing `gate_enter` (no `gate_exit`) for the currently running or hung gate.
 
-If `gate_enter` and `gate_exit` *both* exist for the last gate but no `cycle_terminal` event follows, the bug is in the post-gate transition path (artifact persistence or route lookup), not in the gate itself — jump to Step 2.6.
+If `gate_enter` and `gate_exit` *both* exist for the last gate but no `cycle_complete` event follows, the bug is in the post-gate transition path (artifact persistence, route lookup, or the terminal ledger write), not in the gate itself — jump to Step 2.6.
 
 ### 2.3 Identify the hung gate
 
@@ -143,18 +143,24 @@ Replay is read-only; it cannot corrupt the cycle. Run it any time.
 When you have a hypothesis ("G3's OOD detector is rejecting candidates that should pass"), pause the state machine right before that gate so you can introspect the input artifacts:
 
 ```
-python -m factory.state_machine step --cycle-id <cycle-id> --pause-after G2.5
+python -m factory.state_machine step --pause-after G2.5 --gap-fixture sample --mock-mode
 ```
 
-The state machine runs gates in order, persists each gate's output, and exits **after** the named gate. The pause is implemented as a normal terminal; the cycle directory is left in a coherent state. To resume, run the next gate by itself:
+`step` drives the gates in order from G0, persists each gate's output artifact under `artifacts/<hash>.json`, emits paired `gate_enter`/`gate_exit` events into `cycle.jsonl`, and stops **after** the named gate. It is mock by default; pass `--live` to step a real cycle, or `--cycle-id <id>` to pin the workspace. Because `step` drives the per-gate primitive (not the full `run_cycle`), it does **not** finalize `MANIFEST.json` — the orchestrator owns that on a full run. Read each gate's output hash from the `gate_exit` events instead:
+
+```
+jq -r 'select(.event|endswith("gate_exit")) | "\(.payload.gate) \(.payload.output_artifact_hash)"' "$CYCLE/cycle.jsonl"
+```
+
+To run the next gate by itself, feed its required input(s) explicitly as `TYPE=HASH`:
 
 ```
 python -m factory.state_machine run-gate \
-  --cycle-id <cycle-id> --gate G3 \
-  --inputs ExperimentSpec=$(jq -r '.gates["G2.5"].output_artifact_hash' "$CYCLE/MANIFEST.json")
+  --cycle-id <cycle-id> --gate G3 --mock-mode \
+  --inputs ExperimentSpec=$(jq -r 'select(.payload.gate=="G2.5") | .payload.output_artifact_hash' "$CYCLE/cycle.jsonl" | tail -1)
 ```
 
-`run-gate` accepts explicit `--inputs` so you can swap an artifact to test a fix. The result is persisted to `$CYCLE/artifacts/` and `MANIFEST.json` is updated, but no `gate_exit` event fires for the broader cycle until you resume the full `run_cycle` from this point ([TBD-impl] — `run-cycle --resume-from` is not yet documented in spec 003 §3 ENTRY POINTS).
+`run-gate` accepts repeated `--inputs TYPE=HASH` (and `--metadata KEY=VALUE` for cross-gate flags like `skip_surrogate=true`) so you can swap an artifact to test a fix. In mock mode the scripted dispatcher for an artifact-emitting gate also needs the seed `GapCandidate` threaded (`--inputs GapCandidate=<hash>`). The gate's dispatcher persists its output to `$CYCLE/artifacts/`; the printed `next_step` is the route the orchestrator would take. `--live` is the explicit opt-in for a real single-gate dispatch.
 
 ### 2.7 Triage `GateRouteUndefined`
 
@@ -188,16 +194,22 @@ A gate's required input artifact hash does not resolve. Two sub-cases:
 
 ### 2.9 Inspect the artifact graph
 
-When you suspect the cycle's data flow rather than its control flow, walk the artifact graph end-to-end:
+When you suspect the cycle's data flow rather than its control flow, print the manifest index in gate order:
 
 ```
-python -m factory.state_machine inspect --cycle-id <cycle-id> --verify-chain
+python -m factory.state_machine inspect --cycle-id <cycle-id>
 ```
 
-`verify-chain` walks the `MANIFEST.json` index in gate order; for each gate it loads the listed input and output artifact JSONs, recomputes hashes, and confirms references match. It catches:
-- Hash drift (an artifact was edited after persistence — should be impossible by design, present if a developer hand-edited).
-- Missing artifacts (Step 2.8).
-- Gate skips (a gate has no entry in the manifest, meaning the orchestrator jumped past it). Skips violate the route DAG and are a critical bug.
+`inspect` reads `MANIFEST.json` and prints the recorded gate sequence (each gate's outcome, output-artifact hash, and resolved `next_step`), the terminal state, the closed `EvidenceResult`, and the terminal ledger-entry hash. Scan it for:
+- **Gate skips** — a gate missing from the sequence means the orchestrator jumped past it. Skips violate the route DAG and are a critical bug.
+- **A null `output_artifact_hash` on a `pass`** — the upstream module returned a stub (Step 2.8).
+- **`forced: true`** — the cycle was closed by `force-terminate`, not by the orchestrator.
+
+To verify the artifact **chain integrity** (hash drift / a tampered or hand-edited artifact), run `replay` — it re-walks `MANIFEST.json` and load-**verifies** each modelled artifact on read, raising loudly (`ArtifactProvenanceMismatch` / `ArtifactNotFound`) if any file's content no longer matches its hash:
+
+```
+python -m factory.state_machine replay --cycle-id <cycle-id>
+```
 
 ### 2.10 Force a rollback to a clean terminal
 
@@ -210,9 +222,9 @@ python -m factory.state_machine force-terminate \
   --reason "<short text linked to investigation>"
 ```
 
-`force-terminate` (per spec 003 §3 ENTRY POINTS; the operator CLI in spec 015 does not expose this directly — drive it module-internally) writes an `EvidenceLedgerEntry` with `result=inconclusive`, attaches the cycle's existing artifacts as references, and emits a `cycle_terminal` event. The Budget Tracker (`spec 013`) closes the hypothesis with the current `running_ledger`. The hypothesis is then eligible for re-litigation per the standard `relitigate_if` triggers — usually only after the root cause is fixed.
+`force-terminate` (per spec 003 §3 ENTRY POINTS; the operator CLI in spec 015 does not expose this directly — drive it module-internally) writes a minimal-but-valid `EvidenceLedgerEntry` with the chosen `result`, recovers the hypothesis fingerprint from the cycle's persisted seed `GapCandidate`, inserts the entry into the ledger, stamps the `terminal_state` / `result` / `forced: true` fields onto `MANIFEST.json`, and emits a `cycle_complete` event into `cycle.jsonl` — so the cycle reads as terminated everywhere. It spends no budget and calls no external service. `--reason` is **required** (short text linked to the investigation); add `--mock-mode` to write to an in-memory ledger instead of `runs/ledger.db`.
 
-Never force-terminate as `passed` or `falsified`; those are scientific verdicts and require the validation portfolio to have actually run. The only legal force-terminate states are `intractable` and `inconclusive`.
+`--terminal` accepts **only** `terminate_inconclusive` (default) or `terminate_intractable`; the CLI rejects anything else loudly. Never force-terminate as `passed` or `falsified` — those are scientific verdicts and require the validation portfolio to have actually run.
 
 ---
 
@@ -224,13 +236,13 @@ After applying any fix (config change, gate config update, module patch), verify
    ```
    python -m factory.state_machine validate-routes
    ```
-   Expected output: `OK · N gates · M routes · 0 cycles · 0 unreachable terminals`. Any other output blocks startup.
+   Expected output: `OK · 9 gates · 21 routes · 8 terminal targets · 0 cycles` (exit 0). A cycle in the table prints `INVALID: route table contains a cycle: ...` to stderr and exits non-zero — that blocks startup. (`--format json` emits `{"event":"validate_routes","ok":true,...}` for CI.)
 
 2. **Mock-mode cycle still passes.**
    ```
    python -m factory.state_machine run-cycle --gap-fixture sample --mock-mode
    ```
-   Should terminate at `terminate_published_internal_only` (the default mock route) within 5 seconds. Walks every gate via its mock implementation; confirms the orchestrator can dispatch.
+   Should terminate at `terminate_published_external` (the default `published_external` mock scenario) within a few seconds. Walks every gate via its mock dispatcher; confirms the orchestrator can dispatch, persist, and route.
 
 3. **Replay of the original failed cycle reproduces or no longer reproduces, as expected.**
    ```
@@ -239,15 +251,15 @@ After applying any fix (config change, gate config update, module patch), verify
    - If your fix was a route addition, replay should now traverse the new route and terminate cleanly.
    - If your fix was in the implementing module, replay still reproduces the original failure (it does not re-call the module) — that is expected. Run `run-gate --gate <fixed-gate>` against the cycle's persisted inputs to confirm the module fix.
 
-4. **Live mini-cycle.** Pick a single low-cost hypothesis from the recent ledger and run:
+4. **Live mini-cycle (explicit opt-in — spends real budget).** When you must confirm the fix against live providers, run with the **required** `--live` flag and a bounded cost cap:
    ```
-   python -m factory.state_machine run-cycle --hypothesis-id <id>
+   python -m factory.state_machine run-cycle --live --seed-query "<low-cost topic>" --cost-cap-usd 25
    ```
-   Confirm it walks all gates within their budgets and lands at a legitimate terminal. Per spec 003 §8 the full live cycle target is ≤72 h, but a mock-style smoke cycle should finish far faster — anything beyond a few hours during this verification step suggests the fix introduced a regression in a different gate.
+   The CLI never spends without `--live`; omit it and the run stays in mock mode. Confirm it walks all gates within their budgets and lands at a legitimate terminal. Per spec 003 §8 the full live cycle target is ≤72 h, but a smoke cycle should finish far faster — anything beyond a few hours here suggests the fix introduced a regression in a different gate.
 
 5. **No structured errors in the new run.**
    ```
-   jq -c 'select(.level == "error" or .event | contains("error"))' "$NEW_CYCLE/cycle.jsonl"
+   jq -c 'select(.level == "error" or (.event | contains("error")))' "$NEW_CYCLE/cycle.jsonl"
    ```
    Should return nothing. Any structured error is a regression to investigate before declaring victory.
 
@@ -263,9 +275,9 @@ After applying any fix (config change, gate config update, module patch), verify
 | `GateRouteUndefined(from=G3, outcome=ood_escalation)` | Surrogate module produces an OOD signal but the YAML is missing the escalation route. | Add `G3.ood_escalation: G4` and ensure the surrogate emits `skip_surrogate=True` metadata that G4 reads. |
 | `ArtifactNotFound(hash=...)` raised during G4 | A G2.5 dry-run artifact (`SolverDryRunResult`) was not persisted but G4 expects it. | Inspect G2.5's `gate_exit` event; if `output_artifact_hash=null` while `outcome=pass`, the dry-run module returned a stub. Fix the module to persist real output. Force-terminate the current cycle as `inconclusive`. |
 | `RouteCycleDetected` at startup | A new route accidentally points backward (e.g., `G4: fail → G3`). | Routes must be a DAG (spec 003 §5.3). Re-read the YAML; remove the offending back-edge. Failures branch to terminal states, never to a prior gate. |
-| `ImplementingModuleMissing` at startup | `config/state_machine/gates/G4.yaml` references `factory.validation` but that module is not installed. | Run `pip install -e .[validation]` ([TBD-impl] — extras matrix not documented in spec 015) or confirm the gate's spec module has been scaffolded (`factory.validation` per spec 009). |
+| `ImplementingModuleMissing` at gate dispatch | A live `StateMachine` was constructed without injected `dispatchers` and not in `mock_mode`, so a gate has no body. | This is the seam contract (spec §6): the operator injects `build_live_dispatchers(...)`. From the CLI, pass `--live` (builds the live dispatchers) or `--mock-mode`. `replay`/`inspect` never dispatch, so they are unaffected. |
 | Cycle hung at G6 indefinitely with no error | The human approval gate is unbounded; the operator never approved or rejected. | Check `runs/_control/events/` for any approve/reject for this `run_report_id`. If none, the cycle is waiting on a human — there is no bug. Surface in the approval queue UI (screen 9). |
-| `gate_exit` event present but no `cycle_terminal` for the last gate | The orchestrator crashed during artifact persistence or `EvidenceLedger.insert_entry`. | Inspect `runs/<cycle-id>/cycle.jsonl` tail for a structured error event with `level=error`. Also tail `runs/_control/operator.jsonl` for orchestrator-level crashes. If `EvidenceLedger` rejected the entry, see the ledger-audit runbook. |
+| `gate_exit` event present but no `cycle_complete` for the last gate | The orchestrator crashed during artifact persistence or `EvidenceLedger.insert_entry`. | Inspect `runs/<cycle-id>/cycle.jsonl` tail for a structured error event with `level=error`. Also tail `runs/_control/operator.jsonl` for orchestrator-level crashes. If `EvidenceLedger` rejected the entry, see the ledger-audit runbook. |
 | Replay diverges from live trace at gate K | A gate's implementing module is non-deterministic without persisting its seed. | Locate the gate's output artifact; check whether `seed` is in its `ProvenanceBlock`. If absent, the module violates ARCHITECTURE.md §4.1 (determinism). Patch the module to persist its seed. |
 | `factory status` shows cycle stuck in G2 but cycle.jsonl says G3 entered | The CLI is reading from a stale snapshot served by spec 015 HTTP; the state machine has advanced. | Refresh status (the CLI cache is per-invocation; if you see staleness across invocations, the underlying telemetry feed is stuck — see the telemetry spec). |
 | `GateRouteUndefined(from=G1.5, outcome=parked)` | The selector module is producing `parked` outcomes but `gate_routes.yaml` only maps `pass` and `fail`. | Decision: is "parked" a legitimate G1.5 outcome distinct from "fail"? Per spec 003 §4.1, G1.5 currently has only pass/fail; `parked_for_lack_of_tooling` is the terminal name, not the outcome. Patch the selector to return `fail` and let the route lead to `terminate_parked_for_lack_of_tooling`. |
@@ -275,8 +287,8 @@ After applying any fix (config change, gate config update, module patch), verify
 ## 5. Related
 
 - **Spec 003 — Gate State Machine** (`docs/specs/003-state-machine.md`): canonical gate definitions, route table reference, outcome enum, recovery paths, C5 scheduler. The authority on every behaviour this runbook touches.
-- **Spec 002 — Typed Artifacts** (`docs/specs/002-artifacts.md`): artifact schemas the state machine reads/writes; hash computation rules referenced by `verify-chain`.
+- **Spec 002 — Typed Artifacts** (`docs/specs/002-artifacts.md`): artifact schemas the state machine reads/writes; hash computation rules `replay` relies on for verify-on-read.
 - **Spec 012 — Evidence Ledger** (`docs/specs/012-evidence-ledger.md`): consult for any failure inside `insert_entry` at cycle terminal (Step 2.10). See `runbooks/ledger-audit.md`.
 - **Spec 013 — Budget Tracker** (`docs/specs/013-budget-tracker.md`): explains `BudgetExhausted → terminate_intractable` automatic routing. See `runbooks/budget-tuning.md` when a hung gate is actually waiting on an exhausted budget reservation.
-- **Spec 015 — Operator Interface** (`docs/specs/015-operator-interface.md`): defines the CLI surface used in this runbook. Mark `[TBD-impl]` notes flag commands that this runbook needs but spec 015 has not yet enumerated; add them when the spec is extended.
+- **Spec 015 — Operator Interface** (`docs/specs/015-operator-interface.md`): the operator loop that drives `StateMachine.run_cycle` across cycles and exposes the G6 approve/reject surface. The module-internal debugging commands this runbook uses (`run-cycle`, `replay`, `inspect`, `step`, `run-gate`, `validate-routes`, `force-terminate`) are owned by spec 003 and live in `python -m factory.state_machine`, not the operator CLI.
 - **`ARCHITECTURE.md` §1.4** (logs are structured, colocated, and per-cycle): the contract this runbook relies on for log shape; if `cycle.jsonl` is missing or unstructured, that invariant is broken — fix the invariant first.

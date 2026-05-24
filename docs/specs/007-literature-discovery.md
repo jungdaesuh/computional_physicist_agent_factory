@@ -16,7 +16,7 @@
 
 ## LOCAL DEBUG
 - Instantiate without OpenAlex network access: use `InMemoryOpenAlexClient` with typed `OpenAlexWork` fixtures, or `PaperStore.mock()` for a deterministic promoted-paper store.
-- Live mode requires **`OPENALEX_API_KEY`**. The historical polite-pool `mailto` behavior is obsolete for rate-limit behavior; `OPENALEX_EMAIL` must not be used.
+- Live mode uses the public OpenAlex API (no authentication required). Set `OPENALEX_MAILTO` (or alias `OPENALEX_EMAIL`) to opt into the free polite pool (higher shared rate limit) — recommended for production. `OPENALEX_API_KEY` is optional and only needed for Premium-tier access.
 - Common error signatures → recovery:
   - `OpenAlexAPIError` → transient API issue or 4xx; retry with exponential backoff; surface to operator if persistent.
   - `GraphStoreCorruption` → cache file mismatched its hash or schema; rebuild from scratch via `--rebuild-graph-store`.
@@ -72,6 +72,7 @@ The Literature Discovery module is the factory's only bridge to the external aca
 # factory/literature/api.py
 
 from __future__ import annotations
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NewType, Sequence
 from pydantic import BaseModel, ConfigDict, Field
@@ -290,56 +291,56 @@ class OpenAlexClient:
         work_ids: Sequence[OpenAlexWorkId],
     ) -> list[OpenAlexWork]: ...
 
-# --- LiteratureDiscovery facade ------------------------------------------
+# --- Traversal / Gap Miner surface ---------------------------------------
 
-class LiteratureDiscovery:
-    """Top-level facade. Composes client, graph store, traversal, ranker, paper store, gap miner."""
+async def traverse_openalex(
+    seed_work_ids: tuple[str, ...],
+    client: OpenAlexClientProtocol,
+    policy: TraversalPolicy,
+    graph_store: OpenAlexGraphStore | None = None,
+) -> tuple[OpenAlexWork, ...]:
+    """Bounded traversal with cache-on-write into OpenAlexGraphStore."""
+    ...
 
-    def __init__(
-        self,
-        policy: TraversalPolicy,
-        graph_store_path: Path,
-        paper_store: PaperStore,
-        mock_mode: bool = False,
-    ) -> None: ...
+def rank_works(works: tuple[OpenAlexWork, ...]) -> tuple[OpenAlexWork, ...]: ...
 
-    # Agent-facing tool surface (matches SPEC.md §6.4)
-    def openalex_seed_search(
-        self,
-        query: str,
-        filters: dict[str, str | int | bool],
-    ) -> list[OpenAlexWorkId]: ...
-    def openalex_expand(
-        self,
-        work_id: OpenAlexWorkId,
-        direction: Literal["backward", "forward"],
-        limit: int,
-    ) -> list[OpenAlexWorkId]: ...
-    def openalex_traverse(
-        self,
-        seed_ids: Sequence[OpenAlexWorkId],
-        policy: TraversalPolicy,
-    ) -> TraversalRun: ...
-    def openalex_graph_summary(self, run_id: str) -> dict[str, int | float | str]: ...
-    def promote_papers_to_paper_store(
-        self,
-        work_ids: Sequence[OpenAlexWorkId],
-    ) -> PromotionResult:
-        """Thin wrapper over `PaperStore.promote` that returns a typed
-        success/failure split instead of raising on first failure."""
-        ...
+def mine_gap_candidates(
+    works: tuple[OpenAlexWork, ...],
+    *,
+    seed_query: str,
+) -> tuple[GapCandidate, GapCandidate, GapCandidate, GapCandidate]:
+    """Emit the four canonical GapCandidate types for a promoted ranked set."""
+    ...
 
-    # Top-level convenience used by the state machine
-    def mine_gaps(
-        self,
-        seed_query: str,
-        cycle_id: str,
-    ) -> list[GapCandidate]:
-        """End-to-end: seed search → traverse → rank → promote top-k → emit GapCandidates."""
-        ...
+# --- State-machine surface ------------------------------------------------
 
-    @classmethod
-    def from_mock(cls, fixture: str) -> "LiteratureDiscovery": ...
+@dataclass(frozen=True, slots=True)
+class LiteratureDiscoveryRequest:
+    seed_query: str
+    graph_db_path: Path
+    paper_store_root: Path
+    max_depth: int = 2
+    branch_factor: int = 10
+    max_nodes: int = 500
+    max_pages: int = 5
+    wall_clock_seconds: float = 120.0
+    promote_top_k: int = 3
+    mock_mode: bool = False
+    rebuild_graph_store: bool = False
+
+@dataclass(frozen=True, slots=True)
+class LiteratureDiscoveryResult:
+    source_work_ids: tuple[str, ...]
+    promoted_work_ids: tuple[str, ...]
+    gap_types: tuple[str, ...]
+    graph_summary: dict[str, int | str]
+
+def run_literature_discovery(
+    request: LiteratureDiscoveryRequest,
+    client: OpenAlexClientProtocol | None = None,
+) -> LiteratureDiscoveryResult:
+    """End-to-end state-machine hook: seed search → traverse → promote → mine gaps."""
+    ...
 ```
 
 ## 4. Data Structures / Schemas
@@ -412,7 +413,7 @@ runs/_paper_store/<work_id>/
 ### 5.1 OpenAlex client
 
 - Pagination via `cursor=*`; field selection via `select=`.
-- `OPENALEX_API_KEY` is appended to every request as `api_key=<key>`. The historical `mailto` polite-pool parameter is obsolete and not part of the live request contract.
+- The public OpenAlex API requires no authentication. `OPENALEX_MAILTO` (or alias `OPENALEX_EMAIL`) is sent as the `mailto` query param on every request to select the free polite pool (higher shared rate limit); this is recommended for production. `OPENALEX_API_KEY` is appended as `api_key=<key>` only when set, and is needed solely for Premium-tier access.
 - Forward citations use **only** the filter endpoint: `GET /works?filter=cites:<work_id>` with cursor pagination capped at `policy.max_pages`. No `cited_by_api_url` field is read or surfaced.
 - Cache-on-write into `OpenAlexGraphStore` so identical calls are local-only on repeat.
 - Vendoring vs direct HTTPS: TBD; both yield the same surface.
@@ -476,7 +477,7 @@ This module never writes simulator config values. The state machine (spec 003) i
 - `test_paper_store_public_api.py` — `PaperStore.query / get / get_bibtex / has_bibtex / promote / mock()` all return / raise per §3; `BibtexUnavailable` raised correctly when metadata insufficient.
 - `test_gap_miner_four_types.py` — fixture inputs produce at least one example of each underscored `gap_type`.
 - `test_hard_boundary.py` — module never writes simulator parameter values to any artifact.
-- `test_openalex_api_key_env.py` — client requires `OPENALEX_API_KEY`, rejects stale `OPENALEX_EMAIL`, and does not depend on `OPENALEX_MAILTO`.
+- `test_openalex_api_key_env.py` — client sends `mailto` when `OPENALEX_MAILTO` or `OPENALEX_EMAIL` is set; attaches `api_key` only when `OPENALEX_API_KEY` is set; operates correctly without any of these env vars (public API requires no auth).
 
 **Live-mode** (`@pytest.mark.live`, gated):
 - `test_live_seed_search.py` — single low-cost query against the real OpenAlex API.
@@ -521,4 +522,4 @@ This module never writes simulator config values. The state machine (spec 003) i
 - [x] Verify `mypy --strict factory/literature/` passes.
 - [x] Verify `python -m factory.literature --mock-mode mine-gaps --seed-query "QI stellarator coil simplicity"` works on a fresh checkout.
 - [ ] Confirm hard-boundary test (§7 `test_hard_boundary.py`) blocks any direct simulator-parameter emission.
-- [x] Confirm env-var test (§7 `test_openalex_api_key_env.py`) requires `OPENALEX_API_KEY` and rejects `OPENALEX_EMAIL`.
+- [x] Confirm env-var test (§7 `test_openalex_api_key_env.py`) sends `mailto` when `OPENALEX_MAILTO`/`OPENALEX_EMAIL` is set, attaches `api_key` only when `OPENALEX_API_KEY` is set, and works with no env vars present.
