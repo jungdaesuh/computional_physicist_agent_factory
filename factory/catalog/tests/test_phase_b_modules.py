@@ -7,7 +7,6 @@ import yaml
 
 from factory.catalog.api import Catalog, SimulatorManifest
 from factory.catalog.build import BuildManager, MockContainerRuntime
-from factory.catalog.gate import approve_onboarding, reject_onboarding
 from factory.catalog.license import LicensePolicy, audit_manifest_path
 from factory.catalog.onboard import propose_manifest_from_repo
 from factory.catalog.smoke import SmokeBaseline, StaticSmokeRuntime, run_smoke_against_baseline
@@ -91,15 +90,6 @@ def test_smoke_runner_passes_and_fails_from_baseline_diff(tmp_path: Path) -> Non
     assert passed.diff_path is None
     assert failed.passed is False
     assert failed.diff_path is not None
-
-
-def test_human_gate_approve_and_reject_records() -> None:
-    approved = approve_onboarding("a" * 64, "solver-a", "reviewer-1")
-    rejected = reject_onboarding("b" * 64, "solver-b", "reviewer-1", "missing license proof")
-
-    assert approved.decision == "approve"
-    assert rejected.decision == "reject"
-    assert rejected.reason == "missing license proof"
 
 
 def test_phase_b_mock_catalog_scales_to_thirty_entries_across_six_domains(

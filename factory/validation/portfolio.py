@@ -365,6 +365,7 @@ class ValidationPortfolio:
             pre_registered_metric_uncertainty=ci,
             ci_method=ci_method,
             cross_sim_comparison=cross_comparison,
+            cross_simulator_present=cross_comparison.secondary_simulator_id is not None,
             provenance=provenance,
             portfolio_config_hash=config.content_hash(),
             inputs_hash=ArtifactHash(_inputs_hash(experiment, hypothesis, candidate, config)),

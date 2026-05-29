@@ -51,12 +51,22 @@ from factory.catalog.errors import (
     EntryQuarantined,
     ManifestRegistryDrift,
     ManifestValidationError,
+    OnboardingDecisionLedgerCorrupted,
     SmokeTestFailed,
+    StaleMaintenanceSignal,
 )
+from factory.catalog.events import EVENT_ENTRY_ONBOARDED, emit_event
 from factory.catalog.gate import (
     HumanGateRecord,
     approve_onboarding,
     reject_onboarding,
+)
+from factory.catalog.gate_ledger import (
+    ONBOARDING_DECISION_ROOT,
+    OnboardingDecisionRecord,
+    compute_decision_hash,
+    onboarding_decision,
+    record_onboarding_decision,
 )
 from factory.catalog.license import (
     LicensePolicy,
@@ -82,6 +92,8 @@ logger = logging.getLogger("factory.catalog")
 __all__ = [
     "CatalogError",
     "ManifestValidationError",
+    "StaleMaintenanceSignal",
+    "OnboardingDecisionLedgerCorrupted",
     "CatalogLicenseViolation",
     "ContainerBuildFailed",
     "SmokeTestFailed",
@@ -136,4 +148,11 @@ __all__ = [
     "HumanGateRecord",
     "approve_onboarding",
     "reject_onboarding",
+    "ONBOARDING_DECISION_ROOT",
+    "OnboardingDecisionRecord",
+    "compute_decision_hash",
+    "onboarding_decision",
+    "record_onboarding_decision",
+    "EVENT_ENTRY_ONBOARDED",
+    "emit_event",
 ]

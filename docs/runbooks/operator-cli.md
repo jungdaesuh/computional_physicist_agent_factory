@@ -375,6 +375,46 @@ RunReport  hash=8f1d3e9...  rejected
 
 ---
 
+#### `factory package <run-report-hash>` (alias: `factory release`)
+
+Packages an **already-approved** `RunReport` into an arXiv-ready submission bundle. This is the operator's external-publication handoff (spec 011 §2: external-publication routing lives in the operator; SPEC.md §4 G6): it stages a self-contained `.tar.gz` that a human then uploads to arXiv **out-of-band**. The command itself makes **no network call** — uploading is the human's manual G6 step, by design (SPEC.md §1 #6 / §4 G6).
+
+The packaging is **gated on G6 approval**: it refuses (`PackagingNotApproved`, exit 1) unless the report's owning cycle carries a recorded `approve` `FactoryControlEvent` — exactly the decision the G6 dispatcher reads to reach `terminate_published_external`. A rejected, parked (internal-only), or never-decided report cannot be packaged. The full flow is therefore:
+
+```
+factory approve <report-hash>      # 1. human signs off at G6 (writes the approve event)
+factory package <report-hash>      # 2. stage the arXiv bundle (.tar.gz)   ← gated on step 1
+# 3. human uploads the .tar.gz to arXiv out-of-band (no factory network call)
+```
+
+**Signature:**
+```
+factory package RUN_REPORT_HASH [--mock-mode]
+factory release RUN_REPORT_HASH [--mock-mode]   # alias
+```
+
+**Example:**
+```bash
+factory approve 8f1d3e9
+factory package 8f1d3e9
+```
+
+**Expected output:**
+```
+factory package: staged arXiv submission for report 8f1d3e9...
+  cycle: live-cycle-20260523T150800-9a3f2c1d
+  tarball: runs/live-cycle-20260523T150800-9a3f2c1d/arxiv_staging/8f1d3e9....tar.gz
+  contents: report.tex, references.bib, figures/ (2 figures), manifest.json
+```
+
+**Where the tarball lands:** `runs/<cycle-id>/arxiv_staging/<report-hash>.tar.gz`, alongside the unpacked staging tree (`report.tex`, `references.bib`, `figures/`, `manifest.json`). The bundle is deterministic (byte-identical on re-package) and the `manifest.json` records the source `report_hash`, the owning cycle, and the approving operator so the staged upload is traceable to the exact preprint the human approved.
+
+**Manual upload (the human's out-of-band G6 step):** the factory never contacts arXiv. After `factory package` succeeds, the operator uploads the staged `.tar.gz` to arXiv themselves (e.g. via the arXiv web submission UI). This preserves the §1 #6 invariant — internal autonomy ≠ external autonomy; any outside-world emission requires a human gate.
+
+**Exit codes:** `0` on a staged bundle; `4` if the `RunReport` hash is not found (`ReportNotFound`); `1` if the report's cycle has no `approve` G6 decision (`PackagingNotApproved`) or a referenced figure is missing on disk (`FigureMissing`).
+
+---
+
 ### 2.5 Catalog management
 
 #### `factory catalog onboard <manifest-path>`

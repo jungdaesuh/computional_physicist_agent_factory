@@ -35,7 +35,10 @@ from factory.catalog.errors import (
     ManifestRegistryDrift,
     ManifestValidationError,
     SmokeTestFailed,
+    StaleMaintenanceSignal,
 )
+from factory.catalog.events import EVENT_ENTRY_ONBOARDED, emit_event
+from factory.catalog.gate_ledger import ONBOARDING_DECISION_ROOT, onboarding_decision
 
 logger = logging.getLogger("factory.catalog.api")
 
@@ -63,6 +66,16 @@ CatalogVersionHash = str
 # smoke fixtures. This is the SINGLE source of truth for which simulators are real and
 # live-selectable — `onboard_shipped_manifests` seeds a live catalog from exactly these.
 SHIPPED_MANIFEST_ROOT = Path("factory/catalog/manifests")
+
+# Maintenance-recency bound (SPEC.md §5.1, docs/SPEC.md:141): "Last commit ≤ 24 months
+# *or* explicit upstream stable-release tag." A manifest whose last_commit_date is older
+# than this window — measured against the manifest's own last_observed_at, the documented
+# reference instant the schema already carries — must instead pin a latest_stable_tag, or
+# onboarding rejects it (StaleMaintenanceSignal). Externally-owned infra value: the
+# acceptable staleness of an upstream is an ops/curation policy, not a code decision; it is
+# expressed in months because the spec is. 24 months ≈ 730 days (the comparison is in days
+# via timedelta, so the exact month-length variance is immaterial at this granularity).
+_MAINTENANCE_RECENCY_DAYS: int = 730
 
 # Echo-fixture simulator ids: `ReferenceAdapter`s that echo their control input rather
 # than running real physics (factory/adapter/simulators/sim_a.py, sim_b.py). They exist
@@ -257,9 +270,33 @@ class SimulatorManifest(BaseModel):
 
     @model_validator(mode="after")
     def _enforce_maintenance(self) -> SimulatorManifest:
+        """Enforce the §5.1 maintenance bound: a recent commit OR a stable tag.
+
+        Two gates, both keyed off the manifest's own ``last_observed_at`` reference:
+        (1) at least one of ``last_commit_date`` / ``latest_stable_tag`` must be present
+        (an entry with neither has no maintenance evidence at all); (2) if the only
+        evidence is a ``last_commit_date`` older than ``_MAINTENANCE_RECENCY_DAYS``, the
+        upstream is stale and MUST instead pin a ``latest_stable_tag`` — a stale commit
+        without a release tag rejects loudly (``StaleMaintenanceSignal``). A stable tag
+        always satisfies the bound regardless of commit age (the spec's explicit
+        "*or* ... stable-release tag" escape for mature, infrequently-committed code).
+        """
         ms = self.maintenance_signal
         if ms.last_commit_date is None and not ms.latest_stable_tag:
             raise ValueError("MaintenanceSignal requires last_commit_date or latest_stable_tag")
+        if (
+            ms.last_commit_date is not None
+            and not ms.latest_stable_tag
+            and (ms.last_observed_at - ms.last_commit_date)
+            > datetime.timedelta(days=_MAINTENANCE_RECENCY_DAYS)
+        ):
+            raise StaleMaintenanceSignal(
+                f"MaintenanceSignal for {self.simulator_id} is stale: last_commit_date "
+                f"{ms.last_commit_date.isoformat()} is older than "
+                f"{_MAINTENANCE_RECENCY_DAYS} days before last_observed_at "
+                f"{ms.last_observed_at.isoformat()} and no latest_stable_tag is pinned. "
+                "Pin an upstream stable-release tag or onboard a maintained fork (SPEC §5.1)."
+            )
         return self
 
     @model_validator(mode="after")
@@ -564,8 +601,18 @@ class Catalog:
         self,
         manifest_path: Path,
         attempt_id: str | None = None,
+        *,
+        control_root: Path = ONBOARDING_DECISION_ROOT,
     ) -> CatalogEntry:
-        """Runs the onboarding validation pipeline for a new manifest."""
+        """Runs the onboarding validation pipeline for a new manifest.
+
+        ``control_root`` is the catalog-local location whose append-only
+        onboarding-decision ledger is consulted only to enrich the emitted
+        ``entry_onboarded`` event with the human approver (§5.9: this is an audit
+        read, never a flow gate). Defaults to the same ``runs/catalog`` root the
+        license-audit and smoke artifacts use; the operator points it at its
+        mutation runs dir.
+        """
         logger.info("onboard(manifest_path=%s, attempt_id=%s) called", manifest_path, attempt_id)
         manifest_path = Path(manifest_path)
         if not manifest_path.exists():
@@ -727,6 +774,25 @@ class Catalog:
                         )
         except sqlite3.Error as e:
             raise ManifestRegistryDrift(f"Registry DB persist failed: {e}") from e
+
+        # 7. Atomic-activate point reached (the entry is persisted ACTIVE): emit the
+        # durable factory.catalog.entry_onboarded event (spec 004 §5.5 step 7). The
+        # approver, if a human persisted an onboarding decision for THIS manifest_hash
+        # (gate_ledger), is attached for audit. This is a read-only enrichment — onboard()
+        # never branches on whether a decision exists (§5.9: Phase A/B share one code
+        # path; the difference is only who clicked merge), so a decision is the operator's
+        # out-of-band audit substrate, not an in-code gate. emit_event is a no-op when no
+        # telemetry sink is bound (onboarding usually runs outside a cycle).
+        decision = onboarding_decision(entry.manifest_hash, control_root)
+        emit_event(
+            EVENT_ENTRY_ONBOARDED,
+            {
+                "simulator_id": entry.simulator_id,
+                "manifest_hash": entry.manifest_hash,
+                "image_sha": entry.image_sha,
+                "approver": decision.reviewer_id if decision is not None else None,
+            },
+        )
 
         return entry
 

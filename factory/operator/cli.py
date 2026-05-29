@@ -88,6 +88,8 @@ def _exit_code_for(exc: BaseException) -> int:
     non-loopback bind (6); any other ``FactoryError`` is the catch-all (1). The
     mapping is checked most-specific-first.
     """
+    from factory.operator.release import ReportNotFound
+
     if isinstance(exc, NonLoopbackBindRejected):
         return _EXIT_NONLOOPBACK
     if isinstance(exc, ApprovalDenied):
@@ -96,7 +98,7 @@ def _exit_code_for(exc: BaseException) -> int:
         return _EXIT_CONFIG
     if isinstance(exc, FactoryNotRunning | TelemetryUnavailable | BudgetError):
         return _EXIT_FACTORY_STATE
-    if isinstance(exc, CycleNotFound | AmbiguousHypothesisId):
+    if isinstance(exc, CycleNotFound | AmbiguousHypothesisId | ReportNotFound):
         return _EXIT_VALIDATION
     return _EXIT_OTHER
 
@@ -686,31 +688,86 @@ def _run_reject(args: argparse.Namespace) -> int:
     return _EXIT_OK
 
 
+def _run_package(args: argparse.Namespace) -> int:
+    """`factory package <run-report-hash>` (alias `release`): stage the arXiv handoff.
+
+    The G6 external-publication handoff (spec 011 §2 / SPEC §4 G6): packages an approved
+    RunReport's bundle (report.tex + references.bib + figures/) into a content-named
+    ``.tar.gz`` under ``<runs>/<cycle>/arxiv_staging/``. Refused with
+    ``PackagingNotApproved`` unless the report's cycle carries a human ``approve``
+    decision; makes NO network call — the arXiv upload is the human's out-of-band step.
+    The runs root follows the mock/live boundary so a mock packaging reads the mock
+    workspace where mock approvals + reports live.
+    """
+    from factory.operator.live import mutation_runs_dir
+    from factory.operator.release import package_arxiv_submission
+
+    root = mutation_runs_dir(mock_mode=_resolve_mock_mode(args))
+    tarball = package_arxiv_submission(args.run_report_hash, runs_root=root, staging_root=root)
+    _emit(
+        {"event": "package_arxiv", "report_hash": args.run_report_hash,
+         "tarball": str(tarball)},
+        output_format=args.output_format,
+        text=f"factory package: staged arXiv submission -> {tarball}",
+        quiet=args.quiet,
+    )
+    return _EXIT_OK
+
+
 def _run_catalog_onboard(args: argparse.Namespace) -> int:
-    """`factory catalog onboard <manifest.yaml>`: run the real catalog onboarding pipeline.
+    """`factory catalog onboard <manifest.yaml> [--approver ID]`: run real onboarding.
 
     Delegates to ``Catalog.onboard`` (spec 004): license audit → container build →
-    smoke test → registry insert. Mock mode uses the mock container/builder backend so
-    onboarding works offline without a real image.
+    smoke test → registry insert. Before activation the human approval is persisted as
+    an auditable, content-addressed onboarding-decision record bound to the manifest's
+    content hash (spec 004 §5.9: the approval is an audit record consulted to attribute
+    the ``entry_onboarded`` event, NEVER an in-code branch on origin). The approver
+    defaults to the operator identity. Mock mode uses the mock builder backend offline.
     """
-    from factory.catalog.api import Catalog
+    import yaml
 
-    mock_mode = _resolve_mock_mode(args)
+    from factory.catalog import (
+        SimulatorManifest,
+        approve_onboarding,
+        compute_manifest_hash,
+        record_onboarding_decision,
+    )
+    from factory.catalog.api import Catalog
     from factory.operator.live import mutation_runs_dir
 
-    runs_dir = mutation_runs_dir(mock_mode=mock_mode)
+    mock_mode = _resolve_mock_mode(args)
+    control_root = mutation_runs_dir(mock_mode=mock_mode) / "catalog"
+
+    manifest_path = Path(args.manifest)
+    manifest = SimulatorManifest.model_validate(
+        yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    )
+    approver = args.approver or _operator_username()
+    record_onboarding_decision(
+        approve_onboarding(
+            compute_manifest_hash(manifest),
+            manifest.simulator_id,
+            approver,
+            reason=args.approval_reason,
+        ),
+        control_root=control_root,
+    )
+
     catalog = Catalog(
-        registry_path=runs_dir / "catalog" / "registry.sqlite",
-        manifest_root=runs_dir / "catalog" / "manifests",
+        registry_path=control_root / "registry.sqlite",
+        manifest_root=control_root / "manifests",
         license_db_path=Path("factory/catalog/data"),
         mock_mode=mock_mode,
     )
-    entry = catalog.onboard(Path(args.manifest))
+    entry = catalog.onboard(manifest_path, control_root=control_root)
     _emit(
         {"event": "catalog_onboard", "simulator_id": entry.simulator_id,
-         "image_sha": entry.image_sha},
+         "image_sha": entry.image_sha, "approver": approver},
         output_format=args.output_format,
-        text=f"factory catalog onboard: {entry.simulator_id} (image {entry.image_sha})",
+        text=(
+            f"factory catalog onboard: {entry.simulator_id} "
+            f"(image {entry.image_sha}, approver {approver})"
+        ),
         quiet=args.quiet,
     )
     return _EXIT_OK
@@ -1017,12 +1074,35 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_format_flag(reject_parser)
     reject_parser.set_defaults(handler=_run_reject)
 
+    # package / release <run-report-hash> — G6 external-publication handoff
+    for _pkg_name, _pkg_help in (
+        ("package", "Stage an approved RunReport as an arXiv-ready tarball (G6 handoff)"),
+        ("release", "Alias of 'package'"),
+    ):
+        pkg_parser = subparsers.add_parser(_pkg_name, help=_pkg_help)
+        _add_global_flags(pkg_parser, top_level=False)
+        pkg_parser.add_argument(
+            "run_report_hash", help="Content hash of the approved RunReport to package"
+        )
+        _add_format_flag(pkg_parser)
+        pkg_parser.set_defaults(handler=_run_package)
+
     # catalog onboard <manifest>
     catalog_parser = subparsers.add_parser("catalog", help="Catalog operations")
     catalog_sub = catalog_parser.add_subparsers(dest="catalog_command")
     onboard_parser = catalog_sub.add_parser("onboard", help="Onboard a simulator manifest")
     _add_global_flags(onboard_parser, top_level=False)
     onboard_parser.add_argument("manifest", help="Path to the simulator manifest YAML")
+    onboard_parser.add_argument(
+        "--approver",
+        default=None,
+        help="Human approver id (documented allowlist; defaults to the operator identity)",
+    )
+    onboard_parser.add_argument(
+        "--approval-reason",
+        default="approved",
+        help="Reason recorded with the persisted onboarding approval",
+    )
     _add_format_flag(onboard_parser)
     onboard_parser.set_defaults(handler=_run_catalog_onboard)
 

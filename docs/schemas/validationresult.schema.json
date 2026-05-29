@@ -721,6 +721,11 @@
       ],
       "default": null
     },
+    "cross_simulator_present": {
+      "default": false,
+      "title": "Cross Simulator Present",
+      "type": "boolean"
+    },
     "provenance": {
       "anyOf": [
         {

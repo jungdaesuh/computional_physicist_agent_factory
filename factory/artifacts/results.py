@@ -365,6 +365,7 @@ class ValidationResult(_ArtifactBase):
             "pre_registered_metric_uncertainty",
             "ci_method",
             "cross_sim_comparison",
+            "cross_simulator_present",
             "provenance",
             "portfolio_config_hash",
             "inputs_hash",
@@ -397,6 +398,18 @@ class ValidationResult(_ArtifactBase):
     pre_registered_metric_uncertainty: tuple[float, float] | None = None
     ci_method: Literal["bootstrap", "t_interval"] | None = None
     cross_sim_comparison: CrossSimComparison | None = None
+    # The named SPEC §2 / GLOSSARY field: True iff a secondary simulator actually ran.
+    # A deterministic projection of `cross_sim_comparison.secondary_simulator_id is not
+    # None` (the producer in portfolio._assemble keeps them in lock-step), surfaced as a
+    # first-class bool so the state-machine G4 router reads it by name instead of
+    # re-deriving the proxy. ADDITIVE (in _ADDITIVE_FIELDS), NOT a member of the
+    # _HASH_EXCLUDED_FIELDS envelope set: it is content (not post-hoc-mutable like
+    # surprise_bits), so at its `False` default it is stripped from the hash — keeping
+    # every pre-existing thin/no-secondary artifact byte-stable — and when True it
+    # re-enters the hash exactly as `cross_sim_comparison` itself does (additive),
+    # carrying no INDEPENDENT identity since it is a pure function of that already-hashed
+    # field (so it can never flip the hash of two otherwise-identical results).
+    cross_simulator_present: bool = False
     provenance: ProvenanceBlock | None = None  # mirrors what is written to the ledger
     portfolio_config_hash: ContentDigest | None = None
     inputs_hash: ContentDigest | None = None

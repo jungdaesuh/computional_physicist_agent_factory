@@ -47,6 +47,19 @@ def test_absolute_kind_uses_absolute_bound() -> None:
     assert result.comparison.tolerance_kind == "absolute"
 
 
+def test_absolute_disagreement_fails() -> None:
+    """A sibling beyond the absolute tolerance fails CrossSimulatorDisagreement.
+
+    primary=1.0, absolute bound 1e-5, delta=5e-5 > 1e-5 -> the absolute-kind comparison
+    is decisive and the verdict is a loud disagreement (not a silent pass)."""
+    runner = StubCrossRunner(secondary_value=1.0 + 5e-5, tolerance=1e-5, tolerance_kind="absolute")
+    result = _check(runner)
+    assert result.outcome.passed is False
+    assert result.outcome.error_class == "CrossSimulatorDisagreement"
+    assert result.comparison.agreement is False
+    assert result.comparison.tolerance_kind == "absolute"
+
+
 def test_mixed_kind_uses_asme_max_rule() -> None:
     """Mixed = max(relative*|primary|, absolute); the looser bound dominates (ASME V&V 20)."""
     # primary=1.0; rel*|primary| = 1e-3, abs = 1e-2 -> bound is max = 1e-2; delta 5e-3 passes.
@@ -60,6 +73,30 @@ def test_mixed_kind_uses_asme_max_rule() -> None:
     result = _check(runner)
     assert result.outcome.passed is True
     assert result.comparison.tolerance_kind == "mixed"
+
+
+def test_mixed_disagreement_fails_against_decisive_max_bound() -> None:
+    """Mixed disagreement: the max-rule bound max(relative*|primary|, absolute) is decisive.
+
+    primary=1.0; rel*|primary| = 1e-3, abs = 1e-2 -> the looser (absolute) leg sets the
+    bound to 1e-2 (ASME V&V 20 max-rule). A delta of 5e-2 exceeds that decisive bound,
+    so the verdict is a loud disagreement. The recorded threshold being the max leg
+    (1e-2), not the tighter 1e-3 relative leg, is what makes the max-rule observable."""
+    runner = StubCrossRunner(
+        secondary_value=1.05,
+        tolerance=1e-2,
+        tolerance_kind="mixed",
+        tolerance_relative=1e-3,
+        tolerance_absolute=1e-2,
+    )
+    result = _check(runner)
+    assert result.outcome.passed is False
+    assert result.outcome.error_class == "CrossSimulatorDisagreement"
+    assert result.comparison.agreement is False
+    assert result.comparison.tolerance_kind == "mixed"
+    # The decisive bound is the MAX leg (absolute 1e-2), not the tighter relative 1e-3.
+    assert result.comparison.tolerance == 1e-2
+    assert result.outcome.threshold == 1e-2
 
 
 def test_no_secondary_records_unavailable_and_skips_when_not_required() -> None:

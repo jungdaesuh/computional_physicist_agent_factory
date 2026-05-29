@@ -46,6 +46,11 @@ def test_passing_candidate_yields_pass_with_all_nine_checks() -> None:
     present = {o.check_id for o in result.per_check_outcomes}
     assert present == set(CheckId)
     assert all(o.passed for o in result.per_check_outcomes if not o.skipped)
+    # The named SPEC §2 field is emitted True because a secondary simulator ran, and it
+    # stays in lock-step with the comparison object the gate router reads as a proxy.
+    assert result.cross_simulator_present is True
+    assert result.cross_sim_comparison is not None
+    assert result.cross_sim_comparison.secondary_simulator_id is not None
     # The emitted artifact is self-consistent and the provenance block is populated.
     result.verify_self()
     assert result.provenance is not None

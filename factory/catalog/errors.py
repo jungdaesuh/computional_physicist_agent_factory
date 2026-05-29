@@ -21,6 +21,30 @@ class ManifestValidationError(CatalogError):
     pass
 
 
+class StaleMaintenanceSignal(ManifestValidationError):
+    """Raised when a manifest's upstream is stale beyond the §5.1 recency bound.
+
+    A last_commit_date older than the maintenance-recency window (relative to the
+    manifest's last_observed_at) with NO latest_stable_tag fails onboarding loudly.
+    Subtypes ManifestValidationError so the existing `except ManifestValidationError`
+    onboarding-rejection dispatch (spec 004 §6) still catches a stale entry.
+    """
+
+    pass
+
+
+class OnboardingDecisionLedgerCorrupted(CatalogError):
+    """Raised when a persisted onboarding-decision line fails verify-on-read.
+
+    The decision ledger is content-addressed (each line carries the SHA-256 of its
+    canonical-JSON body). A recomputed-hash mismatch means the audit record was
+    tampered with or truncated; this is an integrity boundary, so it raises loudly
+    rather than skipping the poisoned line.
+    """
+
+    pass
+
+
 class CatalogLicenseViolation(CatalogError):
     """Raised when simulator dependency graph contains license violations."""
 
