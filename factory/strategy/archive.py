@@ -22,7 +22,9 @@ import time
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
+
+from pydantic import ValidationError
 
 from factory.artifacts.strategies import (
     BehaviorDescriptor,
@@ -38,7 +40,9 @@ from factory.strategy.beliefs import (
     binary_bayesian_surprise,
     graded_bayesian_surprise,
 )
+from factory.strategy.distill import extract_behavior_descriptor
 from factory.strategy.errors import (
+    BehaviorDescriptorCorrupt,
     GuideLLMRefusal,
     StrategyArchiveError,
 )
@@ -87,15 +91,32 @@ def _load_parents(conn: sqlite3.Connection, child_sha: str) -> tuple[str, ...]:
 
 
 def _load_behavior_descriptor(bd_json: str | None) -> BehaviorDescriptor:
-    """Safely deserialize a BehaviorDescriptor from DB JSON, defaulting to empty."""
-    if bd_json is not None:
-        try:
-            data = json.loads(bd_json)
-            if isinstance(data, dict):
-                return BehaviorDescriptor.model_validate(data)
-        except Exception:
-            pass
-    return BehaviorDescriptor(vector=(), cell_id=None)
+    """Deserialize a stored BehaviorDescriptor; empty descriptor only when unset (NULL).
+
+    A persisted-but-unparseable `behavior_descriptor_json` is a stored-state integrity
+    defect, not an ergonomic edge: it is raised loudly as a `BehaviorDescriptorCorrupt`
+    rather than masked into an empty descriptor (which would silently zero novelty and
+    drop the row's MAP-Elites cell). `None` means "not yet backfilled" and maps to the
+    empty descriptor by contract.
+    """
+    if bd_json is None:
+        return BehaviorDescriptor(vector=(), cell_id=None)
+    try:
+        data = json.loads(bd_json)
+    except json.JSONDecodeError as exc:
+        raise BehaviorDescriptorCorrupt(
+            f"Stored behavior_descriptor_json is not valid JSON: {bd_json!r}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise BehaviorDescriptorCorrupt(
+            f"Stored behavior_descriptor_json must be a JSON object, got {type(data).__name__}"
+        )
+    try:
+        return BehaviorDescriptor.model_validate(data)
+    except ValidationError as exc:
+        raise BehaviorDescriptorCorrupt(
+            f"Stored behavior_descriptor_json failed BehaviorDescriptor validation: {bd_json!r}"
+        ) from exc
 
 
 def extract_json(text: str) -> dict[str, Any] | None:
@@ -120,6 +141,24 @@ def extract_json(text: str) -> dict[str, Any] | None:
     except Exception:
         pass
     return None
+
+
+# --------------------------------------------------------------------------
+# Ledger surprise seam
+# --------------------------------------------------------------------------
+
+
+class LedgerSurpriseSink(Protocol):
+    """The single ledger method the archive needs to publish surprise (spec 012 seam).
+
+    Structural match for `factory.ledger.api.Ledger.update_surprise(entry_hash, bits)`
+    (spec 016 §1 / §5.3 step 6 / FIX_PLAN §26.2): the cycle's per-strategy surprise in
+    bits is the value written to that cycle's `EvidenceLedgerEntry.surprise_bits`. The
+    archive depends on this Protocol, not on the concrete Ledger, so wiring the seam
+    introduces no `factory.strategy -> factory.ledger` import edge.
+    """
+
+    def update_surprise(self, entry_hash: str, bits: float) -> None: ...
 
 
 # --------------------------------------------------------------------------
@@ -453,8 +492,22 @@ class StrategyArchive:
         self,
         strategy_sha: str,
         evidence: StrategyCycleEvidence,
+        *,
+        ledger_sink: LedgerSurpriseSink | None = None,
+        entry_hash: str | None = None,
     ) -> float:
-        """Compute Bayesian surprise on new evidence, update surprise EMA and visit counts."""
+        """Compute Bayesian surprise on new evidence, update surprise EMA and visit counts.
+
+        Dispatches to binary/graded surprise per `config.surprise_mode`, updates
+        `surprise_ema` and `visits`, emits the `factory.strategy.attribute` telemetry
+        event, and returns the *cycle's* surprise in bits (not the EMA).
+
+        When `ledger_sink` and `entry_hash` are both supplied this is the value written
+        to that cycle's `EvidenceLedgerEntry.surprise_bits` via `ledger_sink.update_surprise`
+        (spec 016 §1 / §5.3 step 6 / FIX_PLAN §26.2) — the module's headline output reaching
+        the ledger. The write happens after the EMA commit; an unknown `entry_hash` raises
+        loudly from the sink (the archive does not swallow it).
+        """
         logger.info(
             "attribute_surprise(strategy_sha=%s, cycle_id=%s)", strategy_sha, evidence.cycle_id
         )
@@ -496,6 +549,7 @@ class StrategyArchive:
                 evidence_str,
                 self.guide_llm,
                 n=self.config.surprise_n_samples,
+                max_concurrency=self.config.llm_max_concurrency,
             )
         else:
             observed_surprise = await graded_bayesian_surprise(
@@ -503,6 +557,7 @@ class StrategyArchive:
                 evidence_str,
                 self.guide_llm,
                 n=self.config.surprise_n_samples,
+                max_concurrency=self.config.llm_max_concurrency,
             )
 
         new_surprise_ema = _update_ema(
@@ -521,6 +576,12 @@ class StrategyArchive:
             (new_surprise_ema, strategy_sha),
         )
         self.conn.commit()
+
+        # Publish the cycle's surprise to the Evidence Ledger entry for this cycle.
+        # This is the module's headline output (spec 016 §1): without it the surprise
+        # bits never reach `EvidenceLedgerEntry.surprise_bits` and dead-end at telemetry.
+        if ledger_sink is not None and entry_hash is not None:
+            ledger_sink.update_surprise(entry_hash, observed_surprise)
 
         from factory.telemetry import api as telemetry
 
@@ -681,14 +742,20 @@ class StrategyArchive:
 
     def transfer_priors_from(
         self,
-        source_problem_id: str,
+        source_experiment_id: int,
         k: int,
     ) -> None:
-        """Import top-K strategies from a sibling experiment."""
-        logger.info("transfer_priors_from(source_problem_id=%s, k=%d)", source_problem_id, k)
+        """Import top-K strategies from a sibling experiment (by id) into this one.
+
+        Spec 016 §3 / §5.7. Imported lineages start with reset EMAs/visits and a
+        `transferred_from_exp_<source_experiment_id>` provenance prefix; edges are not
+        transferred. Phase A leaves `config.cross_run_transfer_k = 0`, so the caller
+        only invokes this once cross-run transfer is enabled in Phase B.
+        """
+        logger.info("transfer_priors_from(source_experiment_id=%d, k=%d)", source_experiment_id, k)
         from factory.strategy.transfer import transfer_priors_from as _transfer
 
-        _transfer(self.conn, self.experiment_id, source_problem_id, k)
+        _transfer(self.conn, self.experiment_id, source_experiment_id, k)
 
     def set_behavior_descriptor(self, strategy_sha: str, descriptor: BehaviorDescriptor) -> None:
         """Store the BehaviorDescriptor coordinate and cell ID for a given strategy.
@@ -710,6 +777,29 @@ class StrategyArchive:
             (descriptor.model_dump_json(), strategy_sha),
         )
         self.conn.commit()
+
+    def backfill_behavior_descriptor(self, strategy_sha: str) -> BehaviorDescriptor:
+        """Derive and persist a strategy's MAP-Elites behavior descriptor from its summary_md.
+
+        Spec 016 §5.4 step 2 / §4.2: descriptors are lazy — backfilled from the strategy's
+        own content on first evaluation. This reads the stored `summary_md` (the SSOT for
+        the strategy's content), extracts the descriptor via `extract_behavior_descriptor`,
+        persists it via `set_behavior_descriptor`, and returns it. Until this runs a row's
+        `behavior_descriptor_json` is NULL, so novelty/cell diversification are inert for it;
+        calling this is what activates the MAP-Elites substrate for the strategy. Raises
+        `StrategyArchiveError` if the strategy is absent.
+        """
+        logger.info("backfill_behavior_descriptor(strategy_sha=%s)", strategy_sha)
+        cursor = self.conn.cursor()
+        row = cursor.execute(
+            "SELECT summary_md FROM strategies WHERE sha = ?", (strategy_sha,)
+        ).fetchone()
+        if row is None:
+            raise StrategyArchiveError(f"Strategy {strategy_sha} not found in archive.")
+
+        descriptor = extract_behavior_descriptor(row[0])
+        self.set_behavior_descriptor(strategy_sha, descriptor)
+        return descriptor
 
     def get_occupied_cells(self) -> set[str]:
         """Get occupied archive cell IDs for this experiment."""

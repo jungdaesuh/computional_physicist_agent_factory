@@ -1,0 +1,19 @@
+# config/selector/superset_map.yaml — capability-superset specialization map.
+#
+# Spec-005 §5.2 step 3: a candidate whose capabilities advertise a strictly MORE
+# GENERAL observable that CONTAINS the hypothesis metric as a special case scores
+# the capability-superset subscore (0.70). This map declares those general ->
+# special-case relations as CONFIG (single source of truth, deployment-owned),
+# not baked into selector source. Adding a domain is a config edit, never a code
+# change. Keys are the general observable a manifest may compute; values are the
+# specific metrics it can answer as a special case.
+
+mhd_equilibrium:
+  - force_balance_residual
+  - magnetic_well
+  - iota
+  - mean_observable
+stellarator_geometry:
+  - aspect_ratio
+  - major_radius
+  - minor_radius

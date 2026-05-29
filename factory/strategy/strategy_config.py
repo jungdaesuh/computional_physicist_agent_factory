@@ -19,21 +19,36 @@ logger = logging.getLogger("factory.strategy.strategy_config")
 
 @dataclass(frozen=True)
 class StrategyArchiveConfig:
-    """Configuration parameter set for StrategyArchive.
+    """Frozen StrategyArchive hyperparameters; invariants enforced in __post_init__.
 
-    Enforces the convex combination invariant: reward_alpha + surprise_beta == 1.0.
+    Defaults are the Phase-A canonical values (spec 016 §3 / FIX_PLAN §26.2):
+    `surprise_mode="binary"` (cheaper Beta-Bernoulli path, 2n=10 calls),
+    `parallel_lineages_k=1` (single lineage), `cross_run_transfer_k=0` (transfer off),
+    `enforce_behavior_descriptors=False` (descriptors backfill lazily on first eval, so
+    a healthy Phase-A archive selects without raising). Phase B flips surprise_mode to
+    "graded", raises parallel_lineages_k, and enables cross_run_transfer_k.
+
+    The load-bearing invariant `reward_alpha + surprise_beta == 1.0` keeps the §5.4
+    composite UCT score a convex combination over the [0, 1]-normalized reward and
+    surprise terms; it is rejected at construction rather than silently renormalized.
     """
 
-    reward_alpha: float = 0.6
-    surprise_beta: float = 0.4
-    feasibility_gamma: float = 0.2
-    uct_exploration_constant: float = 1.414
-    behavior_novelty_weight: float = 0.1
-    map_elites_cell_bonus: float = 0.5
-    ema_alpha: float = 0.3
-    surprise_mode: Literal["binary", "graded"] = "graded"
+    enabled: bool = True
+    surprise_mode: Literal["binary", "graded"] = "binary"
     surprise_n_samples: int = 5
-    enforce_behavior_descriptors: bool = True
+    reward_alpha: float = 0.7
+    surprise_beta: float = 0.3
+    feasibility_gamma: float = 1.0
+    uct_exploration_constant: float = 1.414  # sqrt(2), classical UCT
+    behavior_novelty_weight: float = 0.25
+    map_elites_cell_bonus: float = 1.0
+    parallel_lineages_k: int = 1
+    ema_alpha: float = 0.5
+    cross_run_transfer_k: int = 0  # Phase A: 0 (off); Phase B: 8
+    archive_index_top_k: int = 15
+    archive_productivity_top_k: int = 5
+    llm_max_concurrency: int = 6  # caps per-process GuideLLM dispatch
+    enforce_behavior_descriptors: bool = False
 
     def __post_init__(self) -> None:
         """Validate configuration invariants."""
@@ -68,3 +83,20 @@ class StrategyArchiveConfig:
 
         if self.surprise_n_samples <= 0:
             raise SurpriseInvariantViolation("surprise_n_samples must be strictly positive.")
+
+        if self.parallel_lineages_k <= 0:
+            raise SurpriseInvariantViolation("parallel_lineages_k must be strictly positive.")
+
+        if self.cross_run_transfer_k < 0:
+            raise SurpriseInvariantViolation("cross_run_transfer_k must be non-negative.")
+
+        if self.archive_index_top_k <= 0:
+            raise SurpriseInvariantViolation("archive_index_top_k must be strictly positive.")
+
+        if self.archive_productivity_top_k <= 0:
+            raise SurpriseInvariantViolation(
+                "archive_productivity_top_k must be strictly positive."
+            )
+
+        if self.llm_max_concurrency <= 0:
+            raise SurpriseInvariantViolation("llm_max_concurrency must be strictly positive.")

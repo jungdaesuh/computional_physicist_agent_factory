@@ -3,12 +3,21 @@
 # LlmGenVerAgent satisfies the structural turn_loop.GenVerAgent Protocol
 # (__call__(state) -> TurnRequest) WITHOUT coupling the loop to a concrete
 # client. It drives the shared DecisionClient (spec 018), is fully MOCKABLE
-# (inject a FileClient transcript or a MockGenVerAgent), and never hits the
+# (inject a FileClient transcript or a scripted client), and never hits the
 # network in tests.
 #
-# Boundary adaptations (genver-design RISK-5): OpenRouterResponse has no
-# wall_clock_seconds, so the agent measures wall-clock itself with
-# time.monotonic() around invoke() and passes it to budget_tracker.record(...).
+# Per turn it: (1) checks the soft cost cap + hypothesis headroom; (2) renders
+# the full verbatim transcript (system prompt + prior turns WITH their tool
+# arguments — see _transcript_messages); (3) compacts via the SAME-MODEL LLM
+# summarizer when the token estimate crosses AUTO_COMPACT_TOKEN_LIMIT; (4)
+# invokes the client; (5) records cost/tokens/wall-clock AND the iteration to
+# the BudgetTracker (the spec-008 iteration_cap is enforced inside
+# record_iteration, which raises BudgetExhausted -> propagates uncaught);
+# (6) parses one fenced tool_call.
+#
+# Boundary adaptation (genver-design RISK-5): OpenRouterResponse has no
+# wall_clock_seconds, so the agent measures it with time.monotonic() around
+# invoke() and passes it to budget_tracker.record(...).
 
 from __future__ import annotations
 
@@ -22,6 +31,7 @@ from factory.artifacts import HypothesisId
 from factory.budget import BudgetTracker
 from factory.genver.compaction import (
     ContextMessage,
+    build_summarize_fn,
     compact_messages,
     should_auto_compact,
 )
@@ -54,8 +64,8 @@ def _parse_tool_call(text: str) -> ToolCall:
     """Extract the FIRST fenced tool_call block and build a ToolCall.
 
     Tool arguments are coerced to strings (the ToolCall.arguments contract is
-    Mapping[str, str]); nested JSON values are re-serialized so WRITE_FILE
-    content survives verbatim.
+    Mapping[str, str]); nested JSON values are re-serialized so run_python code
+    and write_candidate boundaries survive verbatim.
     """
     match = _TOOL_CALL_RE.search(text)
     if match is None:
@@ -83,18 +93,29 @@ def _parse_tool_call(text: str) -> ToolCall:
     return ToolCall(name=tool_name, arguments=arguments)
 
 
+def _render_tool_call(call: ToolCall) -> str:
+    """Render a prior turn's tool call as the agent originally emitted it.
+
+    Includes the full args (correctness fix: the previous implementation dropped
+    them, so on a multi-turn run the model never saw what it actually wrote in
+    earlier turns, degrading long-horizon coherence — spec 008 §5.2 keeps the
+    message log verbatim).
+    """
+    payload = {"name": call.name.value, "args": dict(call.arguments)}
+    return "```tool_call\n" + json.dumps(payload) + "\n```"
+
+
 def _transcript_messages(
     system_prompt: str,
     state: TurnLoopState,
 ) -> list[ContextMessage]:
-    """Flatten the system prompt + prior turn records + current prompt to messages."""
+    """Flatten the system prompt + prior turn records (verbatim) + current prompt."""
     messages: list[ContextMessage] = [ContextMessage(role="system", content=system_prompt)]
     for record in state.records:
         messages.append(
             ContextMessage(
                 role="assistant",
-                content=f"{record.thought}\n```tool_call\n"
-                f'{{"name": "{record.tool_call.name.value}"}}\n```',
+                content=f"{record.thought}\n{_render_tool_call(record.tool_call)}",
             )
         )
         messages.append(
@@ -116,6 +137,7 @@ class LlmGenVerAgent:
         hypothesis_id: HypothesisId,
         max_tokens_per_call: int,
         token_limit: int,
+        preserve_turns: int,
         budget_tracker: BudgetTracker | None = None,
         cost_cap_usd: float | None = None,
     ) -> None:
@@ -125,6 +147,7 @@ class LlmGenVerAgent:
         self._hypothesis_id = hypothesis_id
         self._max_tokens = max_tokens_per_call
         self._token_limit = token_limit
+        self._preserve_turns = preserve_turns
         self._budget_tracker = budget_tracker
         self._cost_cap_usd = cost_cap_usd
         self._spent_usd = 0.0
@@ -154,13 +177,27 @@ class LlmGenVerAgent:
                     f"${remaining.hypothesis.dollars:.4f}) before next LLM call"
                 )
 
+    def _invoke_wire(self, wire: Sequence[dict[str, str]]) -> str:
+        """One raw LLM round-trip on a wire message list (the compaction summarizer path)."""
+        messages: Sequence[OpenRouterMessage] = [
+            {"role": m["role"], "content": m["content"]} for m in wire
+        ]
+        return self._client.invoke(messages, model=self._model, max_tokens=self._max_tokens).text
+
     def __call__(self, state: TurnLoopState) -> TurnRequest:
         """Render context, (optionally) compact, invoke the LLM, parse one tool call."""
         self._check_cost_cap()
 
         messages = _transcript_messages(self._system_prompt, state)
         if should_auto_compact(messages, token_limit=self._token_limit):
-            compacted = compact_messages(messages, token_limit=self._token_limit)
+            # The summarizer is the SAME client/model (spec 008 §5.3); a
+            # TransientAPIError propagates (client owns backoff).
+            compacted = compact_messages(
+                messages,
+                build_summarize_fn(self._invoke_wire),
+                preserve_turns=self._preserve_turns,
+                token_limit=self._token_limit,
+            )
             messages = list(compacted.messages)
 
         wire: Sequence[OpenRouterMessage] = [
@@ -183,6 +220,10 @@ class LlmGenVerAgent:
                 wall_clock_seconds=wall_clock_seconds,
                 description=f"genver turn {len(state.records)}",
             )
+            # Enforce the spec-008 iteration_cap: record_iteration raises
+            # BudgetExhausted when the per-hypothesis iteration budget is spent;
+            # it propagates uncaught (the state machine routes it to intractable).
+            self._budget_tracker.record_iteration(self._hypothesis_id, module="genver")
 
         tool_call = _parse_tool_call(response.text)
         thought = _TOOL_CALL_RE.sub("", response.text).strip()

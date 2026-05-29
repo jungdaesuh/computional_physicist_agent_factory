@@ -37,6 +37,9 @@ _DEFAULT_OPEN_FILES = 256
 _DEFAULT_MAX_PROCESSES = 128
 _DEFAULT_OUTPUT_BYTE_CAP = 256 * 1024
 _DEFAULT_MODEL_ID = "google/gemini-3.5-flash"
+_DEFAULT_PRESERVE_TURNS = 5
+_DEFAULT_NOTES_BYTES_CAP = 64 * 1024
+_DEFAULT_READ_BYTES_CAP = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,9 @@ class GenVerConfig:
     max_processes: int
     output_byte_cap: int
     sandbox_imports_path: Path
+    preserve_turns: int
+    notes_bytes_cap: int
+    read_bytes_cap: int
 
 
 def _require_mapping(data: object, path: Path) -> dict[str, object]:
@@ -81,6 +87,9 @@ def load_genver_config(config_path: Path | None = None) -> GenVerConfig:
     model_id = _DEFAULT_MODEL_ID
     run_python_timeout_s = _DEFAULT_RUN_PYTHON_TIMEOUT_S
     sandbox_imports_path = config_file(_SANDBOX_IMPORTS_NAME)
+    preserve_turns = _DEFAULT_PRESERVE_TURNS
+    notes_bytes_cap = _DEFAULT_NOTES_BYTES_CAP
+    read_bytes_cap = _DEFAULT_READ_BYTES_CAP
 
     if config_path.exists():
         with open(config_path, encoding="utf-8") as f:
@@ -92,6 +101,15 @@ def load_genver_config(config_path: Path | None = None) -> GenVerConfig:
                 "auto_compact_token_limit",
                 config_path,
             )
+        )
+        preserve_turns = int(
+            _as_number(data.get("preserve_turns", preserve_turns), "preserve_turns", config_path)
+        )
+        notes_bytes_cap = int(
+            _as_number(data.get("notes_bytes_cap", notes_bytes_cap), "notes_bytes_cap", config_path)
+        )
+        read_bytes_cap = int(
+            _as_number(data.get("read_bytes_cap", read_bytes_cap), "read_bytes_cap", config_path)
         )
         prompt = data.get("prompt", {})
         if isinstance(prompt, dict):
@@ -154,7 +172,7 @@ def load_genver_config(config_path: Path | None = None) -> GenVerConfig:
                 )
             )
 
-    return GenVerConfig(
+    config = GenVerConfig(
         max_turns=max_turns,
         auto_compact_token_limit=auto_compact,
         max_tokens_per_call=max_tokens_per_call,
@@ -167,7 +185,32 @@ def load_genver_config(config_path: Path | None = None) -> GenVerConfig:
         max_processes=max_processes,
         output_byte_cap=output_byte_cap,
         sandbox_imports_path=sandbox_imports_path,
+        preserve_turns=preserve_turns,
+        notes_bytes_cap=notes_bytes_cap,
+        read_bytes_cap=read_bytes_cap,
     )
+    _validate_invariants(config, config_path)
+    return config
+
+
+def _validate_invariants(config: GenVerConfig, path: Path) -> None:
+    """Reject out-of-range loop bounds (spec 008 TODO line 1178; integrity boundary).
+
+    These are not tunable per cycle: ``max_turns`` and ``auto_compact_token_limit``
+    are spec-fixed, ``preserve_turns >= 1`` keeps a non-empty tail, and
+    ``notes_bytes_cap <= 65536`` enforces the write_notes ceiling. A config that
+    violates them is a misconfiguration, raised LOUDLY rather than silently used.
+    """
+    if config.max_turns < 1:
+        raise GenVerConfigError(f"genver config {path}: max_turns must be >= 1.")
+    if config.auto_compact_token_limit < 1:
+        raise GenVerConfigError(f"genver config {path}: auto_compact_token_limit must be >= 1.")
+    if config.preserve_turns < 1:
+        raise GenVerConfigError(f"genver config {path}: preserve_turns must be >= 1.")
+    if not 1 <= config.notes_bytes_cap <= 65536:
+        raise GenVerConfigError(
+            f"genver config {path}: notes_bytes_cap must be in [1, 65536]."
+        )
 
 
 def _as_number(value: object, key: str, path: Path) -> float:

@@ -1,4 +1,50 @@
 {
+  "$defs": {
+    "FalsifiableClaim": {
+      "additionalProperties": false,
+      "description": "The machine-checkable assertion the spec-009 validation portfolio tests the\nmeasured ``metric`` against: ``direction`` picks the predicate (``equals`` /\n``at_most`` / ``at_least``) and ``tolerance``/``tolerance_kind`` the band (absolute,\nor relative to ``|claimed_value|``). Consistent \u21d2 the hypothesis SURVIVES;\ncontradicted \u21d2 FALSIFIED \u2014 so a wrong parameterized hypothesis is autonomously killed.",
+      "properties": {
+        "metric": {
+          "title": "Metric",
+          "type": "string"
+        },
+        "claimed_value": {
+          "title": "Claimed Value",
+          "type": "number"
+        },
+        "tolerance": {
+          "title": "Tolerance",
+          "type": "number"
+        },
+        "tolerance_kind": {
+          "enum": [
+            "absolute",
+            "relative"
+          ],
+          "title": "Tolerance Kind",
+          "type": "string"
+        },
+        "direction": {
+          "enum": [
+            "equals",
+            "at_most",
+            "at_least"
+          ],
+          "title": "Direction",
+          "type": "string"
+        }
+      },
+      "required": [
+        "metric",
+        "claimed_value",
+        "tolerance",
+        "tolerance_kind",
+        "direction"
+      ],
+      "title": "FalsifiableClaim",
+      "type": "object"
+    }
+  },
   "additionalProperties": false,
   "description": "A concretized, falsifiable hypothesis specification.",
   "properties": {
@@ -15,6 +61,11 @@
       "pattern": "^[0-9a-f]{64}$",
       "title": "Provenance Hash",
       "type": "string"
+    },
+    "schema_version": {
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
     },
     "parent_hashes": {
       "items": {
@@ -78,6 +129,37 @@
       "default": false,
       "title": "Qualified Track",
       "type": "boolean"
+    },
+    "falsifiable_claim": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FalsifiableClaim"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "control_parameters": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "integer"
+          },
+          {
+            "type": "number"
+          },
+          {
+            "type": "boolean"
+          }
+        ]
+      },
+      "title": "Control Parameters",
+      "type": "object"
     }
   },
   "required": [

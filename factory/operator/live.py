@@ -24,10 +24,12 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import subprocess
+import time
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, timedelta
 from pathlib import Path
@@ -57,7 +59,14 @@ from factory.catalog.api import Catalog, EntryStatus
 from factory.council.cli import load_lineup
 from factory.council.deliberation import Council
 from factory.ledger.api import Ledger, LedgerQuery
-from factory.operator.errors import PathTraversalRejected
+from factory.literature import PaperStore
+from factory.llm_client import DecisionClient, OpenRouterClient, RateLimitedDecisionClient
+from factory.llm_client.limiter import PAID_TIER
+from factory.operator.errors import (
+    AmbiguousHypothesisId,
+    CycleNotFound,
+    PathTraversalRejected,
+)
 from factory.operator.process_registry import (
     RunAlreadyActive,
     build_run_command,
@@ -97,6 +106,11 @@ from factory.state_machine.api import (
     gap_hypothesis_fingerprint,
 )
 from factory.state_machine.gates import LiveGateDeps, build_live_dispatchers
+from factory.state_machine.strategy_feedback import CycleStrategyFeedback
+from factory.state_machine.types import GateContext
+from factory.strategy import StrategyArchive, StrategyArchiveConfig
+from factory.strategy.archive import GeminiFlashGuideLLM
+from factory.writer import Writer, WriterConfig
 
 logger = logging.getLogger("factory.operator.live")
 
@@ -130,15 +144,34 @@ _DEFAULT_COUNCIL_COST_CAP_USD: float = 25.0
 _MAX_CYCLE_LOG_LINES: int = 2000
 
 # Subtree under runs/ that holds mutation side effects produced in mock mode. The "_"
-# prefix keeps it out of the live cycle/control scanners (_iter_cycle_dirs and
-# _latest_control_event both ignore "_"-prefixed entries), so a mock-mode mutation can
-# never appear as real factory state.
+# prefix keeps it out of the live cycle scanner (_iter_cycle_dirs ignores "_"-prefixed
+# entries) and the live readers resolve mock control events through mutation_runs_dir,
+# so a mock-mode mutation can never appear as real factory state.
 _MOCK_WORKSPACE_DIRNAME: str = "_mock"
 
 
 def runs_root() -> Path:
     """Return the configured runs/ workspace root (FACTORY_RUNS_DIR, default runs)."""
     return Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
+
+
+def operator_budget_tracker(*, mock_mode: bool) -> BudgetTracker:
+    """The BudgetTracker rooted at the operator's configured runs/ workspace (SSOT).
+
+    Every operator budget read/mutation AND every per-cycle tracker the operator
+    drives go through here, so the displayed caps/burn, the ``budget set`` mutation,
+    and the spend a running cycle accrues all share ONE state file under the
+    configured ``FACTORY_RUNS_DIR`` (the tracker's own defaults are CWD-relative,
+    which would diverge from the rest of the operator under a non-CWD runs dir). In
+    mock mode the tracker is an in-memory no-op persister, isolated like every other
+    mock mutation.
+    """
+    root = mutation_runs_dir(mock_mode=mock_mode)
+    return BudgetTracker(
+        state_path=root / "_budget" / "state.json",
+        ledger_path=root / "_budget" / "ledger.jsonl",
+        mock_mode=mock_mode,
+    )
 
 
 def _council_lineup_path() -> Path:
@@ -225,6 +258,120 @@ def _council_cost_cap_usd() -> float:
     return cap
 
 
+# A throwaway hypothesis id used ONLY to read the program's *default* per-hypothesis
+# cap out of the BudgetTracker via its public ``remaining()`` (an id never opened has
+# zero spend, so its remaining dollars equal the cap). It is never opened, charged, or
+# persisted; it just probes the tracker's declared per-hypothesis denominator.
+_CAPS_PROBE_HYPOTHESIS_ID: HypothesisId = HypothesisId("__operator_caps_probe__")
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetSnapshot:
+    """The factory's real budget caps (denominators) and spend (numerators).
+
+    Single source of truth for every budget figure the operator surfaces (Mission
+    Control headroom + the Settings budget meters). Read exclusively through the
+    BudgetTracker's PUBLIC surface so the displayed denominators are the real,
+    runtime caps (config defaults AND any ``factory budget set`` mutation, which the
+    tracker persists to its state file) rather than fabricated literals:
+
+    * ``aggregate_used`` is ``breakdown_by_module().total_usd`` (every ledgered
+      dollar); ``day_used`` is the same breakdown windowed to the current UTC day.
+    * Each ``*_cap`` is recovered as ``remaining + used`` from ``remaining()`` (the
+      tracker exposes headroom, not the cap, on its public surface) — so cap minus
+      burn round-trips back to the headroom the tracker itself reports.
+    """
+
+    aggregate_cap_usd: float
+    aggregate_used_usd: float
+    daily_cap_usd: float
+    daily_used_usd: float
+    per_hypothesis_cap_usd: float
+
+
+def _utc_day_window(now: datetime.datetime) -> tuple[datetime.datetime, datetime.datetime]:
+    """The [UTC-midnight, now] window used to attribute today's spend (day tier)."""
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return (midnight, now)
+
+
+# Env override (requests/second) for the process-wide OpenRouter limiter. SSOT-shared
+# with the council's live call path (factory.council.deliberation._RATE_LIMIT_ENV_VAR)
+# so the Settings screen reports the SAME rate the live clients are actually throttled
+# to, not a parallel literal.
+_RATE_LIMIT_RPS_ENV_VAR: str = "COUNCIL_OPENROUTER_RPS"
+
+
+def _process_requests_per_second() -> float:
+    """The real process-wide OpenRouter request rate (requests/second) in force.
+
+    Reads the same ``COUNCIL_OPENROUTER_RPS`` override the live council + genver
+    clients honor, falling back to the limiter's Paid-tier default
+    (``limiter.PAID_TIER`` — the SSOT) when unset/malformed. This is the rate every
+    live LLM caller in the process is actually bounded by.
+    """
+    raw = os.environ.get(_RATE_LIMIT_RPS_ENV_VAR)
+    if raw is None:
+        return PAID_TIER.rps
+    try:
+        rps = float(raw)
+    except ValueError:
+        logger.warning(
+            "Ignoring non-numeric %s=%r; using Paid-tier default %.3f rps",
+            _RATE_LIMIT_RPS_ENV_VAR,
+            raw,
+            PAID_TIER.rps,
+        )
+        return PAID_TIER.rps
+    return rps if rps > 0.0 else PAID_TIER.rps
+
+
+def read_rate_limits() -> dict[str, float]:
+    """Project the system's REAL enforced rate/throughput limits for the Settings UI.
+
+    Two real numbers, no fabricated TPM literal: ``requests_per_minute`` is the
+    process-wide OpenRouter request rate the live clients are throttled to (the
+    limiter SSOT), and ``daily_token_headroom`` is the tokens the factory may still
+    spend today from the BudgetTracker's day tier (``remaining().day.tokens`` —
+    cap minus today's usage). The system enforces no per-minute token cap, so none
+    is invented.
+    """
+    rpm = _process_requests_per_second() * 60.0
+    tracker = operator_budget_tracker(mock_mode=False)
+    daily_token_headroom = float(tracker.remaining(_CAPS_PROBE_HYPOTHESIS_ID).day.tokens)
+    return {
+        "requests_per_minute": round(rpm, 2),
+        "daily_token_headroom": daily_token_headroom,
+    }
+
+
+def read_budget_snapshot() -> BudgetSnapshot:
+    """Project the real BudgetTracker into the caps/burn the operator displays.
+
+    Constructs the program BudgetTracker (it loads ``config/budget.yaml`` plus the
+    persisted state that records prior ``set_cap`` mutations) and reads only its
+    public surface: ``breakdown_by_module`` for aggregate/day spend and
+    ``remaining`` for headroom. Caps are recovered as ``remaining + used`` so the UI
+    renders a real meter over a real denominator (spec §13: never bypass the
+    tracker). The tracker never bills here — no hypothesis is opened or charged.
+    """
+    tracker = operator_budget_tracker(mock_mode=False)
+    now = datetime.datetime.now(UTC)
+
+    aggregate_used = tracker.breakdown_by_module().total_usd
+    daily_used = tracker.breakdown_by_module(window=_utc_day_window(now)).total_usd
+    remaining = tracker.remaining(_CAPS_PROBE_HYPOTHESIS_ID)
+
+    return BudgetSnapshot(
+        aggregate_cap_usd=remaining.aggregate.dollars + aggregate_used,
+        aggregate_used_usd=aggregate_used,
+        daily_cap_usd=remaining.day.dollars + daily_used,
+        daily_used_usd=daily_used,
+        # An unopened hypothesis has zero spend, so its remaining dollars ARE the cap.
+        per_hypothesis_cap_usd=remaining.hypothesis.dollars,
+    )
+
+
 # --------------------------------------------------------------------------
 # Live cycle driver — build the per-cycle collaborators and drive the StateMachine
 # --------------------------------------------------------------------------
@@ -245,6 +392,15 @@ _DEFAULT_ALLOWED_DOMAINS: tuple[str, ...] = ("plasma_physics", "stellarator_opti
 # The C5 program-direction cadence (spec §5.5 default: weekly). The operator ticks
 # the scheduler between cycles; a tick is a no-op until the cadence elapses.
 _C5_CADENCE: timedelta = timedelta(days=7)
+
+# The program-wide spec-016 Strategy Archive identity. One archive (one experiment,
+# one problem) accumulates every live cycle's strategy node + reward/surprise EMAs
+# across runs, so it is durable (its own SQLite store under the runs workspace) and
+# keyed by a single stable (experiment_id, problem_id) pair — NOT per-cycle. The
+# license-db literal that pins the catalog's data dir mirrors the read projections.
+_STRATEGY_EXPERIMENT_ID: int = 1
+_STRATEGY_PROBLEM_ID: str = "stellarator_optimization"
+_CATALOG_LICENSE_DB_PATH: Path = Path("factory/catalog/data")
 
 
 def new_cycle_id(prefix: str = "live-cycle") -> CycleId:
@@ -342,35 +498,96 @@ class DiscoveryBounds:
     promote_top_k: int = 3
 
 
+def _build_live_decision_client() -> DecisionClient:
+    """The ONE live DecisionClient every gate's LLM caller shares (genver + G5 prose).
+
+    A single ``OpenRouterClient`` (reads ``OPENROUTER_API_KEY`` from the env, the same
+    single key the council uses) wrapped in the process-wide
+    ``RateLimitedDecisionClient`` so genver's G2.5 harness build, the G0 literature
+    GapJudge, and the G5 Writer's prose drafting all share ONE token-bucket throttle
+    (one process-wide rate limit, no parallel bucket — SSOT). A missing key surfaces
+    LOUD at first invoke (``OpenRouterAuthError``), never here, so this is safe to
+    construct ahead of the first call. NEVER called in mock mode.
+    """
+    return RateLimitedDecisionClient(OpenRouterClient())
+
+
+def _build_catalog() -> Catalog:
+    """The live ``factory.catalog.Catalog`` over the real on-disk registry (SSOT).
+
+    One construction site for the simulator catalog the live cycle reads: G1.5/G2.5
+    selection (via the Selector) and G2.5/G4 (the picked simulator's computed
+    observable + the cross-simulator equivalence map). ``smoke_runtime_factory`` is
+    left at its default so the manifest's solver is executed through the real
+    adapter seam (``factory.adapter.load(simulator_id).run`` — the production smoke
+    runtime), and ``mock_mode=False`` so it reads the real SQLite registry. A fresh
+    handle is built per call because a SQLite connection is thread-bound and the gate
+    bodies run in the orchestrator's per-gate-timeout worker thread.
+    """
+    runs_dir = runs_root()
+    return Catalog(
+        registry_path=runs_dir / "catalog" / "registry.sqlite",
+        manifest_root=runs_dir / "catalog" / "manifests",
+        license_db_path=_CATALOG_LICENSE_DB_PATH,
+        mock_mode=False,
+    )
+
+
+def _build_live_writer_factory(
+    decision_client: DecisionClient, budget_tracker: BudgetTracker
+) -> Callable[[GateContext], Writer]:
+    """Build the per-cycle G5 ``Writer`` factory the live dispatchers close over.
+
+    Returns a ``WriterFactory`` (GateContext -> Writer) the G5 body calls once the
+    cycle reaches interpretation. The Writer grounds on the SAME ``PaperStore`` the
+    G0 literature body promoted into (``ctx.run_dir / "papers"`` — gates.py
+    ``_run_g0`` writes there), reads internal cross-references from the cycle's
+    Evidence Ledger (``ctx.ledger``), drafts prose with the shared live
+    ``decision_client``, and bills the program ``budget_tracker``. The config is the
+    STRICT production ``WriterConfig`` (``allow_empty_related_work`` stays False), so
+    a live G5 over an empty PaperStore raises ``PaperStoreEmpty`` LOUD rather than
+    emitting a near-empty draft into the human gate — the opposite of the offline
+    fixture writer the dispatcher falls back to only when no factory is injected.
+    """
+
+    def writer_factory(ctx: GateContext) -> Writer:
+        return Writer(
+            paper_store=PaperStore(ctx.run_dir / "papers"),
+            ledger=ctx.ledger,
+            llm=decision_client,
+            config=WriterConfig(),
+            mock_mode=False,
+            budget_tracker=budget_tracker,
+        )
+
+    return writer_factory
+
+
 def _live_gate_deps(
     *,
     lineup_path: Path,
     budget_tracker: BudgetTracker,
     discovery: DiscoveryBounds,
+    decision_client: DecisionClient,
 ) -> LiveGateDeps:
     """Assemble the cross-cycle collaborators the live gate dispatchers close over.
 
-    The W2-B injection contract (state_machine.gates.LiveGateDeps): council + selector
-    factories (built per-cycle against the cycle's session dir / the shared catalog), a
-    shared BudgetTracker + per-session cost cap, the genver client, and the bounded
-    discovery overrides for G0. ``genver_client`` is left None so genver runs against
-    the real DecisionClient it builds internally; in live mode genver NEVER goes mock.
-    Budget CAP breaches inside any dispatcher propagate uncaught and the StateMachine
-    routes them to terminate_intractable.
+    The W2-B injection contract (state_machine.gates.LiveGateDeps), now COMPLETE for a
+    live run: council + selector + catalog factories (the selector and catalog share
+    one ``_build_catalog`` SSOT so G1.5/G2.5/G4 read the real registry), a shared
+    BudgetTracker + per-session cost cap, the bounded discovery overrides for G0, and
+    the ONE shared live ``decision_client`` threaded into genver (G2.5 harness build),
+    the G0 literature GapJudge (``decision_client``), and the G5 Writer
+    (``writer_factory``). All LLM callers therefore share one rate-limited client; in
+    live mode genver NEVER goes mock. Budget CAP breaches inside any dispatcher
+    propagate uncaught and the StateMachine routes them to terminate_intractable.
     """
-    runs_dir = runs_root()
 
     def council_factory(session_dir: Path) -> Council:
         return Council(lineup=load_lineup(lineup_path), session_dir=session_dir, mock_mode=False)
 
     def selector_factory() -> Selector:
-        catalog = Catalog(
-            registry_path=runs_dir / "catalog" / "registry.sqlite",
-            manifest_root=runs_dir / "catalog" / "manifests",
-            license_db_path=Path("factory/catalog/data"),
-            mock_mode=False,
-        )
-        return Selector(catalog=catalog)
+        return Selector(catalog=_build_catalog())
 
     overrides: dict[str, int | float] = {
         "max_depth": discovery.max_depth,
@@ -384,11 +601,48 @@ def _live_gate_deps(
         council_factory=council_factory,
         selector_factory=selector_factory,
         budget_tracker=budget_tracker,
+        catalog_factory=_build_catalog,
         cost_cap_usd=_council_cost_cap_usd(),
-        genver_client=None,
+        genver_client=decision_client,
         genver_mock_mode=False,
+        decision_client=decision_client,
+        writer_factory=_build_live_writer_factory(decision_client, budget_tracker),
         literature_request_overrides=overrides,
     )
+
+
+def _build_strategy_feedback(
+    ledger: Ledger, budget_tracker: BudgetTracker, cycle_id: CycleId
+) -> CycleStrategyFeedback:
+    """Build the live spec-016 ``CycleStrategyFeedback`` the StateMachine drives per cycle.
+
+    Wires a REAL ``StrategyArchive`` over its OWN durable SQLite store
+    (``runs/strategy.db`` — the program's strategy memory across cycles, mirroring the
+    strategy CLI's default) and a real ``GeminiFlashGuideLLM`` (the Bayesian-surprise
+    elicitor, over a bare live ``OpenRouterClient`` so its calls share the same
+    process-wide throttle and bill the program ``budget_tracker``). The returned
+    ``CycleStrategyFeedback`` consults what-to-try-next at G0 and, at the terminal,
+    attributes the cycle's surprise (written onto the terminal ``EvidenceLedgerEntry``
+    via the ``ledger`` surprise sink) + reward. ``attribute_surprise`` REQUIRES a
+    GuideLLM (it raises otherwise), so a live archive is never wired without one.
+    """
+    archive_db = runs_root() / "strategy.db"
+    archive_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(archive_db), check_same_thread=False)
+    guide_llm = GeminiFlashGuideLLM(
+        OpenRouterClient(),
+        cycle_id=str(cycle_id),
+        budget_tracker=budget_tracker,
+        experiment_id=_STRATEGY_EXPERIMENT_ID,
+    )
+    archive = StrategyArchive(
+        config=StrategyArchiveConfig(),
+        conn=conn,
+        guide_llm=guide_llm,
+        experiment_id=_STRATEGY_EXPERIMENT_ID,
+        problem_id=_STRATEGY_PROBLEM_ID,
+    )
+    return CycleStrategyFeedback(archive, ledger)
 
 
 def _build_c5_council_runner(
@@ -433,12 +687,15 @@ def run_live_cycle(
     """Drive ONE real research cycle through the spec-003 StateMachine.
 
     Builds the cycle's seed GapCandidate (from ``seed_query``), per-cycle Ledger +
-    Budget + DomainScope, and the live dispatchers (via build_live_dispatchers over
-    the LiveGateDeps collaborators, with the bounded ``discovery`` knobs forwarded to
-    G0), then calls ``StateMachine.run_cycle(gap)``. The state machine owns G0→G6
-    sequencing, dispatch under per-gate timeouts, artifact persistence, and terminal
-    routing; this only wires the per-cycle inputs and returns the terminal
-    EvidenceLedgerEntry. No gate logic lives here.
+    Budget + DomainScope, the live dispatchers (via build_live_dispatchers over the
+    LiveGateDeps collaborators — council/selector/catalog factories, the ONE shared
+    rate-limited DecisionClient threaded into genver + the G0 GapJudge + the G5
+    Writer, with the bounded ``discovery`` knobs forwarded to G0), and the spec-016
+    ``CycleStrategyFeedback`` (real StrategyArchive + ledger surprise sink), then
+    calls ``StateMachine.run_cycle(gap)``. The state machine owns G0→G6 sequencing,
+    dispatch under per-gate timeouts, artifact persistence, terminal routing, and the
+    per-cycle strategy attribution; this only wires the per-cycle inputs and returns
+    the terminal EvidenceLedgerEntry. No gate logic lives here.
     """
     logger.info("run_live_cycle(seed_query=%r, cycle_id=%s)", seed_query, cycle_id)
     runs_dir = runs_root()
@@ -450,20 +707,32 @@ def run_live_cycle(
     budget = _cycle_budget(hypothesis_id)
     domain_scope = _cycle_domain_scope()
 
-    # One shared BudgetTracker per cycle: it reserves headroom before every LLM call
-    # (W1-B) and is keyed per hypothesis (W1-C #2); its hard CAP errors propagate
-    # uncaught so the StateMachine routes them to terminate_intractable.
-    budget_tracker = BudgetTracker()
+    # One shared BudgetTracker per cycle, rooted at the configured runs/ workspace
+    # (same state file the operator's budget readers/mutations use — one SSOT). It
+    # reserves headroom before every LLM call (W1-B) and is keyed per hypothesis
+    # (W1-C #2); its hard CAP errors propagate uncaught so the StateMachine routes
+    # them to terminate_intractable.
+    budget_tracker = operator_budget_tracker(mock_mode=False)
     ledger = Ledger(db_path=runs_dir / "ledger.db", cycle_id=cycle_id, artifact_root=runs_dir)
+    # One live DecisionClient shared by genver, the G0 literature GapJudge, and the
+    # G5 Writer (SSOT — one process-wide rate limit, built only in the live path).
+    decision_client = _build_live_decision_client()
     dispatchers = build_live_dispatchers(
         _live_gate_deps(
             lineup_path=lineup_path,
             budget_tracker=budget_tracker,
             discovery=discovery if discovery is not None else DiscoveryBounds(),
+            decision_client=decision_client,
         )
     )
     machine = StateMachine(
-        cycle_id, domain_scope, budget, run_dir, ledger, dispatchers=dispatchers
+        cycle_id,
+        domain_scope,
+        budget,
+        run_dir,
+        ledger,
+        dispatchers=dispatchers,
+        strategy_feedback=_build_strategy_feedback(ledger, budget_tracker, cycle_id),
     )
     return machine.run_cycle(gap)
 
@@ -511,7 +780,9 @@ def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
     )
     runner: C5CouncilRunner | None = None
     if not mock_mode:
-        runner = _build_c5_council_runner(_council_lineup_path(), BudgetTracker())
+        runner = _build_c5_council_runner(
+            _council_lineup_path(), operator_budget_tracker(mock_mode=False)
+        )
     return C5Scheduler(
         _C5_CADENCE, ledger, _cycle_domain_scope(), council_runner=runner
     )
@@ -619,11 +890,17 @@ def get_live_mission_control() -> MissionControlResponse:
         for verdict, cycle_id in verdicts[:10]
     ]
 
-    daily_cap_usd = 100.0
+    # Real daily cap + headroom from the BudgetTracker (config + persisted set_cap
+    # mutations), never a literal. "Today's burn" stays the council-session spend the
+    # UI already labels; the cap/remaining are the tracker's real denominator so the
+    # operator sees true headroom on the launch screen.
+    daily_cap_usd = read_budget_snapshot().daily_cap_usd
     remaining_budget_usd = max(0.0, daily_cap_usd - today_cost_usd)
 
-    control = _latest_control_event(runs_dir)
-    if control is not None and control.event_type == "pause":
+    # Pause state is governed by the latest pause/resume event (SSOT shared with the
+    # run loop + the state machine's between-gate poll), NOT merely the latest control
+    # event — an approve/reject after a pause must not silently flip the label.
+    if factory_is_paused(mock_mode=False):
         factory_state: Literal["running", "paused", "human-gated", "idle"] = "paused"
     elif active_cycles:
         factory_state = "running"
@@ -735,11 +1012,14 @@ def get_live_gate_pipeline(cycle_id: str) -> GatePipelineResponse:
 
     if log_file.exists():
         c_id, h_id, cur_gate, elapsed, cost, states = _parse_cycle_log(log_file, cycle_id)
-        # Apply gate statuses derived from logs
+        # Real per-gate wall-clock from the gate_enter -> gate_exit telemetry deltas
+        # (NOT a derived constant): a gate with no exit event yet (still running) has
+        # no measured duration and stays 0.0.
+        durations = _gate_durations(log_file)
         for idx, state in enumerate(states[:len(gates)]):
             gates[idx]["status"] = state
-            if state != "pending":
-                gates[idx]["duration"] = 30.0  # mock/derived average gate duration
+            gate_name = _GATE_ORDER[idx]
+            gates[idx]["duration"] = round(durations.get(gate_name, 0.0), 3)
 
     return GatePipelineResponse(
         stale=False,
@@ -858,6 +1138,44 @@ def get_live_ledger_detail(entry_id: str) -> LedgerDetailResponse:
     return LedgerDetailResponse(stale=False, served_at=datetime.datetime.now(UTC), entry=entry)
 
 
+def inspect_hypothesis(hypothesis_id: str, *, mock_mode: bool) -> list[EvidenceLedgerEntry]:
+    """Resolve a hypothesis id (full or 7-char prefix) to its ledger entries (§5.4).
+
+    Backs ``factory inspect <hypothesis-id>``. A full id matches exactly; a short
+    prefix (the form the UI shows) is resolved against the ledger — exactly one
+    hypothesis matching proceeds, ``AmbiguousHypothesisId`` is raised when ≥2
+    distinct hypotheses share the prefix (the operator must disambiguate), and
+    ``CycleNotFound`` when none match. Returns every ledger entry for the resolved
+    hypothesis (a hypothesis may close more than once across re-litigation).
+    """
+    runs_dir = mutation_runs_dir(mock_mode=mock_mode)
+    # In mock mode the Ledger is an in-memory db (no real file), so a fresh-checkout
+    # `factory --mock-mode inspect` resolves cleanly to an empty ledger (-> CycleNotFound)
+    # instead of failing to open a nonexistent file.
+    ledger = Ledger(db_path=runs_dir / "ledger.db", artifact_root=runs_dir, mock_mode=mock_mode)
+
+    exact = ledger.get_by_id(HypothesisId(hypothesis_id))
+    if exact:
+        return exact
+
+    # Prefix resolution: group all ledger entries by hypothesis id, keep those whose
+    # id starts with the supplied prefix. The candidate SET (distinct hypotheses)
+    # decides ambiguity, not the entry count.
+    by_hypothesis: dict[str, list[EvidenceLedgerEntry]] = defaultdict(list)
+    for entry in ledger.query(LedgerQuery(limit=1000)):
+        by_hypothesis[str(entry.hypothesis_id)].append(entry)
+
+    matches = sorted(h for h in by_hypothesis if h.startswith(hypothesis_id))
+    if len(matches) > 1:
+        raise AmbiguousHypothesisId(
+            f"Hypothesis prefix {hypothesis_id!r} matched {len(matches)} hypotheses: "
+            + ", ".join(matches)
+        )
+    if not matches:
+        raise CycleNotFound(f"No ledger entry for hypothesis {hypothesis_id!r}.")
+    return by_hypothesis[matches[0]]
+
+
 def get_live_report(report_id: str) -> ReportDetailResponse:
     """Screen 8: Live auto-generated research paper report.
 
@@ -920,27 +1238,23 @@ def get_live_settings() -> SettingsResponse:
         for model_id, persona in lineup.persona_assignment.items()
     ]
 
-    # Real spend: aggregate over every council deliberation; daily over today (UTC).
-    runs_dir = Path(os.environ.get("FACTORY_RUNS_DIR", "runs"))
-    today = datetime.datetime.now(UTC).date()
-    aggregate_burn = 0.0
-    daily_burn = 0.0
-    for verdict, _cycle_id in _scan_council_sessions(runs_dir):
-        aggregate_burn += verdict.total_cost_usd
-        if verdict.created_at.date() == today:
-            daily_burn += verdict.total_cost_usd
+    # Real caps AND burn from the BudgetTracker (config + persisted set_cap
+    # mutations) — never literals. The meter denominators and numerators are both the
+    # tracker's own ledgered figures, so the Settings screen shows a real meter over a
+    # real denominator (spec §13: never bypass the tracker).
+    snapshot = read_budget_snapshot()
 
     return SettingsResponse(
         stale=False,
         served_at=datetime.datetime.now(UTC),
         budgets={
-            "aggregate_cap_usd": 500.0,
-            "aggregate_burn_usd": round(aggregate_burn, 6),
-            "daily_cap_usd": 100.0,
-            "daily_burn_usd": round(daily_burn, 6),
-            "per_hypothesis_cap_usd": 100.0,
+            "aggregate_cap_usd": round(snapshot.aggregate_cap_usd, 6),
+            "aggregate_burn_usd": round(snapshot.aggregate_used_usd, 6),
+            "daily_cap_usd": round(snapshot.daily_cap_usd, 6),
+            "daily_burn_usd": round(snapshot.daily_used_usd, 6),
+            "per_hypothesis_cap_usd": round(snapshot.per_hypothesis_cap_usd, 6),
         },
-        rate_limits={"tokens_per_minute": 80000, "requests_per_minute": 200},
+        rate_limits=read_rate_limits(),
         active_lineup=tuple(active_lineup),
     )
 
@@ -981,9 +1295,8 @@ def get_live_telemetry() -> TelemetryResponse:
                         else:
                             gate_fail[gate] += 1
 
-    gate_order = ["G0", "G1", "G1.5", "G2", "G2.5", "G3", "G4", "G5", "G6"]
     seen = set(gate_pass) | set(gate_fail)
-    ordered_gates = [g for g in gate_order if g in seen] + sorted(seen - set(gate_order))
+    ordered_gates = [g for g in _GATE_ORDER if g in seen] + sorted(seen - set(_GATE_ORDER))
     gate_outcomes = tuple(
         GateOutcomeCount(gate=g, passed=gate_pass.get(g, 0), failed=gate_fail.get(g, 0))
         for g in ordered_gates
@@ -1100,6 +1413,75 @@ def check_readiness() -> tuple[ReadinessCheck, ...]:
     )
 
 
+# Directory (under the resolved runs/ root) holding operator-process state: the
+# single-flight run lockfile (process_registry) AND the operator.jsonl audit log.
+# Matches process_registry._OPERATOR_DIRNAME (the shared "_operator" convention); the
+# "_" prefix keeps it out of the cycle scanner.
+_OPERATOR_DIRNAME: str = "_operator"
+_OPERATOR_AUDIT_LOG_NAME: str = "operator.jsonl"
+
+# Field names whose VALUES are redacted in the operator audit log. The audit trail is
+# an integrity record, not a secret store: a token/credential must never be persisted
+# even to an internal log (SOFTWARE_DESIGN integrity-boundary redaction rule).
+_AUDIT_REDACTED_KEYS: frozenset[str] = frozenset(
+    {"token", "signature", "authorization", "api_key", "secret", "password"}
+)
+
+
+def _redact_audit_args(args: dict[str, object]) -> dict[str, object]:
+    """Redact secret-bearing values before they reach the audit log (SSOT redaction)."""
+    return {
+        key: ("***redacted***" if key.lower() in _AUDIT_REDACTED_KEYS else value)
+        for key, value in args.items()
+    }
+
+
+def append_operator_event(
+    *,
+    event: str,
+    actor: str,
+    outcome: Literal["ok", "error"],
+    mock_mode: bool,
+    command: str | None = None,
+    route: str | None = None,
+    args: dict[str, object] | None = None,
+    detail: str | None = None,
+) -> None:
+    """Append one structured record to ``<runs>/_operator/operator.jsonl`` (spec §5.1.7).
+
+    The auditable mutation trail the operator design depends on: every CLI command
+    and every HTTP mutation appends one JSON line here (``event=command`` /
+    ``event=http_request``) recording who did what and whether it succeeded. Secret
+    values are redacted (integrity boundary — a token never lands in the log). In
+    mock mode the log lands in the isolated mock workspace so a mock invocation never
+    writes the real audit trail. Append failures are logged but never crash the
+    command — losing one audit line must not abort the operator action it records.
+    """
+    runs_dir = mutation_runs_dir(mock_mode=mock_mode)
+    log_dir = runs_dir / _OPERATOR_DIRNAME
+    record: dict[str, object] = {
+        "ts": datetime.datetime.now(UTC).isoformat(),
+        "event": event,
+        "actor": actor,
+        "outcome": outcome,
+    }
+    if command is not None:
+        record["command"] = command
+    if route is not None:
+        record["route"] = route
+    if args:
+        record["args"] = _redact_audit_args(args)
+    if detail is not None:
+        record["detail"] = detail
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with open(log_dir / _OPERATOR_AUDIT_LOG_NAME, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+            f.flush()
+    except OSError as exc:
+        logger.warning("Failed to append operator audit event %r: %s", event, exc)
+
+
 def _atomic_write_event(events_dir: Path, event: FactoryControlEvent) -> str:
     """Persist a control event durably and return its opaque id (filename stem).
 
@@ -1162,6 +1544,89 @@ def write_control_event(
         factory_state=state,
         event_id=event_id,
     )
+
+
+# The pause/resume control events (a subset of the FactoryControlEvent enum); approve
+# / reject / abort never flip the run loop's pause state, so the pause reader filters
+# to exactly these two. SSOT for "which events gate execution".
+_PAUSE_RESUME_EVENT_TYPES: frozenset[str] = frozenset({"pause", "resume"})
+
+# How often the multi-cycle loop re-reads the control events while parked on a pause.
+# Infrastructure config (responsiveness vs. filesystem churn); overridable via
+# FACTORY_PAUSE_POLL_SECONDS. The same seam the state machine (W4b) polls between
+# gates, so both honor one operator pause.
+_DEFAULT_PAUSE_POLL_SECONDS: float = 2.0
+
+
+def _latest_pause_resume_event(runs_dir: Path) -> FactoryControlEvent | None:
+    """Return the most recent persisted pause/resume event, ignoring G6 decisions.
+
+    Pause state is governed ONLY by pause/resume events: an approve/reject written
+    after a pause must NOT silently un-pause the loop. Events are timestamp-named
+    (``%Y%m%dT%H%M%S_%f``), so lexicographic order is chronological; this returns the
+    newest event whose type is pause or resume, or None when neither has occurred.
+    """
+    events_dir = runs_dir / "_control" / "events"
+    if not events_dir.is_dir():
+        return None
+    for path in sorted(events_dir.glob("*.json"), reverse=True):
+        try:
+            with open(path, encoding="utf-8") as f:
+                event = FactoryControlEvent.model_validate(json.load(f))
+        except Exception as exc:  # noqa: BLE001 — one torn event must not blind the reader
+            logger.warning("Failed to read control event %s: %s", path, exc)
+            continue
+        if event.event_type in _PAUSE_RESUME_EVENT_TYPES:
+            return event
+    return None
+
+
+def factory_is_paused(*, mock_mode: bool) -> bool:
+    """Whether the operator has paused the factory (latest pause/resume event is pause).
+
+    The SINGLE source of truth for the pause control, shared across the operator's
+    multi-cycle loop, the mission-control label, and (cross-module contract) the
+    state machine's intra-cycle between-gate poll: all three answer "is the factory
+    paused?" by reading the SAME persisted pause/resume events. Returns True iff the
+    most recent pause/resume event is a ``pause`` (a later ``resume`` clears it).
+    """
+    latest = _latest_pause_resume_event(mutation_runs_dir(mock_mode=mock_mode))
+    return latest is not None and latest.event_type == "pause"
+
+
+def _pause_poll_seconds() -> float:
+    """Poll cadence (seconds) while parked on a pause; FACTORY_PAUSE_POLL_SECONDS override."""
+    return _env_float("FACTORY_PAUSE_POLL_SECONDS", _DEFAULT_PAUSE_POLL_SECONDS)
+
+
+def wait_while_paused(
+    *,
+    mock_mode: bool,
+    should_stop: Callable[[], bool] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Block while the factory is paused; return True if it resumed, False if stopped.
+
+    Honors the operator pause as a REAL control (not a cosmetic label): the
+    multi-cycle loop calls this between cycles, so a ``pause`` event halts the loop
+    before the next budget-spending cycle starts and a later ``resume`` lets it
+    proceed. Polls the persisted pause/resume events every ``_pause_poll_seconds``;
+    returns immediately (True) when not paused. ``should_stop`` (e.g. a SIGINT flag)
+    lets a parked loop exit cleanly without waiting for a resume — it returns False
+    so the caller stops rather than runs another cycle. ``sleep`` is injectable so
+    tests drive the wait deterministically without real time.
+    """
+    if not factory_is_paused(mock_mode=mock_mode):
+        return True
+    logger.info("Factory paused by operator control event; halting the multi-cycle loop.")
+    poll = _pause_poll_seconds()
+    while factory_is_paused(mock_mode=mock_mode):
+        if should_stop is not None and should_stop():
+            logger.info("Stop requested while paused; exiting the loop without resuming.")
+            return False
+        sleep(poll)
+    logger.info("Factory resumed by operator control event; continuing the multi-cycle loop.")
+    return True
 
 
 def resolve_cycle_for_report(report_hash: str, *, mock_mode: bool) -> str | None:
@@ -1376,6 +1841,46 @@ _ADVANCING_GATE_OUTCOMES: frozenset[str] = frozenset(
 # index/ manifest files in artifacts/ are excluded from artifact scans.
 _ARTIFACTS_INDEX_FILENAME: str = "INDEX.json"
 
+# Canonical gate sequence (bare ids, spec §3 G0..G6) — the SSOT the cycle-log readers
+# share for ordering and for the gate_enter/gate_exit -> position mapping. A gate's
+# position in this tuple is its column in the pipeline view and its slot in the
+# per-cycle gate_states list.
+_GATE_ORDER: tuple[str, ...] = ("G0", "G1", "G1.5", "G2", "G2.5", "G3", "G4", "G5", "G6")
+_GATE_TO_INDEX: dict[str, int] = {gate: idx for idx, gate in enumerate(_GATE_ORDER)}
+
+
+def _gate_durations(log_file: Path) -> dict[str, float]:
+    """Measure each gate's real wall-clock from its gate_enter -> gate_exit delta.
+
+    Reads the StateMachine's cycle.jsonl (spec §4.3): a gate's duration is the
+    seconds between its ``gate_enter`` and the matching ``gate_exit`` timestamps —
+    real telemetry, not a derived constant. A gate that entered but has not exited
+    (still running, or the run died mid-gate) is omitted, so the caller renders 0.0
+    for it rather than a fabricated number. Unparseable lines are skipped.
+    """
+    entered_at: dict[str, datetime.datetime] = {}
+    durations: dict[str, float] = {}
+    with open(log_file, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            event = rec.get("event", "")
+            payload = rec.get("payload", {})
+            gate = payload.get("gate")
+            if gate not in _GATE_TO_INDEX:
+                continue
+            ts = _parse_iso_ts(rec.get("ts"))
+            if event == "factory.state_machine.gate_enter":
+                entered_at[gate] = ts
+            elif event == "factory.state_machine.gate_exit" and gate in entered_at:
+                durations[gate] = max(0.0, (ts - entered_at[gate]).total_seconds())
+    return durations
+
 
 def _cycle_artifact_paths(art_dir: Path) -> Iterator[Path]:
     """Yield each content-addressed artifact file under a cycle's artifacts/ dir.
@@ -1455,12 +1960,10 @@ def _parse_cycle_log(
     cur_gate = None
     elapsed = 0.0
     cost = 0.0
-    gate_states = ["pending"] * 9
+    gate_states = ["pending"] * len(_GATE_ORDER)
 
-    # Index values mapping
-    gate_to_index = {
-        "G0": 0, "G1": 1, "G1.5": 2, "G2": 3, "G2.5": 4, "G3": 5, "G4": 6, "G5": 7, "G6": 8
-    }
+    # Bare-gate-id -> pipeline position (the shared SSOT, _GATE_TO_INDEX).
+    gate_to_index = _GATE_TO_INDEX
 
     start_ts = None
     latest_ts = None
@@ -1664,22 +2167,6 @@ def _scan_council_sessions(runs_dir: Path) -> list[tuple[CouncilVerdict, str]]:
                 out.append((verdict, cycle_dir.name))
     out.sort(key=lambda pair: pair[0].created_at, reverse=True)
     return out
-
-
-def _latest_control_event(runs_dir: Path) -> FactoryControlEvent | None:
-    """Return the most recent persisted FactoryControlEvent, or None."""
-    events_dir = runs_dir / "_control" / "events"
-    if not events_dir.is_dir():
-        return None
-    files = sorted(events_dir.glob("*.json"))
-    if not files:
-        return None
-    try:
-        with open(files[-1], encoding="utf-8") as f:
-            return FactoryControlEvent.model_validate(json.load(f))
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to read control event %s: %s", files[-1], exc)
-        return None
 
 
 def _git_identity() -> tuple[str, str, str]:

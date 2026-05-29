@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from factory.genver.canonicalize import (
+    candidate_sha256,
+    canonicalize_candidate,
+    sanitize_candidate,
+)
 from factory.genver.compaction import (
     AUTO_COMPACT_TOKEN_LIMIT,
     CompactedContext,
@@ -12,24 +17,27 @@ from factory.genver.compaction import (
     should_auto_compact,
 )
 from factory.genver.errors import (
+    CandidateValidationError,
+    CompactionFailed,
     GenVerConfigError,
     GenVerError,
+    RollbackFailed,
     SandboxLaunchError,
     SandboxPolicyViolation,
+    StagingPromoteRaced,
+    ToolError,
 )
 from factory.genver.promote import (
-    PromotionCandidate,
     PromotionResult,
-    StageResult,
-    ValidationStage,
-    promote_candidate,
-    validate_candidate,
+    promote_atomic,
+    wipe_staging,
 )
 from factory.genver.result import (
     GeneratedFile,
     GenVerOutcome,
     GenVerResult,
     StageOutcome,
+    derive_progress_kind,
 )
 from factory.genver.runner import run
 from factory.genver.tools import (
@@ -76,7 +84,9 @@ def describe_contract() -> ModuleContract:
 
 __all__ = [
     "AUTO_COMPACT_TOKEN_LIMIT",
+    "CandidateValidationError",
     "CompactedContext",
+    "CompactionFailed",
     "ContextBudget",
     "ContextMessage",
     "GenVerAgent",
@@ -89,13 +99,14 @@ __all__ = [
     "GeneratedFile",
     "MAX_TURNS",
     "MODULE_CONTRACT",
-    "PromotionCandidate",
     "PromotionResult",
+    "RollbackFailed",
     "SandboxLaunchError",
     "SandboxPolicyViolation",
     "StageOutcome",
-    "StageResult",
+    "StagingPromoteRaced",
     "ToolCall",
+    "ToolError",
     "ToolSpec",
     "ToolValidation",
     "TurnLoopResult",
@@ -104,18 +115,21 @@ __all__ = [
     "TurnRecord",
     "TurnRequest",
     "TurnStatus",
-    "ValidationStage",
+    "candidate_sha256",
+    "canonicalize_candidate",
     "compact_messages",
     "context_budget",
+    "derive_progress_kind",
     "describe_contract",
-    "promote_candidate",
+    "promote_atomic",
     "react_tool_surface",
     "run",
     "run_turn_loop",
+    "sanitize_candidate",
     "should_auto_compact",
-    "validate_candidate",
     "validate_python_ast",
     "validate_python_safety",
     "validate_sql",
     "validate_tool_call",
+    "wipe_staging",
 ]

@@ -10,6 +10,34 @@ The Catalog is the substrate boundary of the factory (`SPEC.md` §5). Every shor
 
 ## 1. Prerequisites
 
+### 1.0 Phase A selected domains and the shipped v1 catalog (PRD-004 §10 rationale)
+
+The Phase A v1 catalog ships **6 real simulators across 3 domains** under
+`factory/catalog/manifests/`, each pair computing ONE shared observable against an
+analytic/published reference, so the G4 cross-simulator check (spec 009) has a
+real `EquivalencePair` to exercise per domain. All six are pure **numpy/scipy**
+(BSD-3-Clause, OSI-approved) and run **in-process** (`execution_mode="in_process"`):
+Docker is absent on the build host, so the OCI `container` backend degrades to
+`pending` while the `container_recipe` is kept intact for Phase B. **Why these
+three domains:** each admits two *genuinely independent* methods (different
+discretization and failure modes) that share a closed-form reference — the cheapest
+way to make cross-simulator validation real without a heavyweight external solver.
+
+| domain | simulator_id (a / b) | shared observable | analytic reference (smoke tol) |
+| :-- | :-- | :-- | :-- |
+| `quantum-1d` | `quantum1d-schrodinger-fd` / `quantum1d-schrodinger-numerov` | `ground_state_energy` | harmonic E0=1/2 (FD, rel 1e-4); infinite-well E1=pi^2/2 (Numerov, rel 1e-6) |
+| `classical-dynamics` | `classical-orbit-rk` / `classical-orbit-symplectic` | `orbital_energy_drift` | Kepler circular drift->0 (RK, abs 1e-8); bounded (Verlet, abs 1e-6) |
+| `plasma-fieldline` | `fieldline-biotsavart` / `fieldline-quadrature` | `rotational_transform` | screw-pinch iota=(R0/r)(B_theta/B_phi)=0.3 (rel 1e-6 / 1e-8) |
+
+Each domain's two solvers are cross-linked by a bidirectional `EquivalencePair`
+(tolerance = the looser of the two smoke tolerances; the `notes` field records the
+historical agreement measured on the build host). DESC was evaluated and **rejected
+for Phase A** (not importable; needs JAX + a build chain absent here) — it is a
+documented Phase-B `container` manifest. The smoke test for every entry runs the
+declared solver through the adapter execution seam
+(`factory.adapter.load(simulator_id).run(...)`) and compares the produced observable
+to the reference within `smoke/tolerance.yaml`; there is no canned pass/fail.
+
 ### 1.1 Decide what you are onboarding
 
 Before opening any file, write down the answers to these questions:

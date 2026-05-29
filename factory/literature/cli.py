@@ -10,7 +10,9 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from factory.artifacts.api import GapCandidate
 from factory.literature.client import InMemoryOpenAlexClient, OpenAlexClient, OpenAlexWork
+from factory.literature.fixture_data import load_fixture_works
 from factory.literature.graph_store import OpenAlexGraphStore
 from factory.literature.miner import (
     TraversalPolicy,
@@ -83,7 +85,8 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
         works = asyncio.run(
             traverse_openalex(_ids(args.seed_ids), client, _policy(args), graph_store)
         )
-        print(_json({"work_ids": [work.work_id for work in rank_works(works)]}))
+        ranked = rank_works(works, seed_query=getattr(args, "seed_query", ""))
+        print(_json({"work_ids": [work.work_id for work in ranked]}))
     elif args.command == "promote":
         paper_store = _paper_store(args, graph_store, client)
         entries = paper_store.promote(_ids(args.work_ids), fetch_pdf=args.fetch_pdf)
@@ -102,19 +105,24 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
                 graph_store,
             )
         )
+        # Rank (multi-factor + MMR) then promote only the top-k; gap mining receives
+        # the PROMOTED subset and its PaperStore-extracted evidence, so source_papers
+        # are promoted-only (spec §4.4) — the same contract the state machine uses.
+        ranked = rank_works(works, seed_query=args.seed_query)
+        promoted_works = ranked[: args.promote_top_k]
         paper_store = _paper_store(args, graph_store, client)
-        promoted_works = works[: args.promote_top_k]
         promoted = paper_store.promote(
             tuple(work.work_id for work in promoted_works),
             fetch_pdf=False,
         )
-        gaps = mine_gap_candidates(promoted_works, seed_query=args.seed_query)
+        promoted_ids = tuple(entry.work_id for entry in promoted)
+        gaps = _mine_gaps(promoted_works, paper_store, promoted_ids, args.seed_query)
         print(
             _json(
                 {
-                    "promoted": [entry.work_id for entry in promoted],
+                    "promoted": list(promoted_ids),
                     "gap_types": [gap.gap_type.value for gap in gaps],
-                    "source_papers": [work.work_id for work in promoted_works],
+                    "source_papers": _unique_sources(gaps),
                 }
             )
         )
@@ -174,42 +182,31 @@ def _json(payload: object) -> str:
     return json.dumps(payload, sort_keys=True)
 
 
+def _mine_gaps(
+    promoted_works: tuple[OpenAlexWork, ...],
+    paper_store: PaperStore,
+    promoted_ids: tuple[str, ...],
+    seed_query: str,
+) -> tuple[GapCandidate, ...]:
+    """Mine gaps over the promoted set + its evidence; empty on a null run."""
+    if not promoted_works:
+        return ()
+    evidence = paper_store.evidence_map(promoted_ids)
+    return mine_gap_candidates(promoted_works, seed_query=seed_query, evidence_by_id=evidence)
+
+
+def _unique_sources(gaps: tuple[GapCandidate, ...]) -> list[str]:
+    """Union of every gap's source_papers, order-stable (promoted Work IDs)."""
+    sources: dict[str, None] = {}
+    for gap in gaps:
+        for work_id in gap.source_papers:
+            sources[work_id] = None
+    return list(sources)
+
+
 def _mock_works() -> dict[str, OpenAlexWork]:
-    return {
-        "W-MOCK-ROOT": OpenAlexWork(
-            work_id="W-MOCK-ROOT",
-            title="Quasi Isodynamic Stellarator Coil Simplicity",
-            abstract="quasi isodynamic stellarator coil simplicity",
-            referenced_work_ids=("W-MOCK-BACKWARD",),
-            related_work_ids=("W-MOCK-RELATED",),
-            is_open_access=True,
-            doi="10.0000/root",
-            citation_count=20,
-            publication_year=2026,
-        ),
-        "W-MOCK-BACKWARD": OpenAlexWork(
-            work_id="W-MOCK-BACKWARD",
-            title="Earlier Stellarator Optimization",
-            abstract="stellarator optimization method",
-            referenced_work_ids=(),
-            related_work_ids=(),
-            is_open_access=True,
-            doi="10.0000/backward",
-            citation_count=50,
-            publication_year=2024,
-        ),
-        "W-MOCK-RELATED": OpenAlexWork(
-            work_id="W-MOCK-RELATED",
-            title="Related Coil Design",
-            abstract="related coil design",
-            referenced_work_ids=("W-MOCK-ROOT",),
-            related_work_ids=(),
-            is_open_access=True,
-            doi="10.0000/related",
-            citation_count=5,
-            publication_year=2025,
-        ),
-    }
+    """The deterministic fixture graph (spec §10) used by --mock-mode."""
+    return load_fixture_works()
 
 
 if __name__ == "__main__":

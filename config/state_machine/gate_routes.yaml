@@ -38,11 +38,15 @@ G3:
   fail: terminate_falsified
 G4:
   pass: G5
-  fail: terminate_falsified
+  fail: G5                         # FALSIFIED: G5's Writer produces the internally-published
+                                   # Negative-Result RunReport (principle 7); G5 then routes
+                                   # the falsified cycle to terminate_falsified. NEVER bypass
+                                   # the Writer — a negative result is a first-class report.
   inconclusive: terminate_inconclusive
 G5:
-  pass: G6
-  fail: terminate_inconclusive     # C4 peer review rejected
+  pass: G6                         # validation passed AND C4 approved -> human gate
+  fail: terminate_falsified        # validation FALSIFIED (G4 fail) -> internally published
+  inconclusive: terminate_inconclusive  # validation passed but C4 rejected, or inconclusive
 G6:
   pass: terminate_published_external
   fail: terminate_published_internal_only

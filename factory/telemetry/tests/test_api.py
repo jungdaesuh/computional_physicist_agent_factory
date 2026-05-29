@@ -40,7 +40,7 @@ def test_event_registry_build() -> None:
     assert registry.contains("factory.ledger.entry_inserted")
     assert registry.contains("factory.budget.cap_exhausted")
     assert registry.contains("factory.state_machine.cycle_complete")
-    assert registry.contains("factory.surrogate.ood_escalation")
+    assert registry.contains("factory.surrogate.escalation")
 
     # Assert that namespaces events_for returns the registered subset
     genver_events = registry.events_for("factory.genver")

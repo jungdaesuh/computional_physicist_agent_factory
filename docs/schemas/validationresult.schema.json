@@ -1,8 +1,24 @@
 {
   "$defs": {
+    "CheckId": {
+      "description": "The nine deterministic G4 portfolio checks (spec 009 \u00a75.1-\u00a75.9).",
+      "enum": [
+        "conservation",
+        "convergence",
+        "refinement",
+        "cfl",
+        "symmetry_holdout",
+        "limiting_case",
+        "statistical",
+        "cross_simulator",
+        "provenance"
+      ],
+      "title": "CheckId",
+      "type": "string"
+    },
     "CheckOutcome": {
       "additionalProperties": false,
-      "description": "The result of a single physical invariance or numerical check.",
+      "description": "The result of a single physical invariance or numerical check.\n\nSSOT shape for the spec-009 portfolio. The original thin fields\n(check_name/passed/residual/tolerance/skipped/rationale) are retained; the\nrich fields below (check_id/outcome/tolerance_kind/observed/expected/\nthreshold/details/confidence_interval/provenance/duration/error) are additive\nwith defaults so the portfolio populates per-check diagnostics without\nbreaking existing producers.",
       "properties": {
         "check_name": {
           "title": "Check Name",
@@ -48,6 +64,194 @@
             }
           ],
           "title": "Rationale"
+        },
+        "check_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "outcome": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CheckResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "skipped_reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Skipped Reason"
+        },
+        "tolerance_kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "absolute",
+                "relative",
+                "mixed"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tolerance Kind"
+        },
+        "tolerance_relative": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tolerance Relative"
+        },
+        "tolerance_absolute": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tolerance Absolute"
+        },
+        "observed": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Observed"
+        },
+        "expected": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected"
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Threshold"
+        },
+        "confidence_interval": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "number"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence Interval"
+        },
+        "details": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              }
+            ]
+          },
+          "title": "Details",
+          "type": "object"
+        },
+        "provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProvenanceBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "duration_seconds": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duration Seconds"
+        },
+        "error_class": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Class"
         }
       },
       "required": [
@@ -59,6 +263,120 @@
         "rationale"
       ],
       "title": "CheckOutcome",
+      "type": "object"
+    },
+    "CheckResult": {
+      "description": "Tri-state outcome of a single G4 check (skipped is carried separately).",
+      "enum": [
+        "pass",
+        "fail",
+        "inconclusive"
+      ],
+      "title": "CheckResult",
+      "type": "string"
+    },
+    "CrossSimComparison": {
+      "additionalProperties": false,
+      "description": "Rich cross-simulator comparison populated by the spec-009 portfolio.\n\nCarries the secondary re-run regardless of availability (secondary_* are None\nwhen no secondary exists), so spec 003's `inconclusive` mapping can read\nwhether a secondary was actually used. Additive companion to the original\nCrossSimulatorComparison.",
+      "properties": {
+        "primary_simulator_id": {
+          "title": "Primary Simulator Id",
+          "type": "string"
+        },
+        "secondary_simulator_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Secondary Simulator Id"
+        },
+        "primary_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Primary Value"
+        },
+        "secondary_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Secondary Value"
+        },
+        "tolerance": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Tolerance"
+        },
+        "tolerance_kind": {
+          "anyOf": [
+            {
+              "enum": [
+                "absolute",
+                "relative",
+                "mixed"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Tolerance Kind"
+        },
+        "agreement": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Agreement"
+        },
+        "equivalence_map_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Equivalence Map Version"
+        }
+      },
+      "required": [
+        "primary_simulator_id",
+        "secondary_simulator_id",
+        "primary_value",
+        "secondary_value",
+        "tolerance",
+        "tolerance_kind",
+        "agreement",
+        "equivalence_map_version"
+      ],
+      "title": "CrossSimComparison",
       "type": "object"
     },
     "CrossSimulatorComparison": {
@@ -105,10 +423,93 @@
       ],
       "title": "CrossSimulatorComparison",
       "type": "object"
+    },
+    "ProvenanceBlock": {
+      "additionalProperties": false,
+      "description": "Records the exact reproducible lineage of code, simulator, and inputs.",
+      "properties": {
+        "code_hash": {
+          "title": "Code Hash",
+          "type": "string"
+        },
+        "env_hash": {
+          "title": "Env Hash",
+          "type": "string"
+        },
+        "input_hash": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Input Hash",
+          "type": "string"
+        },
+        "seed": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Seed"
+        },
+        "simulator_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Simulator Id"
+        },
+        "simulator_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Simulator Version"
+        },
+        "container_sha": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Container Sha"
+        }
+      },
+      "required": [
+        "code_hash",
+        "env_hash",
+        "input_hash",
+        "seed",
+        "simulator_id",
+        "simulator_version",
+        "container_sha"
+      ],
+      "title": "ProvenanceBlock",
+      "type": "object"
+    },
+    "ValidationVerdict": {
+      "description": "Binary portfolio verdict; the state machine adds `inconclusive` at G4.",
+      "enum": [
+        "pass",
+        "fail"
+      ],
+      "title": "ValidationVerdict",
+      "type": "string"
     }
   },
   "additionalProperties": false,
-  "description": "Full suite verification result (G4).",
+  "description": "Full suite verification result (G4).\n\nSSOT shape for the spec-009 portfolio. The original thin fields are retained\nfor backward compatibility; the rich fields below carry the per-check\n`CheckOutcome` detail, the binary `verdict`, the pre-registered metric +\nits CI (the cherry-pick firewall surface), the rich cross-sim comparison,\nthe mirrored provenance block, and the config/inputs hashes the portfolio\nrecords. All rich fields are additive with defaults so existing producers\nand fixtures stay valid; downstream waves populate them.",
   "properties": {
     "artifact_type": {
       "title": "Artifact Type",
@@ -123,6 +524,11 @@
       "pattern": "^[0-9a-f]{64}$",
       "title": "Provenance Hash",
       "type": "string"
+    },
+    "schema_version": {
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
     },
     "parent_hashes": {
       "items": {
@@ -192,6 +598,177 @@
       },
       "title": "Input Hashes Used",
       "type": "array"
+    },
+    "hypothesis_hash": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Hypothesis Hash"
+    },
+    "candidate_hash": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Candidate Hash"
+    },
+    "cycle_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cycle Id"
+    },
+    "verdict": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ValidationVerdict"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "pre_registered_metric_name": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Pre Registered Metric Name"
+    },
+    "pre_registered_metric_value": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Pre Registered Metric Value"
+    },
+    "pre_registered_metric_uncertainty": {
+      "anyOf": [
+        {
+          "maxItems": 2,
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Pre Registered Metric Uncertainty"
+    },
+    "ci_method": {
+      "anyOf": [
+        {
+          "enum": [
+            "bootstrap",
+            "t_interval"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ci Method"
+    },
+    "cross_sim_comparison": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CrossSimComparison"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "provenance": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProvenanceBlock"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "portfolio_config_hash": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Portfolio Config Hash"
+    },
+    "inputs_hash": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Inputs Hash"
+    },
+    "duration_seconds": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Duration Seconds"
     }
   },
   "required": [

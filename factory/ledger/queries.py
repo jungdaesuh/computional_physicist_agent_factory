@@ -16,6 +16,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import factory.ledger.triggers as triggers
+
 if TYPE_CHECKING:
     import sqlite3
 
@@ -117,32 +119,26 @@ def run_top_high_surprise_with_dependents(conn: sqlite3.Connection, k: int) -> l
 
 
 # A trigger check answers "is this re-litigation condition currently met?" given the
-# entry under evaluation. Phase-A checks have no live external signal yet, so each
-# returns False (condition not met); the registry exists so unknown check_fn values
-# are rejected rather than imported from data.
+# entry under evaluation. The implementations live in `factory.ledger.triggers` and
+# read live signals (catalog manifest version/container sha, surrogate training
+# timestamp, domain scope) from on-disk records; the registry exists so unknown
+# check_fn values are rejected rather than imported from data (code-from-data boundary).
 TriggerCheck = Callable[[str, str, Path], bool]
 
 
-def _phase_a_not_yet_met(_entry_hash: str, _cycle_id: str, _artifact_root: Path) -> bool:
-    """Phase-A trigger check: the external signal is not wired, so never satisfied.
-
-    Args are positional per the TriggerCheck contract; unused until the live
-    external signals (simulator version, container sha, etc.) are wired.
-    """
-    return False
-
-
 # Fixed, audited registry of permissible relitigation check functions. Keyed by the
-# exact check_fn string stored on the ledger row. This is the ONLY resolution path —
-# there is no dynamic import (code-from-data) fallback.
+# exact check_fn string stored on the ledger row, mapped to the real implementation in
+# `factory.ledger.triggers`. This is the ONLY resolution path — there is no dynamic
+# import (code-from-data) fallback; the dotted string is the *name* of an allowed
+# check, never a path the resolver imports.
 _TRIGGER_CHECKS: dict[str, TriggerCheck] = {
-    "factory.ledger.triggers.simulator_version_changed": _phase_a_not_yet_met,
-    "factory.ledger.triggers.container_sha_changed": _phase_a_not_yet_met,
-    "factory.ledger.triggers.surrogate_retrained_after": _phase_a_not_yet_met,
-    "factory.ledger.triggers.domain_scope_expanded": _phase_a_not_yet_met,
+    "factory.ledger.triggers.simulator_version_changed": triggers.simulator_version_changed,
+    "factory.ledger.triggers.container_sha_changed": triggers.container_sha_changed,
+    "factory.ledger.triggers.surrogate_retrained_after": triggers.surrogate_retrained_after,
+    "factory.ledger.triggers.domain_scope_expanded": triggers.domain_scope_expanded,
     # Parked-for-lack-of-tooling re-entry: a catalog simulator was added that
     # supports the parked hypothesis (emitted by the state-machine terminal mapping).
-    "factory.ledger.triggers.catalog_simulator_added": _phase_a_not_yet_met,
+    "factory.ledger.triggers.catalog_simulator_added": triggers.catalog_simulator_added,
 }
 
 

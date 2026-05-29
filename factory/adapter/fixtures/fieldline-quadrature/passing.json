@@ -1,0 +1,36 @@
+{
+  "container_sha": "sha256:84e48a6be4a51c3bcaa2ce88b30c7c4c284f82d296cdc96b4e28d9c6f235bd76",
+  "cost_usd": 0.0,
+  "diagnostics": {
+    "conservation_diagnostics": {
+      "div_B": 6.852157730108388e-11
+    },
+    "div_B": 6.852157730108388e-11,
+    "div_B_reference": 0.30000000000000004,
+    "limiting_case_observable": 2.810e-09,
+    "refinement_grid_values": {
+      "0.00390625": 0.28098669136368737,
+      "0.015625": 0.2809853397900207,
+      "0.0625": 0.2674160924675431
+    },
+    "solver_iteration_cap": 2048,
+    "solver_iterations_used": 2048,
+    "symmetry_holdout_observable": 0.28098669136368737
+  },
+  "fidelity_tier": "oracle",
+  "observables": {
+    "rotational_transform": 0.28098669136368737,
+    "rotational_transform_reference": 0.30000000000000004
+  },
+  "parent_experiment_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "residuals": {
+    "solver_residual_norm": 0.01357059889614426
+  },
+  "sandbox_paths": {
+    "raw_solver_output": "adapter_outputs/7/raw_solver_output.json",
+    "run_artifacts": "adapter_outputs/7/run_artifacts.json"
+  },
+  "seed": 7,
+  "simulator_version": "numpy==2.4.6,scipy==1.17.1",
+  "wall_clock_seconds": 0.0003343330172356218
+}

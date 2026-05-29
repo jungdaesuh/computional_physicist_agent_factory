@@ -19,6 +19,7 @@ import {
   Cpu,
   Database,
   BookOpen,
+  ShieldCheck,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -34,6 +35,7 @@ import { Settings } from './views/Settings';
 import { CatalogBrowser } from './views/CatalogBrowser';
 import { EvidenceLedger } from './views/EvidenceLedger';
 import { CycleDetail } from './views/CycleDetail';
+import { ApprovalQueue } from './views/ApprovalQueue';
 
 /**
  * Route wrapper for DeliberationView to extract sessionId parameter.
@@ -128,6 +130,7 @@ export default function App(): React.JSX.Element {
     { path: '/', label: 'Mission Control', icon: LayoutDashboard },
     { path: '/catalog', label: 'Catalog Browser', icon: Database },
     { path: '/ledger', label: 'Evidence Ledger', icon: BookOpen },
+    { path: '/approvals', label: 'Approval Queue', icon: ShieldCheck },
     { path: '/settings', label: 'Settings', icon: SettingsIcon },
   ];
 
@@ -330,6 +333,7 @@ export default function App(): React.JSX.Element {
           <Route path="/" element={<MissionControl />} />
           <Route path="/catalog" element={<CatalogBrowser />} />
           <Route path="/ledger" element={<EvidenceLedger />} />
+          <Route path="/approvals" element={<ApprovalQueue />} />
           <Route path="/deliberation" element={<DeliberationRouteWrapper />} />
           <Route path="/deliberation/:sessionId" element={<DeliberationRouteWrapper />} />
           <Route path="/report" element={<ReportRouteWrapper />} />

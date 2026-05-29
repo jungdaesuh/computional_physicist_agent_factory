@@ -37,8 +37,11 @@ export interface SettingsData {
     per_hypothesis_cap_usd: number;
   };
   rate_limits: {
-    tokens_per_minute: number;
+    // Real, enforced limits projected from the backend: the process-wide OpenRouter
+    // request rate (limiter SSOT) and the remaining daily token headroom from the
+    // BudgetTracker day tier. The system enforces no per-minute token cap.
     requests_per_minute: number;
+    daily_token_headroom: number;
   };
   active_lineup: ModelConfig[];
 }
@@ -240,15 +243,15 @@ export const Settings: React.FC = () => {
           </h3>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
             <div>
-              <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, display: 'block', textTransform: 'uppercase' }}>Tokens per minute</span>
-              <span style={{ fontFamily: THEME.fonts.mono, fontSize: '18px', fontWeight: 600 }}>
-                {data.rate_limits.tokens_per_minute.toLocaleString()} TPM
-              </span>
-            </div>
-            <div>
               <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, display: 'block', textTransform: 'uppercase' }}>Requests per minute</span>
               <span style={{ fontFamily: THEME.fonts.mono, fontSize: '18px', fontWeight: 600 }}>
                 {data.rate_limits.requests_per_minute.toLocaleString()} RPM
+              </span>
+            </div>
+            <div>
+              <span style={{ fontSize: '11px', color: THEME.colors.textTertiary, display: 'block', textTransform: 'uppercase' }}>Daily token headroom</span>
+              <span style={{ fontFamily: THEME.fonts.mono, fontSize: '18px', fontWeight: 600 }}>
+                {Math.round(data.rate_limits.daily_token_headroom).toLocaleString()} tokens
               </span>
             </div>
           </div>

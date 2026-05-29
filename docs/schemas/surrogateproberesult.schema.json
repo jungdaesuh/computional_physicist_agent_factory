@@ -47,7 +47,7 @@
     }
   },
   "additionalProperties": false,
-  "description": "Result of running a candidate against a cheap surrogate model (G3).",
+  "description": "Result of running a candidate against a cheap surrogate model (G3).\n\n`baseline_value`, `confidence_too_low`, and `training_set_hash` are additive\n(spec 010 \u00a73.1/\u00a75.7): `pass_vs_baseline` is only meaningful relative to the\nbaseline the candidate was compared against, `confidence_too_low` carries the\n`sigma > confidence_floor` escalation flag, and `training_set_hash` fingerprints\nthe surrogate's training rows. `training_set_hash` is a ContentDigest, NOT a\nprovenance edge: the training set is not persisted as a typed artifact under the\ncycle, so verify-chain identifies it as content but does not walk it. Defaults\npreserve backward compatibility.",
   "properties": {
     "artifact_type": {
       "title": "Artifact Type",
@@ -62,6 +62,11 @@
       "pattern": "^[0-9a-f]{64}$",
       "title": "Provenance Hash",
       "type": "string"
+    },
+    "schema_version": {
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
     },
     "parent_hashes": {
       "items": {
@@ -111,6 +116,36 @@
     "feature_vector_hash": {
       "title": "Feature Vector Hash",
       "type": "string"
+    },
+    "baseline_value": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Baseline Value"
+    },
+    "confidence_too_low": {
+      "default": false,
+      "title": "Confidence Too Low",
+      "type": "boolean"
+    },
+    "training_set_hash": {
+      "anyOf": [
+        {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Training Set Hash"
     }
   },
   "required": [

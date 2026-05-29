@@ -69,10 +69,12 @@ scenarios:
   # Each scenario passes every gate up to the named gate, then fails there, so the
   # (gate, fail) route is exercised in isolation against the real route table. Only
   # the gates up to and including the failing gate are scripted — the cycle
-  # terminates at the fail, so downstream gates are never dispatched. Together with
-  # `published_external` (every pass route), `qualified_track` (G2 qualified),
-  # `ood_escalation` (G3 ood_escalation), and `inconclusive` (G4 inconclusive),
-  # these cover all 21 (gate, outcome) pairs in gate_routes.yaml.
+  # terminates at the fail, so downstream gates are never dispatched (EXCEPT a G4 fail,
+  # which now routes through G5 — the Negative-Result Writer gate — before the falsified
+  # terminal). Together with `published_external` (every pass route), `qualified_track`
+  # (G2 qualified), `ood_escalation` (G3 ood_escalation), `inconclusive` (G4
+  # inconclusive), and `reject_at_g5` (G5 inconclusive), these cover all 22 (gate,
+  # outcome) pairs in gate_routes.yaml.
   # ----------------------------------------------------------------------
 
   # G0 fail -> terminate_parked_for_scope_expansion.
@@ -114,7 +116,10 @@ scenarios:
     G2.5: {outcome: pass}
     G3: {outcome: fail, notes: "mock G3 surrogate falsified"}
 
-  # G4 fail -> terminate_falsified.
+  # G4 fail -> G5 -> terminate_falsified: a FALSIFIED validation runs the G5 Writer
+  # (the internally-published Negative-Result RunReport, principle 7) and G5 then routes
+  # the falsified cycle to terminate_falsified. The live G5 derives `fail` from the
+  # falsified EvidenceResult; the mock scripts that outcome directly.
   fail_at_g4:
     G0: {outcome: pass}
     G1: {outcome: pass}
@@ -123,9 +128,13 @@ scenarios:
     G2.5: {outcome: pass}
     G3: {outcome: pass}
     G4: {outcome: fail, notes: "mock G4 validation falsified"}
+    G5: {outcome: fail, notes: "mock G5 writes the negative-result report; falsified"}
 
-  # G5 fail -> terminate_inconclusive (C4 peer review rejected).
-  fail_at_g5:
+  # G5 inconclusive -> terminate_inconclusive: the validation PASSED at G4 but C4 peer
+  # review rejected it (or the validation was non-decisive). The live G5 emits
+  # INCONCLUSIVE for a rejected-pass (NOT fail, which is reserved for a falsification);
+  # the mock scripts that outcome. The Writer still produces a report on this path.
+  reject_at_g5:
     G0: {outcome: pass}
     G1: {outcome: pass}
     G1.5: {outcome: pass}
@@ -133,7 +142,7 @@ scenarios:
     G2.5: {outcome: pass}
     G3: {outcome: pass}
     G4: {outcome: pass}
-    G5: {outcome: fail, notes: "mock G5 peer review reject"}
+    G5: {outcome: inconclusive, notes: "mock G5 peer review rejected a passing validation"}
 
   # G6 fail -> terminate_published_internal_only (human declined external pub).
   fail_at_g6:

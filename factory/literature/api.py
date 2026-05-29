@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from factory.literature.analysis import GapFinding, detect_gaps
 from factory.literature.client import (
     InMemoryOpenAlexClient,
     OpenAlexAuthor,
@@ -15,7 +16,19 @@ from factory.literature.client import (
     UrllibOpenAlexTransport,
     parse_openalex_work,
 )
+from factory.literature.config import DEFAULT_POLICY_PATH, LoadedPolicy, load_traversal_policy
+from factory.literature.discovery import (
+    LiteratureDiscoveryRequest,
+    LiteratureDiscoveryResult,
+    run_literature_discovery,
+)
+from factory.literature.evidence import ExtractedEvidence, NumericResult, extract_evidence
+from factory.literature.fixture_data import (
+    fixture_seed_work_id,
+    load_fixture_works,
+)
 from factory.literature.graph_store import OpenAlexGraphStore
+from factory.literature.llm_judge import GapJudge, GapJudgeBudgetExhausted, GapJudgment
 from factory.literature.miner import (
     TraversalPolicy,
     mine_gap_candidates,
@@ -27,6 +40,14 @@ from factory.literature.paper_store import (
     PaperStoreEntry,
     UrlContentFetcher,
     synthesize_bibtex,
+)
+from factory.literature.ranking import GraphRole, RankedPaper, ScoringWeights, rank_papers
+from factory.literature.tools import (
+    openalex_expand,
+    openalex_graph_summary,
+    openalex_seed_search,
+    openalex_traverse,
+    promote_papers_to_paper_store,
 )
 from factory.module_contracts import ModuleContract
 
@@ -48,8 +69,19 @@ def describe_contract() -> ModuleContract:
 
 
 __all__ = [
+    "DEFAULT_POLICY_PATH",
+    "ExtractedEvidence",
+    "GapFinding",
+    "GapJudge",
+    "GapJudgeBudgetExhausted",
+    "GapJudgment",
+    "GraphRole",
     "InMemoryOpenAlexClient",
+    "LiteratureDiscoveryRequest",
+    "LiteratureDiscoveryResult",
+    "LoadedPolicy",
     "MODULE_CONTRACT",
+    "NumericResult",
     "OpenAlexAuthor",
     "OpenAlexClient",
     "OpenAlexClientProtocol",
@@ -59,15 +91,29 @@ __all__ = [
     "OpenAlexWork",
     "PaperStore",
     "PaperStoreEntry",
+    "RankedPaper",
     "RecordingOpenAlexTransport",
     "ReplayOpenAlexTransport",
+    "ScoringWeights",
     "TraversalPolicy",
     "UrlContentFetcher",
+    "UrllibOpenAlexTransport",
     "describe_contract",
+    "detect_gaps",
+    "extract_evidence",
+    "fixture_seed_work_id",
+    "load_fixture_works",
+    "load_traversal_policy",
     "mine_gap_candidates",
+    "openalex_expand",
+    "openalex_graph_summary",
+    "openalex_seed_search",
+    "openalex_traverse",
     "parse_openalex_work",
+    "promote_papers_to_paper_store",
+    "rank_papers",
     "rank_works",
+    "run_literature_discovery",
     "synthesize_bibtex",
     "traverse_openalex",
-    "UrllibOpenAlexTransport",
 ]

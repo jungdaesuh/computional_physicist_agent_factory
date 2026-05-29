@@ -22,9 +22,9 @@ from factory.artifacts import (
 )
 from factory.budget import BudgetTracker, HypothesisCaps
 from factory.council.deliberation import Council
+from factory.council.health import verify_lineup_health
 from factory.council.types import (
     CalibrationReport,
-    CouncilContext,
     CouncilContextValue,
     CouncilLineup,
     ModelSpec,
@@ -60,8 +60,13 @@ FIXTURES = {
 FRONTIER_VENDORS = {"openai", "anthropic", "google", "x-ai"}
 
 
-def _coerce_context(raw: object) -> CouncilContext:
-    """Validate a CLI context payload into the deliberation scalar map."""
+def _coerce_context(raw: object) -> dict[str, CouncilContextValue]:
+    """Validate a CLI context payload into the legacy scalar mapping.
+
+    The CLI builds the backward-compatible scalar dict that ``Council.deliberate``
+    converts to a typed :class:`CouncilContext` at its boundary (W4b migrates
+    callers to construct the typed envelope directly).
+    """
     if not isinstance(raw, dict):
         raise ValueError("context must be a JSON object")
 
@@ -131,9 +136,11 @@ def _parse_council_id(raw_council_id: str) -> CouncilId:
         return cast(CouncilId, raw_council_id)
 
 
-def _resolve_deliberation_input(args: argparse.Namespace) -> tuple[str, CouncilContext]:
+def _resolve_deliberation_input(
+    args: argparse.Namespace,
+) -> tuple[str, dict[str, CouncilContextValue]]:
     question = None
-    context: CouncilContext = {}
+    context: dict[str, CouncilContextValue] = {}
 
     question_fixture = getattr(args, "question_fixture", None)
     if question_fixture:
@@ -398,6 +405,9 @@ def handle_certify_live(args: argparse.Namespace) -> None:
     lineup_path = config_file("council", "lineup.yaml")
     lineup = load_lineup(lineup_path)
     _validate_live_lineup(lineup)
+    # Fail FAST on model-catalog drift (spec §9): verify all four canonical IDs
+    # resolve against GET /api/v1/models before spending on any deliberation.
+    verify_lineup_health(lineup)
 
     c_id = _parse_council_id(args.council_id)
     question, context = _resolve_deliberation_input(args)
@@ -809,7 +819,10 @@ def main() -> None:
         help="Directory to write session logs to (defaults to runs/cli_sessions)",
     )
     parser_delib.add_argument(
-        "--cost-cap-usd", type=float, help="Optional maximum cost in USD for this run"
+        "--cost-cap-usd",
+        type=float,
+        default=0.50,
+        help="Soft per-session cost cap in USD (spec §8 target; default 0.50)",
     )
     parser_delib.add_argument(
         "--mock-mode", action="store_true", help="Run with mock client offline"

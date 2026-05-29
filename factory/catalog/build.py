@@ -178,9 +178,15 @@ def verify_build_recipe(manifest_path: Path, runtime_kind: RuntimeKind) -> Verif
 def compute_dockerfile_run_hash(dockerfile_path: Path) -> str:
     """Hash normalized Dockerfile RUN instructions for manifest integrity checks."""
 
-    run_lines = []
-    for line in Path(dockerfile_path).read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("RUN "):
-            run_lines.append(" ".join(stripped.split()))
+    return compute_run_hash_from_text(Path(dockerfile_path).read_text(encoding="utf-8"))
+
+
+def compute_run_hash_from_text(dockerfile_text: str) -> str:
+    """install_steps_hash for Dockerfile text (SSOT for the on-disk-path variant)."""
+
+    run_lines = [
+        " ".join(line.strip().split())
+        for line in dockerfile_text.splitlines()
+        if line.strip().startswith("RUN ")
+    ]
     return hashlib.sha256(" ".join(run_lines).encode("utf-8")).hexdigest()

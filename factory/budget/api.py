@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Never
 
 import yaml
 
@@ -29,6 +29,13 @@ from factory.artifacts.api import (
     BudgetLedgerEntry,
     FactoryError,
     HypothesisId,
+)
+from factory.budget.events import (
+    EVENT_AGGREGATE_HALT,
+    EVENT_CAP_EXHAUSTED,
+    EVENT_CAP_WARNING,
+    EVENT_DAY_RESET,
+    emit_event,
 )
 from factory.budget.types import (
     CostBreakdown,
@@ -40,6 +47,15 @@ from factory.budget.types import (
 from factory.paths import config_file
 
 logger = logging.getLogger("factory.budget.api")
+
+# Spec 013 §5.4: the daily window is exactly 24h wide, anchored at a UTC midnight.
+_DAY_WINDOW = timedelta(hours=24)
+
+# Fraction of a per-hypothesis cap surface at which a (non-fatal) cap_warning is
+# emitted once, as an early heads-up before the hard BudgetExhausted stop. This is
+# an observability signal only — it never blocks an operation (hard caps remain the
+# sole enforcement; spec 013 §9 defers rate-of-spend *enforcement* to Phase B).
+_CAP_WARNING_FRACTION = 0.8
 
 # --------------------------------------------------------------------------
 # Exceptions
@@ -200,9 +216,9 @@ class BudgetTracker:
         self._day_window_start = self._clock.now().replace(
             hour=0, minute=0, second=0, microsecond=0
         )
-        self._day_window_end = self._day_window_start + (
-            self._clock.now() - self._clock.now()
-        )  # placeholder timedelta placeholder
+        # Spec 013 §5.4: the day window is [window_start, window_start + 24h);
+        # _lazy_reset_day rolls forward once now() reaches _day_window_end.
+        self._day_window_end = self._day_window_start + _DAY_WINDOW
 
         # Default hypothesis cap configs
         self._default_hyp_dollars = 100.0
@@ -223,6 +239,17 @@ class BudgetTracker:
 
         # Active Reservations
         self._reservations: dict[str, Reservation] = {}
+
+        # In-memory ledger: the authoritative running ledger (spec 013 §5.6).
+        # Every record() appends here regardless of mock_mode, so breakdown_by_module
+        # and close_hypothesis attribute cost from in-memory + flushed entries alike
+        # (mock_mode writes nothing to disk). On load, _load_state rebuilds this from
+        # the validated on-disk ledger so it stays the single source of truth.
+        self._entries: list[dict[str, Any]] = []
+
+        # (hypothesis_id, surface) pairs that already emitted a cap_warning, so the
+        # 80% high-water heads-up fires at most once per surface per hypothesis.
+        self._cap_warned: set[tuple[HypothesisId, str]] = set()
 
         self._load_config()
         self._load_state()
@@ -302,6 +329,7 @@ class BudgetTracker:
 
                 day_data = state.get("day", {})
                 self._day_window_start = datetime.fromisoformat(day_data["window_start"])
+                self._day_window_end = self._day_window_start + _DAY_WINDOW
                 self._day_used_dollars = day_data.get("used", {}).get("dollars", 0.0)
                 self._day_used_tokens = day_data.get("used", {}).get("tokens", 0)
                 self._day_used_wall_clock = day_data.get("used", {}).get("wall_clock_seconds", 0.0)
@@ -339,9 +367,11 @@ class BudgetTracker:
                     f"Failed to load budget state {self._state_path}: {type(e).__name__}: {e}"
                 ) from e
 
-        # Validate ledger
+        # Validate ledger and rebuild the in-memory ledger (its SSOT) so a restart
+        # keeps breakdown_by_module/close_hypothesis attributing past spend.
         if self._ledger_path.exists():
             try:
+                rebuilt: list[dict[str, Any]] = []
                 with open(self._ledger_path, encoding="utf-8") as f:
                     for line in f:
                         if not line.strip():
@@ -353,6 +383,8 @@ class BudgetTracker:
                             raise BudgetLedgerCorrupted(
                                 f"Checksum mismatch in ledger line: {declared} != {computed}"
                             )
+                        rebuilt.append(entry_dict)
+                self._entries = rebuilt
             except BudgetLedgerCorrupted:
                 raise
             except Exception as e:
@@ -430,16 +462,101 @@ class BudgetTracker:
         os.replace(temp_path, self._state_path)
 
     def _lazy_reset_day(self) -> None:
-        """Resets the day totals if past UTC midnight."""
+        """Roll the daily window forward when ``now()`` has left it (spec 013 §5.4).
+
+        The window is ``[_day_window_start, _day_window_end)`` with a fixed 24h
+        width anchored at a UTC midnight. When ``now() >= _day_window_end`` the day
+        totals are zeroed, ``_day_window_start`` advances to the latest UTC midnight
+        ``<= now()``, ``_day_window_end`` is recomputed, and a ``day_reset`` audit
+        event is emitted. Lazy by design — no background thread. MUST be called
+        while holding ``self._lock``.
+        """
         now = self._clock.now()
-        # Compute today's midnight
-        today_midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        if now.date() != self._day_window_start.date():
-            logger.info("Lazy reset of daily caps triggered.")
-            self._day_window_start = today_midnight
-            self._day_used_dollars = 0.0
-            self._day_used_tokens = 0
-            self._day_used_wall_clock = 0.0
+        if now < self._day_window_end:
+            return
+        previous_window_start = self._day_window_start
+        # Latest UTC midnight <= now() becomes the new window anchor.
+        self._day_window_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        self._day_window_end = self._day_window_start + _DAY_WINDOW
+        self._day_used_dollars = 0.0
+        self._day_used_tokens = 0
+        self._day_used_wall_clock = 0.0
+        logger.info(
+            "Daily caps reset: window advanced from %s to [%s, %s).",
+            previous_window_start.isoformat(),
+            self._day_window_start.isoformat(),
+            self._day_window_end.isoformat(),
+        )
+        emit_event(
+            EVENT_DAY_RESET,
+            {
+                "previous_window_start": previous_window_start.isoformat(),
+                "window_start": self._day_window_start.isoformat(),
+                "window_end": self._day_window_end.isoformat(),
+            },
+        )
+
+    def _raise_exhausted(
+        self,
+        tier: Literal["hypothesis", "day"],
+        surface: Literal["dollars", "tokens", "wall_clock", "iterations"],
+        requested: float,
+        remaining: float,
+    ) -> Never:
+        """Emit the ``cap_exhausted`` audit event, then raise ``BudgetExhausted``.
+
+        Single chokepoint for every per-hypothesis/per-day breach so the telemetry
+        emit is DRY and cannot be forgotten at a raise site (spec 013 §LOCAL DEBUG:
+        every cap breach emits ``factory.budget.cap_exhausted``).
+        """
+        emit_event(
+            EVENT_CAP_EXHAUSTED,
+            {
+                "tier": tier,
+                "surface": surface,
+                "requested": requested,
+                "remaining": remaining,
+            },
+            level="warn",
+        )
+        raise BudgetExhausted(tier, surface, requested, remaining)
+
+    def _maybe_emit_cap_warning(self, hypothesis_id: HypothesisId) -> None:
+        """Emit a one-shot ``cap_warning`` per per-hypothesis surface at 80% use.
+
+        A non-fatal early-warning signal: it never blocks (hard caps are the sole
+        enforcement). Fires at most once per (hypothesis, surface) via
+        ``self._cap_warned``. MUST be called while holding ``self._lock``.
+        """
+        h_caps = self._hypotheses_caps.get(hypothesis_id)
+        if h_caps is None:
+            return
+        surfaces: tuple[tuple[str, float, float], ...] = (
+            ("dollars", self._hypotheses_used_dollars.get(hypothesis_id, 0.0), h_caps.dollars),
+            ("tokens", self._hypotheses_used_tokens.get(hypothesis_id, 0), h_caps.tokens),
+            (
+                "wall_clock",
+                self._hypotheses_used_wall_clock.get(hypothesis_id, 0.0),
+                h_caps.wall_clock_seconds,
+            ),
+        )
+        for surface, used, cap in surfaces:
+            key = (hypothesis_id, surface)
+            if cap <= 0 or key in self._cap_warned:
+                continue
+            if used >= cap * _CAP_WARNING_FRACTION:
+                self._cap_warned.add(key)
+                emit_event(
+                    EVENT_CAP_WARNING,
+                    {
+                        "tier": "hypothesis",
+                        "surface": surface,
+                        "used": used,
+                        "cap": cap,
+                        "fraction": _CAP_WARNING_FRACTION,
+                    },
+                    level="warn",
+                )
 
     def _prune_expired_reservations(self) -> None:
         """Drops reservations whose TTL has elapsed so they stop holding headroom.
@@ -573,14 +690,14 @@ class BudgetTracker:
                 self._day_used_dollars + held.hyp_dollars + estimated_cost_usd
             )
             if day_committed_dollars > self._day_cap_dollars:
-                raise BudgetExhausted(
+                self._raise_exhausted(
                     "day",
                     "dollars",
                     estimated_cost_usd,
                     self._day_cap_dollars - self._day_used_dollars - held.hyp_dollars,
                 )
             if self._day_used_tokens + held.hyp_tokens + estimated_tokens > self._day_cap_tokens:
-                raise BudgetExhausted(
+                self._raise_exhausted(
                     "day",
                     "tokens",
                     estimated_tokens,
@@ -590,7 +707,7 @@ class BudgetTracker:
                 self._day_used_wall_clock + held.hyp_wall_clock + estimated_wall_clock_seconds
             )
             if day_committed_wall_clock > self._day_cap_wall_clock:
-                raise BudgetExhausted(
+                self._raise_exhausted(
                     "day",
                     "wall_clock",
                     estimated_wall_clock_seconds,
@@ -606,14 +723,14 @@ class BudgetTracker:
                 h_used_iterations = self._hypotheses_used_iterations.get(hypothesis_id, 0)
 
                 if h_used_dollars + held.hyp_dollars + estimated_cost_usd > h_caps.dollars:
-                    raise BudgetExhausted(
+                    self._raise_exhausted(
                         "hypothesis",
                         "dollars",
                         estimated_cost_usd,
                         h_caps.dollars - h_used_dollars - held.hyp_dollars,
                     )
                 if h_used_tokens + held.hyp_tokens + estimated_tokens > h_caps.tokens:
-                    raise BudgetExhausted(
+                    self._raise_exhausted(
                         "hypothesis",
                         "tokens",
                         estimated_tokens,
@@ -623,7 +740,7 @@ class BudgetTracker:
                     h_used_wall_clock + held.hyp_wall_clock + estimated_wall_clock_seconds
                     > h_caps.wall_clock_seconds
                 ):
-                    raise BudgetExhausted(
+                    self._raise_exhausted(
                         "hypothesis",
                         "wall_clock",
                         estimated_wall_clock_seconds,
@@ -633,7 +750,7 @@ class BudgetTracker:
                     h_used_iterations + held.hyp_iterations + estimated_iterations
                     > h_caps.iterations
                 ):
-                    raise BudgetExhausted(
+                    self._raise_exhausted(
                         "hypothesis",
                         "iterations",
                         estimated_iterations,
@@ -728,6 +845,10 @@ class BudgetTracker:
             }
             entry_dict["checksum"] = self._compute_checksum(entry_dict)
 
+            # Append to the in-memory ledger (SSOT for attribution) unconditionally;
+            # mock_mode keeps full in-memory accounting while writing nothing to disk.
+            self._entries.append(entry_dict)
+
             if not self._mock_mode:
                 self._ledger_path.parent.mkdir(parents=True, exist_ok=True)
                 with open(self._ledger_path, "a", encoding="utf-8") as f:
@@ -735,6 +856,9 @@ class BudgetTracker:
                     f.flush()
 
                 self._save_state()
+
+            # Non-fatal early heads-up once a per-hypothesis surface crosses 80%.
+            self._maybe_emit_cap_warning(hypothesis_id)
 
             # Return a pydantic budget ledger entry
             temp_ble = BudgetLedgerEntry(
@@ -758,7 +882,7 @@ class BudgetTracker:
             if h_caps:
                 used = self._hypotheses_used_iterations.get(hypothesis_id, 0)
                 if used + 1 > h_caps.iterations:
-                    raise BudgetExhausted("hypothesis", "iterations", 1, h_caps.iterations - used)
+                    self._raise_exhausted("hypothesis", "iterations", 1, h_caps.iterations - used)
                 self._hypotheses_used_iterations[hypothesis_id] = used + 1
                 self._save_state()
 
@@ -846,28 +970,29 @@ class BudgetTracker:
         self,
         window: tuple[datetime, datetime] | None = None,
     ) -> CostBreakdown:
-        """Calculates a cost breakdown by module."""
+        """Attribute cost by module over a window (spec 013 §5.6).
+
+        Reads the in-memory ledger (``self._entries``), which is the single source
+        of truth: it holds every recorded entry — those already flushed to disk AND
+        in-flight unflushed ones — and is the only ledger in ``mock_mode`` (nothing
+        is written to disk there). Earlier this scanned only the on-disk file, so a
+        ``mock_mode`` tracker always reported an empty breakdown. Snapshotted under
+        the lock so a concurrent ``record()`` append cannot mutate the list mid-scan.
+        """
         logger.info("breakdown_by_module")
+        with self._lock:
+            entries = list(self._entries)
+
         by_module: dict[str, float] = {}
         total = 0.0
-
-        if not self._ledger_path.exists():
-            return CostBreakdown(
-                window=window or (datetime.min, datetime.max), by_module=by_module, total_usd=total
-            )
-
-        with open(self._ledger_path, encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                entry = json.loads(line)
-                ts = datetime.fromisoformat(entry["ts"])
-                if window and not (window[0] <= ts <= window[1]):
-                    continue
-                mod = entry["module"]
-                cost = entry["cost_usd"]
-                by_module[mod] = by_module.get(mod, 0.0) + cost
-                total += cost
+        for entry in entries:
+            ts = datetime.fromisoformat(entry["ts"])
+            if window and not (window[0] <= ts <= window[1]):
+                continue
+            mod = entry["module"]
+            cost = entry["cost_usd"]
+            by_module[mod] = by_module.get(mod, 0.0) + cost
+            total += cost
 
         return CostBreakdown(
             window=window or (datetime.min, datetime.max),
@@ -894,24 +1019,20 @@ class BudgetTracker:
                 ),
             )
 
-            # Read relevant ledger entries
-            ledger_entries = []
-            if self._ledger_path.exists():
-                with open(self._ledger_path, encoding="utf-8") as f:
-                    for line in f:
-                        if not line.strip():
-                            continue
-                        e = json.loads(line)
-                        if e.get("hypothesis_id") == str(hypothesis_id):
-                            ledger_entries.append(
-                                BudgetLedgerEntry(
-                                    ts=datetime.fromisoformat(e["ts"]),
-                                    module=e["module"],
-                                    cost_usd=e["cost_usd"],
-                                    tokens=e["tokens"],
-                                    description=e["description"],
-                                )
-                            )
+            # Build the running ledger from the in-memory ledger (SSOT): it holds
+            # every recorded entry whether or not it has been flushed, and is the
+            # only ledger in mock_mode. (Already under self._lock here.)
+            ledger_entries = [
+                BudgetLedgerEntry(
+                    ts=datetime.fromisoformat(e["ts"]),
+                    module=e["module"],
+                    cost_usd=e["cost_usd"],
+                    tokens=e["tokens"],
+                    description=e["description"],
+                )
+                for e in self._entries
+                if e.get("hypothesis_id") == str(hypothesis_id)
+            ]
 
             temp_b = Budget(
                 artifact_type="Budget",
@@ -928,10 +1049,27 @@ class BudgetTracker:
             return temp_b.model_copy(update={"provenance_hash": temp_b.compute_hash()})
 
     def halt_program(self, reason: str) -> None:
-        """Sets the aggregate kill switch."""
+        """Trip the aggregate kill switch (spec 013 §5.5).
+
+        Flips the in-process flag, writes the sentinel file, and emits the
+        ``aggregate_halt`` audit event. Idempotent: the sentinel write and event
+        emit only happen on the transition into the halted state, so a re-check
+        that calls ``halt_program`` again does not re-page the operator.
+        """
         logger.info("halt_program(reason=%s)", reason)
+        if self._program_halted:
+            return
         self._program_halted = True
         if not self._mock_mode:
             self._control_dir.mkdir(parents=True, exist_ok=True)
             with open(self._halt_sentinel, "w", encoding="utf-8") as f:
                 f.write(f"HALTED: {reason} at {self._clock.now().isoformat()}\n")
+        emit_event(
+            EVENT_AGGREGATE_HALT,
+            {
+                "reason": reason,
+                "aggregate_used_dollars": self._aggregate_used_dollars,
+                "aggregate_dollar_cap": self._aggregate_dollar_cap,
+            },
+            level="error",
+        )

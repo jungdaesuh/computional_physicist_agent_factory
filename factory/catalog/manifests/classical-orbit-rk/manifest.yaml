@@ -1,0 +1,116 @@
+capabilities:
+  computed_observables:
+  - orbital_energy_drift
+  explicit_limits:
+  - eccentricity must stay below close-approach stiffness threshold
+  fidelity_levels:
+  - dry_run
+  - mid_fidelity
+  - oracle
+  supported_regimes:
+  - bound-orbit
+  - circular
+  - elliptic
+container_recipe:
+  base_image: docker.io/library/python
+  base_image_sha: sha256:3333333333333333333333333333333333333333333333333333333333333333
+  dockerfile_path: Dockerfile
+  expected_smoke_runtime_seconds: 2.0
+  hermetic: true
+  install_steps_hash: 37c942588c1c93d75f0f13b1350b37e1a4ee8eba2cb9ba7b34ac339eb33501ba
+  non_hermetic_reason: null
+  smoke_test_target: /opt/sim/smoke/run.py
+cross_simulator_equivalence_map:
+- cross_simulator_id: classical-orbit-symplectic
+  notes: 'Historical agreement (this host 2026-05-29): both energy drifts bounded
+    <= 1e-6 over one circular period (a=1, GM=1, T=2*pi); agree within 1e-5 absolute.
+    Tolerance = looser of the two smoke tolerances (symplectic 1e-6).'
+  observable: orbital_energy_drift
+  tolerance: 1.0e-05
+  tolerance_kind: absolute
+dependency_graph:
+  blas_variant: openblas
+  compiler: gcc-13.2
+  cuda_version: null
+  edges:
+  - - scipy
+    - numpy
+  mpi_flavor: none
+  nodes:
+  - is_data_file: false
+    license: BSD-3-Clause
+    license_text: 'BSD 3-Clause License
+
+
+      Redistribution and use in source and binary forms, with or without modification,
+      are permitted provided that the following conditions are met:
+
+      1. Redistributions of source code must retain the above copyright notice.
+
+      2. Redistributions in binary form must reproduce the above copyright notice.
+
+      3. Neither the name of the copyright holder nor the names of its contributors
+      may be used to endorse or promote products derived from this software without
+      specific prior written permission.
+
+      '
+    name: numpy
+    notes: NumPy core array library (BSD-3-Clause).
+    redistributable_in_container: true
+    source_url: https://github.com/numpy/numpy
+    version: 2.4.6
+  - is_data_file: false
+    license: BSD-3-Clause
+    license_text: 'BSD 3-Clause License
+
+
+      Redistribution and use in source and binary forms, with or without modification,
+      are permitted provided that the following conditions are met:
+
+      1. Redistributions of source code must retain the above copyright notice.
+
+      2. Redistributions in binary form must reproduce the above copyright notice.
+
+      3. Neither the name of the copyright holder nor the names of its contributors
+      may be used to endorse or promote products derived from this software without
+      specific prior written permission.
+
+      '
+    name: scipy
+    notes: SciPy scientific algorithms (BSD-3-Clause).
+    redistributable_in_container: true
+    source_url: https://github.com/scipy/scipy
+    version: 1.17.1
+  os_family: debian
+display_name: 2-body Kepler orbit (scipy DOP853 adaptive RK)
+domain: classical-dynamics
+execution_mode: in_process
+in_process_recipe:
+  entrypoint: factory.adapter.solvers.orbit_rk:solve
+  pinned_packages:
+  - - numpy
+    - 2.4.6
+  - - scipy
+    - 1.17.1
+io_schema:
+  input_format: json
+  input_schema_path: schemas/input.schema.json
+  output_format: json
+  output_schema_path: schemas/output.schema.json
+  units_table_path: null
+known_pathologies:
+- affected_regime: high eccentricity
+  description: Adaptive RK stiffens near r->0 for high-eccentricity orbits.
+  detection_hint: eccentricity > 0.9
+  pathology_id: classical-rk-close-approach-stiffness
+license: BSD-3-Clause
+license_notice_path: LICENSE
+maintenance_signal:
+  last_commit_date: '2026-04-01T00:00:00Z'
+  last_observed_at: '2026-05-29T00:00:00Z'
+  latest_stable_tag: v1.17.1
+  upstream_repo_url: https://github.com/scipy/scipy
+manifest_hash: 45d4a34e284f2f4af6cc49611a2c3af8e50862ea1d7cc195ed45a89965764240
+schema_version: '1.0'
+simulator_id: classical-orbit-rk
+subprocess_recipe: null

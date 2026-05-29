@@ -1,13 +1,12 @@
 # errors.py — Module-specific errors for catalog
 #
-# Defines the exception hierarchy for catalog. All exceptions must inherit
-# from FactoryError.
+# Defines the exception hierarchy for catalog. All exceptions inherit from the
+# CANONICAL factory.artifacts.FactoryError (single root) so the state machine and
+# telemetry pipeline's `except FactoryError` dispatch catches catalog errors. A
+# locally re-declared FactoryError would be a distinct class and silently escape
+# that dispatch (the SSOT integrity defect G-03).
 
-
-class FactoryError(Exception):
-    """Base exception class for the factory."""
-
-    pass
+from factory.artifacts import FactoryError
 
 
 class CatalogError(FactoryError):

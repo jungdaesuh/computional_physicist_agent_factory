@@ -1,0 +1,117 @@
+capabilities:
+  computed_observables:
+  - rotational_transform
+  explicit_limits:
+  - closed-form average assumes axisymmetry
+  fidelity_levels:
+  - dry_run
+  - mid_fidelity
+  - oracle
+  supported_regimes:
+  - axisymmetric
+  - screw-pinch
+container_recipe:
+  base_image: docker.io/library/python
+  base_image_sha: sha256:3333333333333333333333333333333333333333333333333333333333333333
+  dockerfile_path: Dockerfile
+  expected_smoke_runtime_seconds: 2.0
+  hermetic: true
+  install_steps_hash: 37c942588c1c93d75f0f13b1350b37e1a4ee8eba2cb9ba7b34ac339eb33501ba
+  non_hermetic_reason: null
+  smoke_test_target: /opt/sim/smoke/run.py
+cross_simulator_equivalence_map:
+- cross_simulator_id: fieldline-biotsavart
+  notes: 'Historical agreement (this host 2026-05-29): iota B (flux-surface quadrature)
+    and iota A (Biot-Savart field-line trace) agree to 8.7e-11 at 256 coils on the
+    large-aspect circular-tokamak reference (iota = 0.28098669); they differ by 7.6e-3
+    at 16 coils. Independent discretization (poloidal surface quadrature vs adaptive
+    ODE winding).'
+  observable: rotational_transform
+  tolerance: 1.0e-06
+  tolerance_kind: relative
+dependency_graph:
+  blas_variant: openblas
+  compiler: gcc-13.2
+  cuda_version: null
+  edges:
+  - - scipy
+    - numpy
+  mpi_flavor: none
+  nodes:
+  - is_data_file: false
+    license: BSD-3-Clause
+    license_text: 'BSD 3-Clause License
+
+
+      Redistribution and use in source and binary forms, with or without modification,
+      are permitted provided that the following conditions are met:
+
+      1. Redistributions of source code must retain the above copyright notice.
+
+      2. Redistributions in binary form must reproduce the above copyright notice.
+
+      3. Neither the name of the copyright holder nor the names of its contributors
+      may be used to endorse or promote products derived from this software without
+      specific prior written permission.
+
+      '
+    name: numpy
+    notes: NumPy core array library (BSD-3-Clause).
+    redistributable_in_container: true
+    source_url: https://github.com/numpy/numpy
+    version: 2.4.6
+  - is_data_file: false
+    license: BSD-3-Clause
+    license_text: 'BSD 3-Clause License
+
+
+      Redistribution and use in source and binary forms, with or without modification,
+      are permitted provided that the following conditions are met:
+
+      1. Redistributions of source code must retain the above copyright notice.
+
+      2. Redistributions in binary form must reproduce the above copyright notice.
+
+      3. Neither the name of the copyright holder nor the names of its contributors
+      may be used to endorse or promote products derived from this software without
+      specific prior written permission.
+
+      '
+    name: scipy
+    notes: SciPy scientific algorithms (BSD-3-Clause).
+    redistributable_in_container: true
+    source_url: https://github.com/scipy/scipy
+    version: 1.17.1
+  os_family: debian
+display_name: Field-line iota (flux-surface quadrature, numpy)
+domain: plasma-fieldline
+execution_mode: in_process
+in_process_recipe:
+  entrypoint: factory.adapter.solvers.fieldline_quadrature:solve
+  pinned_packages:
+  - - numpy
+    - 2.4.6
+  - - scipy
+    - 1.17.1
+io_schema:
+  input_format: json
+  input_schema_path: schemas/input.schema.json
+  output_format: json
+  output_schema_path: schemas/output.schema.json
+  units_table_path: null
+known_pathologies:
+- affected_regime: non-axisymmetric perturbation
+  description: Closed-form surface average breaks for non-axisymmetric fields.
+  detection_hint: non_axisymmetric_perturbation > 0
+  pathology_id: plasma-quadrature-nonaxisymmetric-breakdown
+license: BSD-3-Clause
+license_notice_path: LICENSE
+maintenance_signal:
+  last_commit_date: '2026-04-01T00:00:00Z'
+  last_observed_at: '2026-05-29T00:00:00Z'
+  latest_stable_tag: v1.17.1
+  upstream_repo_url: https://github.com/scipy/scipy
+manifest_hash: 108ce01aec03ea379f4c8cee02711ed973b53b5f27b7b44c55815aac7d44d362
+schema_version: '1.0'
+simulator_id: fieldline-quadrature
+subprocess_recipe: null

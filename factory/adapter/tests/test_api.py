@@ -12,11 +12,24 @@ from factory.adapter.errors import AdapterContractViolation, AdapterNotRegistere
 from factory.adapter.types import AdapterOutputField, AdapterOutputSchema, RunArtifacts
 from factory.artifacts import ExperimentSpec
 
+_REAL_SIMULATOR_IDS = (
+    "classical-orbit-rk",
+    "classical-orbit-symplectic",
+    "fieldline-biotsavart",
+    "fieldline-quadrature",
+    "quantum1d-schrodinger-fd",
+    "quantum1d-schrodinger-numerov",
+)
+
 
 def test_registered_reference_adapters_are_loadable() -> None:
-    assert registered_ids() == ("sim_a", "sim_b")
-    assert registered_ids(mock_mode=True) == ("sim_a", "sim_b")
+    # The two reference fixtures plus the six real physics adapters are registered.
+    assert registered_ids() == tuple(sorted(("sim_a", "sim_b", *_REAL_SIMULATOR_IDS)))
+    assert registered_ids(mock_mode=True) == tuple(sorted(("sim_a", "sim_b", *_REAL_SIMULATOR_IDS)))
     assert load("sim_b", mock_mode=True).simulator_id == "sim_b"
+    for simulator_id in _REAL_SIMULATOR_IDS:
+        assert load(simulator_id).simulator_id == simulator_id
+        assert load(simulator_id, mock_mode=True).simulator_id == simulator_id
 
 
 def test_load_unknown_adapter_raises() -> None:
@@ -25,9 +38,10 @@ def test_load_unknown_adapter_raises() -> None:
 
 
 def test_catalog_parity_detects_missing_and_extra_adapters() -> None:
-    validate_catalog_parity(("sim_a", "sim_b"))
+    all_ids = ("sim_a", "sim_b", *_REAL_SIMULATOR_IDS)
+    validate_catalog_parity(all_ids)
     with pytest.raises(AdapterContractViolation, match="missing_adapters"):
-        validate_catalog_parity(("sim_a", "sim_b", "sim_c"))
+        validate_catalog_parity((*all_ids, "sim_c"))
 
 
 def test_schema_simulator_mismatch_is_rejected() -> None:

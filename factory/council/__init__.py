@@ -18,11 +18,13 @@ from factory.council.api import (
     CouncilError,
     CouncilLineup,
     CouncilSycophancyDetected,
+    CouncilThresholds,
     ModelSpec,
     ModelTimeout,
     OpenRouterError,
     PersonaRefusal,
     ProbeResult,
+    verify_lineup_health,
 )
 
 logger = logging.getLogger("factory.council")
@@ -32,10 +34,12 @@ __all__ = [
     "Council",
     "CouncilContext",
     "CouncilContextValue",
+    "CouncilThresholds",
     "ModelSpec",
     "CouncilLineup",
     "CalibrationReport",
     "ProbeResult",
+    "verify_lineup_health",
     "CouncilError",
     "CouncilSycophancyDetected",
     "ChairmanDissentOmission",

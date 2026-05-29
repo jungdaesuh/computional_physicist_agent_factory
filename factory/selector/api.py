@@ -23,6 +23,7 @@ import logging
 import os
 import re
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -35,7 +36,7 @@ from factory.catalog import (
     EntryStatus,
     SimulatorManifest,
 )
-from factory.paths import config_file
+from factory.paths import ConfigDirNotFound, config_file
 from factory.selector.errors import (
     CatalogStaleError,
     SelectorConfigError,
@@ -223,11 +224,35 @@ def is_license_ok(entry: CatalogEntry, catalog: Catalog) -> bool:
     return True
 
 
-# Hardcoded / configurable mapping for superset-to-special-case matching
-SUPERSET_MAP: dict[str, list[str]] = {
+# Capability-superset specialization map (spec-005 §5.2 step 3). SSOT lives in
+# config/selector/superset_map.yaml (deployment-owned), NOT baked in source —
+# adding a domain is a config edit. The dict below is the embedded fallback used
+# only when the config file is absent (mirrors the catalog OSI-snapshot fallback).
+_EMBEDDED_SUPERSET_MAP: dict[str, list[str]] = {
     "mhd_equilibrium": ["force_balance_residual", "magnetic_well", "iota", "mean_observable"],
     "stellarator_geometry": ["aspect_ratio", "major_radius", "minor_radius"],
 }
+
+
+@lru_cache(maxsize=1)
+def load_superset_map() -> dict[str, tuple[str, ...]]:
+    """Load the general->special-case observable map from config (cached).
+
+    Falls back to the embedded default if the config file is not shipped. The
+    result is immutable (tuples) so a caller cannot mutate the shared map.
+    """
+    try:
+        path = config_file("selector", "superset_map.yaml")
+    except ConfigDirNotFound:
+        path = None
+    if path is not None and path.exists():
+        with open(path, encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        return {
+            str(general): tuple(str(metric) for metric in specials)
+            for general, specials in raw.items()
+        }
+    return {key: tuple(value) for key, value in _EMBEDDED_SUPERSET_MAP.items()}
 
 
 def domain_scope_allows_entry(
@@ -305,9 +330,10 @@ def check_compatibility(
     except Exception as e:
         logger.warning("Equivalence check failed: %s", e)
 
-    # 3. Capability-superset match
+    # 3. Capability-superset match (config-driven general->special-case map)
+    superset_map = load_superset_map()
     for obs in computed:
-        if obs in SUPERSET_MAP and metric in SUPERSET_MAP[obs]:
+        if obs in superset_map and metric in superset_map[obs]:
             return (
                 0.70,
                 f"Capability-superset match: '{metric}' is a special case of more general '{obs}'",

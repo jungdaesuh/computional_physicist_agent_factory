@@ -1,0 +1,5 @@
+name: wavefunction_phase
+transform_fn: factory.validation.symmetries.quantum:global_phase
+expected_invariant: null
+seed: 1004
+notes: A global phase e^{i theta} on psi leaves |psi|^2 and the energy invariant.

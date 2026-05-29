@@ -108,15 +108,12 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
         log_file = Path(args.runs_dir) / args.cycle / "cycle.jsonl"
         print(f"Tailing {log_file}...")
 
-        if args.mock_mode:
-            print("Mock mode: tailing dummy log stream")
-            for i in range(5):
-                print(
-                    json.dumps(
-                        {"ts": "2026-05-23T00:00:00Z", "event": "mock.event", "payload": {"idx": i}}
-                    )
-                )
-                time.sleep(0.5)
+        # Mock mode is the no-sink dev affordance: it tails the REAL log if one exists
+        # and returns immediately when it does not (a mock run never creates a sink),
+        # instead of blocking forever or fabricating off-taxonomy events. Either way it
+        # only ever prints genuine taxonomy records read from disk.
+        if args.mock_mode and not log_file.exists():
+            print(f"Mock mode: no log at {log_file} yet; nothing to tail.")
             return
 
         if not log_file.exists():

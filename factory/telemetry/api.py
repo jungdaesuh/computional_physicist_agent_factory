@@ -22,23 +22,35 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
 from factory.artifacts.api import HypothesisId
+
+# SSOT secret redaction. `_redact` in logging_setup owns the credential patterns
+# (sk-/Bearer/<*key|token|secret|password>=...); telemetry reuses that exact logic
+# rather than copying the patterns, so the disk sink and the log stream redact
+# identically and a pattern only ever changes in one place. The function is private
+# to logging_setup but is the only SSOT entry point and that module is closed to
+# edits here, so we bind it directly instead of duplicating `_SECRET_PATTERNS`.
+from factory.logging_setup import _redact as redact_secrets
 from factory.telemetry.aggregator import (
     ModuleCostRow,
     TelemetryAggregateSnapshot,
     aggregate_jsonl_events,
 )
 from factory.telemetry.errors import (
+    AggregatorBacklog,
     EventTaxonomyViolation,
     JSONLineCorrupted,
     LogFileLocked,
+    RetentionPolicyConflict,
     TelemetryError,
 )
+from factory.telemetry.integrity import chain_path_for, next_digest, verify_chain
 
 logger = logging.getLogger("factory.telemetry.api")
 
@@ -46,6 +58,15 @@ EventLevel = Literal["debug", "info", "warn", "error"]
 
 # Closed set of MODULE NAMESPACES (the only closed dimension of the taxonomy).
 # Event names are extensible per-namespace via each module's events.py.
+#
+# Spec 014 §4.2 lists 15 namespaces and closes the axis at *code-review time*: a new
+# namespace requires an INDEX.md / ARCHITECTURE.md amendment, not a runtime add.
+# `factory.strategy` is the 16th, added by that exact mechanism — Spec 016
+# (docs/specs/016-strategy-archive.md) introduced the strategy module and amended
+# ARCHITECTURE.md (the module tree lists `strategy/  Spec 016 ... (NEW)`). Spec 016 §0
+# declares its `factory.strategy.attribute` / `factory.strategy.select_lineages`
+# events as cycle.jsonl records and names telemetry (014) a soft dependency, so this
+# entry is a sanctioned closed-set amendment, not an ad-hoc runtime injection.
 KNOWN_NAMESPACES: frozenset[str] = frozenset(
     {
         "factory.council",
@@ -63,7 +84,7 @@ KNOWN_NAMESPACES: frozenset[str] = frozenset(
         "factory.operator",
         "factory.state_machine",
         "factory.artifacts",
-        "factory.strategy",
+        "factory.strategy",  # Spec 016 amendment (see note above)
     }
 )
 
@@ -186,11 +207,24 @@ class TelemetryEmitter:
         self.flush_every_n = flush_every_n
         self.cycle_id = cycle_id or self.cycle_dir.name
         self._log_file = self.cycle_dir / "cycle.jsonl"
+        self._chain_file = chain_path_for(self._log_file)
         self._is_closed = False
         self._write_count = 0
+        # Last hash-chain digest, kept in memory so each append is O(1) rather than
+        # re-reading the growing sidecar (spec §8: emit() < 1 ms). One emitter owns one
+        # cycle's sequential writes (see class docstring); on replay a fresh emitter
+        # re-seeds from the existing sidecar's tail so it continues the same chain.
+        self._last_digest = self._read_last_chain_digest()
 
         if not self.mock_mode:
             self.cycle_dir.mkdir(parents=True, exist_ok=True)
+
+    def _read_last_chain_digest(self) -> str:
+        """Return the final digest in the sidecar, or "" if there is no chain yet."""
+        if not self._chain_file.exists():
+            return ""
+        existing = self._chain_file.read_text(encoding="utf-8").splitlines()
+        return existing[-1] if existing else ""
 
     def emit(self, event: str, payload: dict[str, Any], level: EventLevel = "info") -> None:
         """Emits an event to the cycle log file.
@@ -236,14 +270,24 @@ class TelemetryEmitter:
             "payload": payload,
         }
 
-        logger.info("Telemetry event emitted: %s", record)
+        # Redact ONCE at serialization, then reuse the same redacted line for both the
+        # disk sink and the log stream. The integrity boundary is "secrets never hit
+        # disk or logs": redacting here makes that hold regardless of whether
+        # configure_logging installed the root SecretRedactingFilter.
+        redacted_line = redact_secrets(json.dumps(record))
+
+        logger.info("Telemetry event emitted: %s", redacted_line)
 
         if not self.mock_mode:
-            self._append_record(record)
+            self._append_record(redacted_line)
 
-    def _append_record(self, record: dict[str, Any]) -> None:
-        """Locks the log file and appends the serialized record."""
-        log_line = json.dumps(record) + "\n"
+    def _append_record(self, redacted_line: str) -> None:
+        """Append the already-redacted JSONL line under an exclusive lock.
+
+        Extends the tamper-evidence chain sidecar (integrity.py) in the same locked
+        critical section so the data line and its digest commit atomically with
+        respect to other writers; fsync is amortized per ``flush_every_n``.
+        """
         start_time = time.time()
         timeout = 5.0
 
@@ -266,7 +310,8 @@ class TelemetryEmitter:
                         ) from e
                     time.sleep(0.05)
 
-            f.write(log_line)
+            f.write(redacted_line + "\n")
+            self._append_chain_digest(redacted_line)
             self._write_count += 1
 
             if self.flush_every_n == 1 or self._write_count % self.flush_every_n == 0:
@@ -278,38 +323,96 @@ class TelemetryEmitter:
                 fcntl.flock(f.fileno(), fcntl.LOCK_UN)
             f.close()
 
+    def _append_chain_digest(self, redacted_line: str) -> None:
+        """Extend the sidecar hash chain with the digest of ``redacted_line``.
+
+        Called while the data-file lock is held, so the data line and its digest
+        commit together. Chains off the cached ``_last_digest`` (seeded from disk at
+        construction), keeping the binding to the exact appended bytes without an
+        O(n) re-read of the sidecar per write.
+        """
+        digest = next_digest(self._last_digest, redacted_line)
+        with self._chain_file.open("a", encoding="utf-8") as cf:
+            cf.write(digest + "\n")
+        self._last_digest = digest
+
     def close(self) -> None:
         """Closes the emitter."""
         self._is_closed = True
 
 
 # --------------------------------------------------------------------------
-# Global Emitter Context Context managers
+# Active-emitter context (spec §5.2 step 1)
 # --------------------------------------------------------------------------
 
-_active_emitter: TelemetryEmitter | None = None
+# The active emitter is the per-cycle TelemetryEmitter that the module-global emit()
+# resolves against. It is a ContextVar — not a plain module global — so resolution is
+# thread-safe and async-safe: each thread / asyncio task that runs a cycle sees the
+# emitter set in its own context, and concurrent cycles never clobber one another's
+# binding (spec §8 thread-safety; the sink itself is already flock+fsync guarded).
+# The state machine owns the call: it sets this at cycle start so every module's
+# emit() flows to that cycle's cycle.jsonl, and resets it at cycle end.
+_active_emitter: ContextVar[TelemetryEmitter | None] = ContextVar(
+    "factory_telemetry_active_emitter", default=None
+)
 
 
 def set_active_emitter(emitter: TelemetryEmitter | None) -> None:
-    """Sets the thread-global active emitter context."""
-    global _active_emitter
-    _active_emitter = emitter
+    """Bind (or clear with ``None``) the active emitter for the current context.
+
+    Sets the ContextVar in the calling thread/task's context. Pass ``None`` at cycle
+    end so a later emit() outside a cycle degrades to a no-op rather than appending to
+    a stale cycle's log.
+    """
+    _active_emitter.set(emitter)
 
 
 def emit(event: str, payload: dict[str, Any], *, level: EventLevel = "info") -> None:
-    """Module-global convenience entry point.
+    """Module-global convenience entry point that resolves the active emitter.
 
-    Soft-dependency contract: no-op if no active emitter or if FACTORY_TELEMETRY_DISABLED=1.
+    Resolution (spec §5.2 step 1): read the active TelemetryEmitter from the
+    ContextVar set by the state machine at cycle start; when one is bound the event is
+    validated and appended to that cycle's ``cycle.jsonl``.
+
+    Soft-dependency contract: a no-op if ``FACTORY_TELEMETRY_DISABLED=1`` or if no
+    emitter is bound in the current context — callers (any factory module) keep
+    working without observability, never raising for a missing sink. Taxonomy and
+    payload-schema violations from a *bound* emitter are caller bugs and are logged at
+    error level, not raised, so a mistyped event name never breaks the caller's path.
     """
     if os.environ.get("FACTORY_TELEMETRY_DISABLED") == "1":
         return
-    if _active_emitter is None:
+    emitter = _active_emitter.get()
+    if emitter is None:
         logger.debug("No active telemetry emitter configured. Event '%s' dropped.", event)
         return
     try:
-        _active_emitter.emit(event, payload, level=level)
+        emitter.emit(event, payload, level=level)
     except Exception as e:
         logger.error("Telemetry emitter failed to log event '%s': %s", event, e)
+
+
+# --------------------------------------------------------------------------
+# Retention (spec §5.5)
+# --------------------------------------------------------------------------
+
+
+def enforce_indefinite_retention(target: Path | str) -> None:
+    """Reject any attempt to delete a per-cycle event log.
+
+    SSOT for the spec §5.5 invariant: per-cycle ``cycle.jsonl`` logs are kept
+    indefinitely (auditability over disk economy). A delete request aimed at a
+    ``cycle.jsonl`` (or its integrity sidecar) raises ``RetentionPolicyConflict`` so
+    the deletion never happens silently; the runbook directs operators to archive to
+    cold storage instead. Callers that legitimately reclaim space do so by archiving,
+    never by deleting in place.
+    """
+    # Matches the log itself and its integrity sidecar (cycle.jsonl.chain).
+    if Path(target).name.startswith("cycle.jsonl"):
+        raise RetentionPolicyConflict(
+            f"refusing to delete per-cycle log {target}: per-cycle logs are retained "
+            f"indefinitely (spec §5.5). Archive to cold storage instead of deleting."
+        )
 
 
 # --------------------------------------------------------------------------
@@ -333,13 +436,31 @@ class AuditQuery:
         self.ledger_db_path = Path(ledger_db_path)
 
     def by_cycle(self, cycle_id: str) -> Iterator[dict[str, Any]]:
-        """Yields all valid events recorded within a specific cycle log."""
+        """Yields all valid events recorded within a specific cycle log.
+
+        Integrity boundary (SPEC.md principle 8): before reading, the tamper-evidence
+        chain is verified. If a chain sidecar exists and disagrees with the log
+        (a line was modified, reordered, or the file was truncated), this raises
+        ``JSONLineCorrupted`` LOUDLY rather than serving a tampered audit trail. A log
+        without a sidecar is read as-is (verify_chain is a no-op).
+
+        A single mid-flush-truncated line (the benign writer-crash case) is skipped,
+        recorded to the ``corrupt.jsonl`` side log as a ``factory.telemetry.line_corrupted``
+        event carrying its ``byte_offset`` (runbook §3d), and reading continues.
+        """
         log_file = self.runs_dir / cycle_id / "cycle.jsonl"
         if not log_file.exists():
             return
 
+        # LOUD on tampering/truncation of an integrity-protected log.
+        verify_chain(log_file)
+
+        byte_offset = 0
         with open(log_file, encoding="utf-8") as f:
             for line in f:
+                line_bytes = len(line.encode("utf-8"))
+                offset_at_line_start = byte_offset
+                byte_offset += line_bytes
                 if not line.strip():
                     continue
                 try:
@@ -350,25 +471,34 @@ class AuditQuery:
                     yield record
                 except (json.JSONDecodeError, JSONLineCorrupted) as e:
                     logger.warning("Corrupt JSONL line detected in cycle %s: %s", cycle_id, e)
-                    # Side-log corruption write
-                    side_log = self.runs_dir / cycle_id / "corrupt.jsonl"
-                    try:
-                        side_log.parent.mkdir(parents=True, exist_ok=True)
-                        with open(side_log, "a", encoding="utf-8") as sf:
-                            sf.write(
-                                json.dumps(
-                                    {
-                                        "ts": datetime.datetime.now(datetime.UTC)
-                                        .isoformat()
-                                        .replace("+00:00", "Z"),
-                                        "error": str(e),
-                                        "raw_line": line,
-                                    }
-                                )
-                                + "\n"
-                            )
-                    except Exception as le:
-                        logger.error("Failed to write to side log: %s", le)
+                    self._record_line_corrupted(cycle_id, offset_at_line_start, str(e), line)
+
+    def _record_line_corrupted(
+        self, cycle_id: str, byte_offset: int, error: str, raw_line: str
+    ) -> None:
+        """Append a ``factory.telemetry.line_corrupted`` event to the cycle side log.
+
+        This is the registered side-channel event (§5.3/§6): a full taxonomy record
+        whose payload carries the ``byte_offset`` of the bad line so an auditor can
+        locate the truncation. Written to ``corrupt.jsonl`` rather than the active
+        sink because the reader has no live emitter and must not perturb the chain of
+        the log it is auditing.
+        """
+        side_log = self.runs_dir / cycle_id / "corrupt.jsonl"
+        corruption_event = {
+            "ts": datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z"),
+            "cycle_id": cycle_id,
+            "module": "factory.telemetry",
+            "level": "warn",
+            "event": "factory.telemetry.line_corrupted",
+            "payload": {"byte_offset": byte_offset, "error": error, "raw_line": raw_line},
+        }
+        try:
+            side_log.parent.mkdir(parents=True, exist_ok=True)
+            with open(side_log, "a", encoding="utf-8") as sf:
+                sf.write(redact_secrets(json.dumps(corruption_event)) + "\n")
+        except Exception as le:
+            logger.error("Failed to write to side log: %s", le)
 
     def by_hypothesis(self, hypothesis_id: HypothesisId) -> Iterator[dict[str, Any]]:
         """Resolves cycle IDs via SQLite EvidenceLedger and returns log events."""
@@ -429,6 +559,12 @@ class AggregatorReport:
 class Aggregator:
     """Optional process that tails per-cycle logs and computes program-level metrics."""
 
+    # Per-cycle unprocessed-byte backlog past which the aggregator is judged "behind
+    # tail" (spec §6 AggregatorBacklog). Infrastructure config — an operational
+    # threshold the deployment tunes via FACTORY_AGGREGATOR_BACKLOG_BYTES; the default
+    # (1 MiB) is a small fraction of a typical 100 KB–5 MB cycle log (spec §8).
+    _DEFAULT_BACKLOG_THRESHOLD_BYTES: int = 1_048_576
+
     def __init__(self, runs_dir: Path | str = "runs") -> None:
         """Initializes the Aggregator."""
         self.runs_dir = Path(runs_dir)
@@ -440,6 +576,13 @@ class Aggregator:
         self._ood_escalations = 0
         self._surrogates_evaluated = 0
         self._dollar_burn: dict[str, float] = {}
+        # Cycles found behind tail on the most recent pass: {cycle_id -> backlog_bytes}.
+        self._backlog: dict[str, int] = {}
+        self._backlog_threshold_bytes = int(
+            os.environ.get(
+                "FACTORY_AGGREGATOR_BACKLOG_BYTES", self._DEFAULT_BACKLOG_THRESHOLD_BYTES
+            )
+        )
 
         self._load_state()
 
@@ -500,7 +643,16 @@ class Aggregator:
             if file_size < offset:
                 offset = 0
             elif file_size == offset:
+                self._backlog.pop(cycle_id, None)
                 return
+
+            # Bytes appended since the last processed offset = how far behind tail this
+            # cycle is at the start of this pass (spec §6 AggregatorBacklog input).
+            backlog_bytes = file_size - offset
+            if backlog_bytes > self._backlog_threshold_bytes:
+                self._backlog[cycle_id] = backlog_bytes
+            else:
+                self._backlog.pop(cycle_id, None)
 
             with open(log_file, encoding="utf-8") as f:
                 f.seek(offset)
@@ -515,6 +667,21 @@ class Aggregator:
                 self._offsets[cycle_id] = f.tell()
         except Exception as e:
             logger.error("Failed to process cycle log %s: %s", cycle_id, e)
+
+    def check_backlog(self) -> None:
+        """Raise ``AggregatorBacklog`` if any cycle is behind tail past the threshold.
+
+        The streaming ``run`` loop never crashes itself on backlog (it keeps draining
+        and alerts via the metrics stream); a monitor or the operator calls this to
+        assert aggregator health and get the loud, actionable signal of spec §6.
+        """
+        if self._backlog:
+            worst_cycle = max(self._backlog, key=lambda cid: self._backlog[cid])
+            raise AggregatorBacklog(
+                f"aggregator is {self._backlog[worst_cycle]} bytes behind tail of "
+                f"{worst_cycle} (threshold {self._backlog_threshold_bytes}); "
+                f"{len(self._backlog)} cycle(s) backlogged"
+            )
 
     def _process_event(self, event_record: dict[str, Any]) -> None:
         event = event_record.get("event")
@@ -554,15 +721,32 @@ class Aggregator:
     def _write_metrics(self) -> None:
         snap = self.snapshot()
         self._metrics_file.parent.mkdir(parents=True, exist_ok=True)
+        now = datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z")
         try:
             with open(self._metrics_file, "a", encoding="utf-8") as f:
                 record = {
-                    "ts": datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z"),
+                    "ts": now,
                     "sycophancy_rate": snap.sycophancy_rate,
                     "ood_escalation_rate": snap.ood_escalation_rate,
                     "dollar_burn_by_module": snap.dollar_burn_by_module,
                 }
                 f.write(json.dumps(record) + "\n")
+                # Alert channel (spec §6 recovery "alert via UI"): when behind tail,
+                # record the registered factory.telemetry.aggregator_backlog event so
+                # C5 / Spec-015 consumers of metrics.jsonl surface the backlog.
+                for cycle_id, backlog_bytes in sorted(self._backlog.items()):
+                    backlog_event = {
+                        "ts": now,
+                        "cycle_id": cycle_id,
+                        "module": "factory.telemetry",
+                        "level": "warn",
+                        "event": "factory.telemetry.aggregator_backlog",
+                        "payload": {
+                            "backlog_bytes": backlog_bytes,
+                            "threshold_bytes": self._backlog_threshold_bytes,
+                        },
+                    }
+                    f.write(json.dumps(backlog_event) + "\n")
         except Exception as e:
             logger.error("Failed to write metrics output: %s", e)
 
@@ -579,5 +763,7 @@ __all__ = [
     "TelemetryEmitter",
     "aggregate_jsonl_events",
     "emit",
+    "enforce_indefinite_retention",
     "set_active_emitter",
+    "verify_chain",
 ]

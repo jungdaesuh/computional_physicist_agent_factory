@@ -1,6 +1,9 @@
 """Public interface for typed artifact models and helpers."""
 
 from factory.artifacts.api import (
+    FEATURE_SCHEMA as FEATURE_SCHEMA,
+)
+from factory.artifacts.api import (
     ArtifactHash as ArtifactHash,
 )
 from factory.artifacts.api import (
@@ -28,10 +31,22 @@ from factory.artifacts.api import (
     BudgetLedgerEntry as BudgetLedgerEntry,
 )
 from factory.artifacts.api import (
+    CheckId as CheckId,
+)
+from factory.artifacts.api import (
     CheckOutcome as CheckOutcome,
 )
 from factory.artifacts.api import (
+    CheckResult as CheckResult,
+)
+from factory.artifacts.api import (
+    ConservationTolerance as ConservationTolerance,
+)
+from factory.artifacts.api import (
     ConstraintOvershootStats as ConstraintOvershootStats,
+)
+from factory.artifacts.api import (
+    ContentDigest as ContentDigest,
 )
 from factory.artifacts.api import (
     ControlDefinition as ControlDefinition,
@@ -41,6 +56,9 @@ from factory.artifacts.api import (
 )
 from factory.artifacts.api import (
     CouncilVerdict as CouncilVerdict,
+)
+from factory.artifacts.api import (
+    CrossSimComparison as CrossSimComparison,
 )
 from factory.artifacts.api import (
     CrossSimulatorComparison as CrossSimulatorComparison,
@@ -70,6 +88,15 @@ from factory.artifacts.api import (
     FactoryError as FactoryError,
 )
 from factory.artifacts.api import (
+    FalsifiableClaim as FalsifiableClaim,
+)
+from factory.artifacts.api import (
+    FeatureSchema as FeatureSchema,
+)
+from factory.artifacts.api import (
+    FeatureSchemaDimensionError as FeatureSchemaDimensionError,
+)
+from factory.artifacts.api import (
     FidelityTier as FidelityTier,
 )
 from factory.artifacts.api import (
@@ -88,6 +115,9 @@ from factory.artifacts.api import (
     HypothesisSpec as HypothesisSpec,
 )
 from factory.artifacts.api import (
+    LimitingCaseSpec as LimitingCaseSpec,
+)
+from factory.artifacts.api import (
     PersonaName as PersonaName,
 )
 from factory.artifacts.api import (
@@ -95,6 +125,9 @@ from factory.artifacts.api import (
 )
 from factory.artifacts.api import (
     RelitigationTrigger as RelitigationTrigger,
+)
+from factory.artifacts.api import (
+    ReportSection as ReportSection,
 )
 from factory.artifacts.api import (
     RunReport as RunReport,
@@ -119,6 +152,9 @@ from factory.artifacts.api import (
 )
 from factory.artifacts.api import (
     ValidationResult as ValidationResult,
+)
+from factory.artifacts.api import (
+    ValidationVerdict as ValidationVerdict,
 )
 from factory.artifacts.api import __all__ as __all__
 from factory.artifacts.api import (

@@ -18,11 +18,13 @@ from factory.council.errors import (
     OpenRouterError,
     PersonaRefusal,
 )
+from factory.council.health import verify_lineup_health
 from factory.council.types import (
     CalibrationReport,
     CouncilContext,
     CouncilContextValue,
     CouncilLineup,
+    CouncilThresholds,
     ModelSpec,
     ProbeResult,
 )
@@ -33,10 +35,12 @@ __all__ = [
     "Council",
     "CouncilContext",
     "CouncilContextValue",
+    "CouncilThresholds",
     "ModelSpec",
     "CouncilLineup",
     "CalibrationReport",
     "ProbeResult",
+    "verify_lineup_health",
     "CouncilError",
     "CouncilSycophancyDetected",
     "ChairmanDissentOmission",

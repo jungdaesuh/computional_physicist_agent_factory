@@ -136,6 +136,7 @@ class _ArtifactBase(BaseModel):
     artifact_type: str
     created_at: datetime
     provenance_hash: ArtifactHash
+    schema_version: int = 1                    # envelope/migration version; excluded from the content hash (§5.1)
     parent_hashes: tuple[ArtifactHash, ...] = Field(default_factory=tuple)
 
     @classmethod
@@ -149,12 +150,13 @@ class _ArtifactBase(BaseModel):
     def to_canonical_json(self) -> bytes:
         """Deterministic JSON serialization for hashing.
 
-        Excludes provenance_hash and created_at, sorts keys, strips whitespace,
-        and rejects NaN/Infinity.
+        Excludes the four content-identity envelope fields (provenance_hash,
+        created_at, schema_version, surprise_bits — see §5.1), sorts keys, strips
+        whitespace, and rejects NaN/Infinity.
         """
 
     def compute_hash(self) -> ArtifactHash:
-        """SHA-256 of canonical JSON excluding provenance_hash and created_at."""
+        """SHA-256 of canonical JSON over content fields (envelope set excluded; §5.1)."""
 
     def verify_self(self) -> None:
         """Raise ArtifactProvenanceMismatch if compute_hash() != self.provenance_hash."""
@@ -555,11 +557,15 @@ The thirteen artifacts and their producer / consumer map (mirrors FIX_PLAN §1 +
 ```python
 def compute_hash(artifact: _ArtifactBase) -> ArtifactHash:
     # 1. Serialize to canonical JSON: sorted keys, no whitespace, UTF-8.
-    # 2. Exclude provenance_hash and created_at fields from the serialization.
+    # 2. Exclude the envelope/post-hoc-metadata fields from the serialization
+    #    (the content-identity exclusion set; see below).
     # 3. allow_nan=False: NaN and Infinity raise ArtifactSerializationError at serialize-time,
     #    surfacing upstream physics bugs instead of producing an unparseable artifact.
     # 4. SHA-256 over the resulting bytes.
-    payload = artifact.model_dump(exclude={"provenance_hash", "created_at"}, mode="json")
+    payload = artifact.model_dump(
+        exclude={"provenance_hash", "created_at", "schema_version", "surprise_bits"},
+        mode="json",
+    )
     canonical = json.dumps(
         payload,
         sort_keys=True,
@@ -571,6 +577,23 @@ def compute_hash(artifact: _ArtifactBase) -> ArtifactHash:
 ```
 
 The hash is set at construction-time via a model validator. Tampering is detected by `verify_self()`.
+
+**Content-identity exclusion set (the four envelope fields).** The hash covers an
+artifact's *content*; four fields are envelope/post-hoc metadata that are **not** part
+of content identity and are therefore excluded from the canonical payload:
+
+| Excluded field | Why it is not content identity |
+| :--- | :--- |
+| `provenance_hash` | The digest itself — it cannot hash its own output. |
+| `created_at` | Audit timestamp; stamped at write time, never part of the content. |
+| `schema_version` | Envelope/migration version. A v1 payload and the *same* payload after forward-migration to a later schema version MUST hash identically, or every migrated legacy artifact would fail `verify_self()` and read as corrupt. `schema_version` is migration machinery the original v1 producer never hashed over (see §9 Schema versioning). |
+| `surprise_bits` | Bayesian-surprise score computed/updated *after* an `EvidenceLedgerEntry` is written (spec 016 Strategy Archive, in place). It is **informational, not gating** (SPEC.md §8): two ledger entries differing only in `surprise_bits` are the *same* scientific result and MUST share a content hash, else scoring would poison provenance. Present only on `EvidenceLedgerEntry`; `exclude=` silently ignores it on the other twelve artifacts. |
+
+`provenance_hash` and `created_at` are the universal envelope pair; `schema_version`
+and `surprise_bits` are excluded for the migration-round-trip and post-hoc-mutability
+reasons above. Additive-since-v1 optional fields are *also* dropped from the hash while
+they hold their default (the backward-compatibility invariant), so adding a field never
+perturbs the hash of an artifact that does not use it.
 
 **RFC 8785 approximation caveat.** This serializer approximates [RFC 8785 JSON Canonicalization Scheme](https://www.rfc-editor.org/rfc/rfc8785) but is *not* strictly compliant. Two known deviations:
 
@@ -598,9 +621,33 @@ Callers MUST use `tuple[...]` (or `frozenset[...]`) for sequence fields where de
 
 For code paths that build hash strings *outside* a Pydantic model (e.g., low-level utilities), the explicit class form `ArtifactHashStr(str)` is provided; its constructor raises `ArtifactHashFormatError` for invalid input.
 
-### 5.4 Parent-hash chains
+### 5.4 Provenance-edge chains
 
-`parent_hashes` on every artifact records its provenance lineage. `verify-chain` CLI walks backward from a `RunReport` through `EvidenceLedgerEntry`, `CouncilVerdict`s, `ExperimentSpec`, `ValidationResult` (when present), `SurrogateProbeResult` (when present), `HypothesisSpec`, `GapCandidate` — verifying each step's hash and parent links.
+Production lineage rides **typed hash fields**, not `parent_hashes` alone. Besides the
+universal `parent_hashes`, artifacts link to one another through `ArtifactHash`-typed
+edges: `EvidenceLedgerEntry.council_verdict_hashes` + `run_report_hash`,
+`ValidationResult.experiment_spec_hash` + `input_hashes_used`,
+`HypothesisSpec.parent_gap_hash`, `RunReport.embedded_council_verdict_hashes`, and
+`SurrogateProbeResult.experiment_spec_hash` + `training_set_hash`.
+
+`verify-chain` therefore walks the **full typed-edge graph**, not just `parent_hashes`.
+Each artifact exposes its outgoing edge set via `provenance_edge_hashes()` — the union
+of every field typed as `ArtifactHash`, `ArtifactHash | None`, or
+`tuple[ArtifactHash, ...]` (the artifact's own `provenance_hash` is its identity, not an
+edge, and nested sub-model input fingerprints such as `ProvenanceBlock.input_hash` are
+not artifact-graph edges). The CLI seeds the walk from every artifact tagged with the
+target `hypothesis_id`, then BFS-traverses the union edge set from `RunReport` /
+`EvidenceLedgerEntry` through `CouncilVerdict`s, `ExperimentSpec`, `ValidationResult`
+(when present), `SurrogateProbeResult` (when present), `HypothesisSpec`, `GapCandidate`
+— loading and re-hashing each reached artifact and confirming every edge resolves to a
+present artifact.
+
+**Integrity boundary.** Any hash mismatch, dangling edge, or missing artifact along the
+typed-link graph fails LOUD (`ArtifactProvenanceMismatch` / `ArtifactValidationError`).
+Walking only `parent_hashes` would be a false-assurance boundary: an artifact referenced
+solely through a typed edge (e.g. a tampered `CouncilVerdict` reached via
+`council_verdict_hashes`) would never be loaded and the chain would verify PASS despite
+the tamper.
 
 ## 6. Failure Modes
 

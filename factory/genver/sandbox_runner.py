@@ -139,6 +139,15 @@ def _apply_linux_hardening() -> None:
 # blocked from requesting any NEW disallowed top-level package.
 _PREWARM_PACKAGES = ("numpy", "scipy", "sympy", "pandas")
 
+# Pure-Python stdlib modules on the allowlist lazily pull in private C-accelerator
+# top-level modules (e.g. `json` -> `_json`, `random` -> `_random`,
+# `collections` -> `_collections`) that are NOT themselves on the allowlist and
+# would otherwise trip the default-deny finder on first use. Pre-importing every
+# allowlisted module at bootstrap (BEFORE the finder installs) caches those
+# accelerators in sys.modules so the agent's curated toolbox is actually usable;
+# anything OFF the allowlist is still default-denied. These modules are the
+# explicitly-curated safe set, so eager import has no security cost.
+
 
 class _DenyImportFinder(importlib.abc.MetaPathFinder):
     """Reject any NEW top-level import whose package is not on the allowlist.
@@ -169,12 +178,14 @@ class _DenyImportFinder(importlib.abc.MetaPathFinder):
 
 
 def _install_import_allowlist(allowed: frozenset[str]) -> None:
-    # Pre-warm heavy allowlisted packages so their transitive closure is cached.
-    for name in _PREWARM_PACKAGES:
-        if name in allowed:
-            # Optional dep absent in this environment is harmless — skip it.
-            with contextlib.suppress(ImportError):
-                __import__(name)
+    # Pre-warm heavy allowlisted packages so their transitive closure is cached,
+    # then every other allowlisted module so its private C-accelerators (e.g.
+    # `_json`) are cached too. Both run BEFORE the deny-finder installs, so the
+    # curated toolbox imports freely while anything off the allowlist is denied.
+    for name in (*_PREWARM_PACKAGES, *sorted(allowed)):
+        # Optional dep absent in this environment is harmless — skip it.
+        with contextlib.suppress(ImportError):
+            __import__(name)
     # Prepend so our finder vetoes before the normal path/frozen finders run.
     sys.meta_path.insert(0, _DenyImportFinder(allowed))
 

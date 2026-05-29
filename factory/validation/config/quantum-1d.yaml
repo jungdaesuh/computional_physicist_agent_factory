@@ -1,0 +1,50 @@
+# Validation portfolio config — quantum-1d domain (spec 009 §4).
+# Tuned to the two real quantum-1d adapters (Schrodinger FD + Numerov). The two
+# conservation invariants are the wavefunction normalisation (integral|psi|^2 - 1)
+# and the virial theorem residual; div_B / energy-drift do not apply here. This is
+# an equilibrium (time-independent) domain, so CFL skips with reason.
+domain: quantum-1d
+
+conservation_tolerances:
+  - invariant: normalization_residual
+    threshold: 1.0e-6
+    kind: absolute
+  - invariant: virial_residual
+    threshold: 1.0e-4
+    kind: absolute
+
+solver_residual_tolerance: 1.0e-3
+solver_max_iter_fraction: 1.0
+
+richardson_required_order: 2.0
+richardson_tolerance_factor: 1.0e-3
+refinement_required: true
+
+# Equilibrium code: CFL does not apply (the adapter is time_dependent=False).
+cfl_max: 0.5
+
+symmetry_tolerance: 1.0e-3
+symmetry_case_count: 5
+
+limiting_cases:
+  # Free-particle (V->0) limit. For a particle confined to a finite Dirichlet box
+  # the kinetic-confinement floor pi^2/(2 L^2) is small-but-nonzero and O(box
+  # scale) ~ 0.3 on the coarse limit grid, NOT exactly zero; the tolerance bounds
+  # the recovered energy to that confinement floor (the analytic anchor is 0).
+  - name: free_particle_limit
+    transform_fn: factory.validation.limits:free_particle_energy
+    expected_observable_fn: factory.validation.limits:free_particle_energy
+    tolerance: 5.0e-1
+
+min_seeds: 3
+recommended_seeds: 10
+max_relative_std: 0.05
+max_absolute_std: 1.0e-3
+near_zero_threshold: 1.0e-6
+ci_method: bootstrap
+bootstrap_resamples: 2000
+
+require_cross_simulator: false
+reweight_when_cross_sim_missing: true
+
+precision_floor: 1.0e-15

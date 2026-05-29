@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from factory.genver.tools import GenVerToolName, ToolCall, ToolValidation, validate_tool_call
+from factory.genver.tools import TERMINAL_TOOLS, ToolCall, ToolValidation, validate_tool_call
 
 MAX_TURNS = 25
 
@@ -99,7 +99,7 @@ def run_turn_loop(
             observation=observation,
         )
         records = (*state.records, record)
-        if request.tool_call.name == GenVerToolName.FINISH:
+        if request.tool_call.name in TERMINAL_TOOLS:
             return TurnLoopResult(TurnStatus.FINISHED, records, observation.content)
         state = TurnLoopState(prompt=state.prompt, records=records)
 

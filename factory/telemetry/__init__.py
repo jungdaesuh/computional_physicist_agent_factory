@@ -9,6 +9,7 @@ from factory.telemetry.api import (
     KNOWN_NAMESPACES,
     Aggregator,
     AuditQuery,
+    EventLevel,
     EventRegistry,
     TelemetryEmitter,
     emit,
@@ -38,6 +39,7 @@ __all__ = [
     "TelemetryEmitter",
     "set_active_emitter",
     "emit",
+    "EventLevel",
     "AuditQuery",
     "Aggregator",
 ]

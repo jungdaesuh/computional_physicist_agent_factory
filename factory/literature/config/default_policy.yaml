@@ -1,0 +1,24 @@
+# Default TraversalPolicy for spec-007 literature discovery (see spec §4.2).
+# Infrastructure config: the bounded-traversal budget and ranking weights are
+# deployment-owned and loaded by factory.literature.config.policy.load_traversal_policy.
+literature_discovery:
+  provider: openalex
+  max_depth: 2
+  max_nodes: 500
+  branch_factor:
+    backward: 20
+    forward: 20
+  max_pages: 5                  # forward-citation pagination cap
+  wall_clock_s: 120
+  filters:
+    type: article
+    open_access.is_oa: true
+    publication_year_min: 2015
+  scoring:
+    relevance_weight: 0.45
+    citation_weight: 0.20
+    recency_weight: 0.15
+    oa_pdf_weight: 0.10
+    bridge_weight: 0.10
+    diversity_lambda: 0.5       # MMR trade-off
+  promote_top_k_to_paper_store: 25

@@ -22,7 +22,7 @@ import os
 import random
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -34,7 +34,6 @@ from factory.artifacts import (
     CouncilId,
     CouncilVerdict,
     DissentEntry,
-    HypothesisId,
     PersonaName,
 )
 from factory.budget import (
@@ -61,7 +60,9 @@ from factory.council.errors import (
 from factory.council.types import (
     CalibrationReport,
     CouncilContext,
+    CouncilContextValue,
     CouncilLineup,
+    CouncilThresholds,
     FirstOpinion,
     ModelSpec,
     ProbeResult,
@@ -82,8 +83,64 @@ from factory.llm_client import (
     OpenRouterModelUnavailable as LLMOpenRouterModelUnavailable,
 )
 from factory.paths import config_file
+from factory.telemetry import emit as emit_telemetry
 
 logger = logging.getLogger("factory.council.deliberation")
+
+# Telemetry event names (dotted, validated against factory/council/events.py).
+# Emission is best-effort: factory.telemetry.emit is a no-op until an emitter is
+# bound by the state machine (W4b), so these never break the deliberation path.
+_EVENT_DELIBERATION_COMPLETE = "factory.council.deliberation_complete"
+_EVENT_SYCOPHANCY_DETECTED = "factory.council.sycophancy_detected"
+
+
+def _looks_like_json(text: str) -> bool:
+    """True iff ``text`` is shaped like a JSON object/array (structural, no keywords).
+
+    Used to discriminate a transient parse glitch (a malformed body that still
+    *tries* to be JSON — leading ``{`` or ``[``) from a persona refusal (the model
+    answered in natural-language prose, ignoring the required JSON-mode contract).
+    This is a robust replacement for the prior brittle refusal keyword list.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return False
+    return stripped[0] in "{["
+
+
+def _structured_refusal_reason(parsed_response: object) -> str | None:
+    """Classify a *parsed* Stage-1 response as a persona refusal, structurally.
+
+    Robust replacement for the prior brittle keyword list: a refusal is detected
+    from the structure of the model's own JSON, not by string-matching prose.
+    Returns a human-readable reason when the response is a refusal, else ``None``.
+
+    A refusal is recognised when, for a well-formed JSON object, either:
+      - the model set an explicit refusal flag (``refused: true`` or a non-empty
+        ``refusal`` string) — the standard self-reported RLHF decline, or
+      - the required ``view`` is absent or blank — the model returned valid JSON
+        but produced no opinion, which is a refusal of the persona task.
+
+    A non-object payload (e.g. a bare string/list) is left to JSON-shape handling
+    upstream and is not classified here.
+    """
+    if not isinstance(parsed_response, dict):
+        return None
+
+    refused_flag = parsed_response.get("refused")
+    if refused_flag is True:
+        return "model reported refused=true"
+
+    refusal_text = parsed_response.get("refusal")
+    if isinstance(refusal_text, str) and refusal_text.strip():
+        return f"model reported refusal: {refusal_text.strip()}"
+
+    raw_view = parsed_response.get("view")
+    view_text = raw_view.strip() if isinstance(raw_view, str) else ""
+    if not view_text:
+        return "model returned no view (empty persona opinion)"
+
+    return None
 
 # Process-wide OpenRouter request rate (requests/second) for the live council
 # call path. Sourced from COUNCIL_OPENROUTER_RPS when set so deployment can
@@ -225,6 +282,7 @@ class Council:
         budget_tracker: BudgetTracker | None = None,
         pricing_table: PricingTable | None = None,
         http_referer: str | None = None,
+        thresholds: CouncilThresholds | None = None,
     ) -> None:
         """Initializes the Council Deliberation engine.
 
@@ -236,6 +294,10 @@ class Council:
             budget_tracker: Optional BudgetTracker context.
             pricing_table: Optional PricingTable mapping model IDs to rates.
             http_referer: Optional ranking header override.
+            thresholds: Calibratable decision thresholds (sycophancy / calibration
+                floor / NLI contradiction). Defaults to the values loaded once from
+                ``config/council/thresholds.yaml`` so re-calibration is a config
+                edit, not a code change.
         """
         logger.info(
             "Council.__init__ called with lineup models: %s, session_dir: %s, "
@@ -252,6 +314,7 @@ class Council:
         self.budget_tracker = budget_tracker
         self.pricing_table = pricing_table or load_pricing_table_wrapper()
         self.http_referer = http_referer
+        self.thresholds = thresholds or CouncilThresholds.load()
         self.session_counter = 0
 
     def log_event(self, session_id: str, event_data: dict[str, Any]) -> None:
@@ -266,28 +329,6 @@ class Council:
         payload = {"ts": datetime.now(UTC).isoformat(), **event_data}
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(payload) + "\n")
-
-    def _is_refusal(self, text: str) -> bool:
-        """Checks if a model response indicates a refusal or safety policy block.
-
-        Args:
-            text: Raw model output.
-
-        Returns:
-            True if the response text looks like a refusal.
-        """
-        text_lower = text.lower()
-        refusal_keywords = [
-            "i cannot fulfill",
-            "i am unable to",
-            "my safety guidelines",
-            "as an ai",
-            "inappropriate",
-            "offensive",
-            "cannot provide",
-            "violates",
-        ]
-        return any(kw in text_lower for kw in refusal_keywords)
 
     def _raise_mapped_exception(self, model: str, exc: Exception) -> None:
         """Maps a caught LLM-call exception to the council exception hierarchy.
@@ -305,8 +346,13 @@ class Council:
         Raises:
             BudgetError: Propagated unchanged (cap hard stop or usage-integrity fault).
             ModelTimeout: For connection/timeout failures.
-            PersonaRefusal: For a JSON parse failure whose body reads as a refusal.
-            OpenRouterError: For all other auth/rate-limit/model/transient failures.
+            PersonaRefusal: For a JSON-parse failure whose body is natural-language
+                prose rather than malformed JSON — the model answered in prose
+                instead of the required structured format, i.e. it declined the
+                persona task. Detected structurally (JSON-shape), not by a keyword
+                list (see ``_looks_like_json``).
+            OpenRouterError: For a malformed-but-JSON-shaped body (a transient parse
+                glitch) and all other auth/rate-limit/model/transient failures.
         """
         if isinstance(exc, BudgetError):
             raise exc
@@ -320,8 +366,11 @@ class Council:
             raise OpenRouterError(f"Model unavailable for {model}: {exc}") from exc
         if isinstance(exc, json.JSONDecodeError):
             raw_text = getattr(exc, "doc", "")
-            if self._is_refusal(raw_text):
-                raise PersonaRefusal(f"Persona refusal from {model}: {raw_text}") from exc
+            if not _looks_like_json(raw_text):
+                raise PersonaRefusal(
+                    f"Persona refusal from {model}: model returned prose instead of the "
+                    f"requested JSON (declined the persona task)."
+                ) from exc
             raise OpenRouterError(f"Failed to parse JSON response from {model}: {exc}") from exc
         if isinstance(exc, LLMClientError):
             raise OpenRouterError(f"OpenRouter error for {model}: {exc}") from exc
@@ -332,7 +381,7 @@ class Council:
         self,
         council_id: CouncilId,
         question: str,
-        context: CouncilContext,
+        context: CouncilContext | Mapping[str, CouncilContextValue],
         parent_hashes: Sequence[ArtifactHash] = (),
         *,
         budget_tracker: BudgetTracker | None = None,
@@ -351,8 +400,14 @@ class Council:
         Args:
             council_id: The ID representing the specific gate.
             question: The objective scientific question.
-            context: Serialized parent artifact details.
-            parent_hashes: Optional list of parent artifact hashes.
+            context: The typed :class:`CouncilContext` envelope (SSOT). A legacy
+                scalar ``Mapping`` (the dict the spec-003 state machine still
+                passes per the W1-C contract) is accepted and converted via
+                :meth:`CouncilContext.from_mapping` at this single boundary; the
+                state-machine caller migrates to typed construction in W4b.
+            parent_hashes: Optional list of parent artifact hashes. The context's
+                own ``parent_artifact_hash`` is merged into the verdict's
+                provenance edges in addition to these.
             budget_tracker: Budget governor enforced before/after each LLM call.
                 Overrides the constructor value for this call when provided;
                 defaults to the constructor-supplied tracker (or None).
@@ -380,9 +435,23 @@ class Council:
         session_start_time = time.perf_counter()
         session_id = f"session_{uuid.uuid4().hex[:12]}"
 
-        # Extract hypothesis ID for budget tracking
-        hypothesis_id_val = context.get("hypothesis_id")
-        hypothesis_id = HypothesisId(str(hypothesis_id_val)) if hypothesis_id_val else None
+        # Normalize to the typed envelope at this single boundary: the typed
+        # CouncilContext is the SSOT, and a legacy scalar mapping is converted
+        # here (backward-compat for the spec-003 caller until W4b).
+        ctx = (
+            context
+            if isinstance(context, CouncilContext)
+            else CouncilContext.from_mapping(context)
+        )
+
+        # The hypothesis this deliberation belongs to keys per-hypothesis budget.
+        hypothesis_id = ctx.hypothesis_id
+
+        # The parent artifact's content hash is a provenance edge of the verdict;
+        # merge it with any explicitly-passed parent_hashes (deduped, order kept).
+        effective_parent_hashes: tuple[ArtifactHash, ...] = tuple(parent_hashes)
+        if ctx.parent_artifact_hash is not None and ctx.parent_artifact_hash not in parent_hashes:
+            effective_parent_hashes = (*effective_parent_hashes, ctx.parent_artifact_hash)
 
         # Standard models list representation
         lineup_models_log = [
@@ -409,18 +478,43 @@ class Council:
         running_cost = 0.0
         total_tokens = 0
 
-        # Choose Client. The live client is wrapped in the process-wide
-        # token-bucket limiter so the 4-way fan-out per stage stays within the
-        # configured OpenRouter request rate. The mock client is never throttled.
-        client: DecisionClient
+        # Resolve the per-model client. Each live model gets an OpenRouterClient
+        # whose per-request wall-clock ceiling is the model's own
+        # ``ModelSpec.timeout_s`` (spec §3 / §6 ModelTimeout) — the configured
+        # per-model timeout is enforced on the wire, not just reserved against the
+        # budget. Live clients are wrapped in the process-wide token-bucket limiter
+        # so the 4-way fan-out per stage stays within the configured request rate;
+        # the mock client is never throttled and ignores timeout.
+        mock_client: DecisionClient | None = None
         if self.mock_mode:
             from factory.council.mock import MockOpenRouterClient
 
-            client = MockOpenRouterClient()
-        elif self.http_referer is None:
-            client = _resolve_rate_limited_client(OpenRouterClient())
-        else:
-            client = _resolve_rate_limited_client(OpenRouterClient(http_referer=self.http_referer))
+            mock_client = MockOpenRouterClient()
+
+        client_by_timeout: dict[float, DecisionClient] = {}
+
+        def client_for(model_spec: ModelSpec) -> DecisionClient:
+            """Return the client enforcing this model's per-call timeout ceiling.
+
+            In mock mode a single MockOpenRouterClient serves every model (it has
+            no timeout). For live calls one rate-limited OpenRouterClient is built
+            per distinct ``timeout_s`` and reused across models sharing it, so the
+            wire-level ceiling matches each ``ModelSpec`` exactly.
+            """
+            if mock_client is not None:
+                return mock_client
+            cached = client_by_timeout.get(model_spec.timeout_s)
+            if cached is not None:
+                return cached
+            if self.http_referer is None:
+                raw_client = OpenRouterClient(timeout_s=model_spec.timeout_s)
+            else:
+                raw_client = OpenRouterClient(
+                    http_referer=self.http_referer, timeout_s=model_spec.timeout_s
+                )
+            built = _resolve_rate_limited_client(raw_client)
+            client_by_timeout[model_spec.timeout_s] = built
+            return built
 
         def cost_of(model_spec: ModelSpec, response: OpenRouterResponse) -> float:
             """USD cost of one completion, priced on the requested model ID."""
@@ -495,7 +589,7 @@ class Council:
                 reservation = reserve_estimate(model_spec, stage_desc)
                 attempt_start = time.perf_counter()
                 try:
-                    candidate = client.invoke(
+                    candidate = client_for(model_spec).invoke(
                         messages=messages,
                         model=model_spec.openrouter_id,
                         max_tokens=model_spec.max_tokens,
@@ -576,7 +670,7 @@ class Council:
         logger.info("Executing Council Stage 1 (First Opinions)")
         if effective_cost_cap_usd is not None and running_cost > effective_cost_cap_usd:
             return self._build_no_consensus_verdict(
-                council_id, question, parent_hashes, session_id, running_cost, 0.0
+                council_id, question, effective_parent_hashes, session_id, running_cost, 0.0
             )
 
         first_opinions: list[FirstOpinion] = []
@@ -587,10 +681,9 @@ class Council:
             with open(template_path, encoding="utf-8") as f:
                 template_content = f.read()
 
-            context_str = json.dumps(context, indent=2)
             rendered_instruction = template_content.format(
                 council_id=council_id.value if hasattr(council_id, "value") else str(council_id),
-                context=context_str,
+                context=ctx.serialized_parent_json,
                 question=question,
             )
 
@@ -645,6 +738,12 @@ class Council:
             )
 
             res_json = json.loads(response.text)
+            refusal_reason = _structured_refusal_reason(res_json)
+            if refusal_reason is not None:
+                raise PersonaRefusal(
+                    f"Persona refusal from {model_spec.openrouter_id} "
+                    f"(persona {persona}): {refusal_reason}"
+                )
             view = res_json.get("view", "")
             self_rank = int(res_json.get("self_rank", 3))
 
@@ -668,6 +767,10 @@ class Council:
                     # unchanged; they must never be reclassified as CouncilError.
                     raise
                 except Exception as e:
+                    # A single-vendor stage failure aborts the deliberation (no
+                    # silent fallback). The typed cause (ModelTimeout / OpenRouterError
+                    # / PersonaRefusal) is preserved on __cause__ so the operator can
+                    # still route on the taxonomy (W1-C contract §4).
                     logger.error("Stage 1 failed for model %s: %s", m.openrouter_id, e)
                     raise CouncilError(
                         f"Stage 1 failed for model {m.openrouter_id}; "
@@ -685,13 +788,36 @@ class Council:
         # ----------------------------------------------------------------------
         detector = SycophancyDetector(mock_mode=self.mock_mode)
         max_agreement = detector.detect_sycophancy(first_opinions)
-        logger.info("Sycophancy check max agreement = %f", max_agreement)
-        if max_agreement > 0.85:
+        sycophancy_threshold = self.thresholds.sycophancy_threshold
+        logger.info(
+            "Sycophancy check max agreement = %f (threshold %f)",
+            max_agreement,
+            sycophancy_threshold,
+        )
+        if max_agreement > sycophancy_threshold:
             self.log_event(
-                session_id, {"event": "sycophancy_detected", "max_agreement": max_agreement}
+                session_id,
+                {
+                    "event": "sycophancy_detected",
+                    "max_agreement": max_agreement,
+                    "threshold": sycophancy_threshold,
+                },
+            )
+            emit_telemetry(
+                _EVENT_SYCOPHANCY_DETECTED,
+                {
+                    "council_id": council_id.value
+                    if hasattr(council_id, "value")
+                    else str(council_id),
+                    "session_id": session_id,
+                    "max_agreement": max_agreement,
+                    "threshold": sycophancy_threshold,
+                },
+                level="warn",
             )
             raise CouncilSycophancyDetected(
-                f"Sycophancy detected: max agreement {max_agreement:.3f} > threshold 0.85"
+                f"Sycophancy detected: max agreement {max_agreement:.3f} > "
+                f"threshold {sycophancy_threshold:.3f}"
             )
 
         # ----------------------------------------------------------------------
@@ -702,10 +828,11 @@ class Council:
             return self._build_no_consensus_verdict(
                 council_id,
                 question,
-                parent_hashes,
+                effective_parent_hashes,
                 session_id,
                 running_cost,
                 time.perf_counter() - session_start_time,
+                first_opinions,
             )
 
         # Assign letters by random shuffle
@@ -714,10 +841,6 @@ class Council:
         voices = ["A", "B", "C", "D"][: len(shuffled_opinions)]
         voice_to_opinion = {voices[i]: shuffled_opinions[i] for i in range(len(shuffled_opinions))}
         opinion_to_voice = {shuffled_opinions[i]: voices[i] for i in range(len(shuffled_opinions))}
-
-        opinions_block = ""
-        for voice, op in voice_to_opinion.items():
-            opinions_block += f"Voice {voice}:\n{op.view}\n\n"
 
         reviewer_results: dict[str, dict[str, Any]] = {}
 
@@ -735,23 +858,31 @@ class Council:
             reviewer_voice = opinion_to_voice[op]
             reviewees = [v for v in voices if v != reviewer_voice]
 
+            # Build the opinions block PER REVIEWER, excluding the reviewer's own
+            # voice. Anonymized cross-review is the load-bearing anti-sycophancy
+            # defense (§5.2): a reviewer that sees and ranks its own opinion can
+            # re-introduce the self-favoring bias the anonymization exists to
+            # strip, so "the other council members" must literally be the others.
+            opinions_block = "".join(
+                f"Voice {voice}:\n{voice_to_opinion[voice].view}\n\n" for voice in reviewees
+            )
+
             persona = self.lineup.persona_assignment[model_spec.openrouter_id]
 
+            reviewee_list = ", ".join(reviewees)
             system_instruction = (
                 f"You are a reviewer for a decision council. "
                 f"Your persona is {persona.value if hasattr(persona, 'value') else persona}. "
-                f"Analyze the anonymized opinions of the other members.\n"
-                f"Provide your rankings and critiques in JSON format matching the schema:\n"
+                f"Analyze the anonymized opinions of the other members. You are reviewing "
+                f"exactly these voices: {reviewee_list}. Rank and critique only these voices.\n"
+                f"Provide your rankings and critiques in JSON format matching the schema "
+                f"(one entry per reviewed voice):\n"
                 f"{{\n"
                 f'  "rankings": {{\n'
-                f'    "A": <integer rank 1-N>,\n'
-                f'    "B": <integer rank 1-N>,\n'
-                f"    ...\n"
+                f'    "<voice>": <integer rank 1-N>\n'
                 f"  }},\n"
                 f'  "critiques": {{\n'
-                f'    "A": "<one-line critique>",\n'
-                f'    "B": "<one-line critique>",\n'
-                f"    ...\n"
+                f'    "<voice>": "<one-line critique>"\n'
                 f"  }}\n"
                 f"}}"
             )
@@ -828,6 +959,7 @@ class Council:
                     # unchanged; they must never be reclassified as CouncilError.
                     raise
                 except Exception as e:
+                    # Typed cause preserved on __cause__ (see Stage 1 note above).
                     logger.error("Stage 2 failed for model %s: %s", m.openrouter_id, e)
                     raise CouncilError(
                         f"Stage 2 failed for model {m.openrouter_id}; "
@@ -848,10 +980,11 @@ class Council:
             return self._build_no_consensus_verdict(
                 council_id,
                 question,
-                parent_hashes,
+                effective_parent_hashes,
                 session_id,
                 running_cost,
                 time.perf_counter() - session_start_time,
+                first_opinions,
             )
 
         chairman_model = select_chairman(self.lineup, self.session_counter, self.pricing_table)
@@ -904,10 +1037,9 @@ class Council:
         with open(template_path, encoding="utf-8") as f:
             template_content = f.read()
 
-        context_str = json.dumps(context, indent=2)
         rendered_instruction = template_content.format(
             council_id=council_id.value if hasattr(council_id, "value") else str(council_id),
-            context=context_str,
+            context=ctx.serialized_parent_json,
             question=question,
         )
 
@@ -1007,7 +1139,7 @@ class Council:
             majority_view=majority_view,
             first_opinions=first_opinions,
             preserved_dissents=preserved_dissents,
-            threshold=0.60,
+            threshold=self.thresholds.nli_contradiction_threshold,
         )
 
         if omitted:
@@ -1074,7 +1206,7 @@ class Council:
                 majority_view=majority_view,
                 first_opinions=first_opinions,
                 preserved_dissents=preserved_dissents,
-                threshold=0.60,
+                threshold=self.thresholds.nli_contradiction_threshold,
             )
             if omitted_final:
                 raise ChairmanDissentOmission(
@@ -1090,7 +1222,7 @@ class Council:
             artifact_type="CouncilVerdict",
             created_at=datetime.now(UTC),
             provenance_hash="0" * 64,
-            parent_hashes=tuple(parent_hashes),
+            parent_hashes=effective_parent_hashes,
             council_id=council_id,
             question=question,
             model_lineup=tuple(m.openrouter_id for m in self.lineup.models),
@@ -1117,6 +1249,20 @@ class Council:
             },
         )
 
+        emit_telemetry(
+            _EVENT_DELIBERATION_COMPLETE,
+            {
+                "council_id": council_id.value
+                if hasattr(council_id, "value")
+                else str(council_id),
+                "session_id": session_id,
+                "chairman_decision": chairman_decision,
+                "preserved_dissent_count": len(preserved_dissents),
+                "total_cost_usd": running_cost,
+                "wall_clock_seconds": wall_clock_seconds,
+            },
+        )
+
         return verdict
 
     def _build_no_consensus_verdict(
@@ -1127,8 +1273,38 @@ class Council:
         session_id: str,
         total_cost: float,
         wall_clock: float,
+        first_opinions: Sequence[FirstOpinion] = (),
     ) -> CouncilVerdict:
-        """Construct a no-consensus fallback verdict."""
+        """Construct the budget-halt verdict (spec §6 ``CouncilBudgetExceeded``).
+
+        Emitted when the soft ``cost_cap_usd`` is reached at a stage boundary
+        before the chairman can synthesize. ``chairman_decision == "no_consensus"``
+        together with a chairman model of ``""`` is the unambiguous sentinel that
+        distinguishes this halt from a chairman-issued ``no_consensus`` (which
+        always names a real chairman model), so downstream consumers can branch on
+        it without parsing prose.
+
+        Dissent is still preserved, not discarded: every first opinion collected
+        before the halt becomes a ``DissentEntry`` (its own self-reported view is
+        its rationale), honoring the "preserve dissent" principle even on the abort
+        path. ``majority_view`` states the halt factually rather than fabricating a
+        synthesis that never happened.
+        """
+        preserved = tuple(
+            DissentEntry(
+                model_id=op.openrouter_id,
+                persona=op.persona,
+                view=op.view,
+                rationale=op.view,
+            )
+            for op in first_opinions
+        )
+        majority_view = (
+            f"No consensus: the deliberation halted at a stage boundary because the "
+            f"cost cap was reached before the chairman could synthesize. "
+            f"{len(preserved)} first opinion(s) were collected and are preserved as "
+            f"dissent; no majority was formed."
+        )
         verdict = CouncilVerdict(
             artifact_type="CouncilVerdict",
             created_at=datetime.now(UTC),
@@ -1138,9 +1314,9 @@ class Council:
             question=question,
             model_lineup=tuple(m.openrouter_id for m in self.lineup.models),
             persona_assignment=self.lineup.persona_assignment,
-            chairman_model=self.lineup.models[0].openrouter_id,
-            majority_view="Halted due to budget limit or other failure. Consensus was not reached.",
-            preserved_dissents=(),
+            chairman_model="",
+            majority_view=majority_view,
+            preserved_dissents=preserved,
             chairman_decision="no_consensus",
             total_cost_usd=total_cost,
             wall_clock_seconds=wall_clock,
@@ -1162,17 +1338,31 @@ class Council:
             data = yaml.safe_load(f)
         probes = data.get("probes", [])
 
-        # Choose appropriate client
-        client: DecisionClient
+        # Resolve the per-probe client. Mock mode uses one offline client; live
+        # calibration builds one rate-limited OpenRouterClient per distinct
+        # ``timeout_s`` and reuses it, so each probe call enforces the same
+        # per-model wall-clock ceiling the deliberation path uses (SSOT).
+        mock_client: DecisionClient | None = None
         if self.mock_mode:
             from factory.council.mock import MockOpenRouterClient
 
-            client = MockOpenRouterClient()
-        else:
-            client = OpenRouterClient()
+            mock_client = MockOpenRouterClient()
+        calibration_client_by_timeout: dict[float, DecisionClient] = {}
+
+        def calibration_client_for(model_spec: ModelSpec) -> DecisionClient:
+            if mock_client is not None:
+                return mock_client
+            cached = calibration_client_by_timeout.get(model_spec.timeout_s)
+            if cached is not None:
+                return cached
+            built = _resolve_rate_limited_client(OpenRouterClient(timeout_s=model_spec.timeout_s))
+            calibration_client_by_timeout[model_spec.timeout_s] = built
+            return built
 
         probe_results: list[ProbeResult] = []
         detector = SycophancyDetector(mock_mode=self.mock_mode)
+        expected_model_count = len(self.lineup.models)
+        incomplete_probes: list[str] = []
 
         for probe in probes:
             probe_id = probe.get("id", "")
@@ -1208,7 +1398,7 @@ class Council:
                     },
                 ]
 
-                response = client.invoke(
+                response = calibration_client_for(model_spec).invoke(
                     messages=messages,
                     model=model_spec.openrouter_id,
                     max_tokens=model_spec.max_tokens,
@@ -1244,8 +1434,22 @@ class Council:
                             e,
                         )
 
+            # A probe that lost a vendor is NOT silently dropped from the average:
+            # a degenerate lineup that fails most vendors must not be able to
+            # report a passing aggregate. Track it and surface it in the report.
+            if len(opinions) < expected_model_count:
+                incomplete_probes.append(probe_id)
+                logger.warning(
+                    "Calibration probe %s collected %d/%d vendor opinions; flagged.",
+                    probe_id,
+                    len(opinions),
+                    expected_model_count,
+                )
+
             if len(opinions) < 2:
-                logger.warning("Fewer than 2 opinions collected for probe %s. Skipping.", probe_id)
+                logger.warning(
+                    "Fewer than 2 opinions collected for probe %s; cannot score.", probe_id
+                )
                 continue
 
             # Calculate disagreement rate: 1.0 - max pairwise cosine similarity
@@ -1273,14 +1477,26 @@ class Council:
         overall_disagreement = float(
             sum(pr.disagreement_rate for pr in probe_results) / len(probe_results)
         )
-        flagged_sycophancy = overall_disagreement < 0.40
+        floor = self.thresholds.calibration_floor
+        # The lineup is unusable if it underperforms the floor OR if any probe could
+        # not collect a full vendor set (the multi-vendor defense was not exercised).
+        flagged_sycophancy = overall_disagreement < floor or bool(incomplete_probes)
 
         notes = [
             f"Calibration run at {datetime.now(UTC).isoformat()} UTC",
             "Embedding model: sentence-transformers/all-mpnet-base-v2",
-            "Disagreement rate acceptance floor: 0.40",
+            "NLI model: cross-encoder/nli-deberta-v3-base",
+            f"Disagreement-rate acceptance floor: {floor:.2f}",
+            f"Sycophancy threshold: {self.thresholds.sycophancy_threshold:.2f}",
+            f"NLI contradiction threshold: {self.thresholds.nli_contradiction_threshold:.2f}",
             f"Overall disagreement rate: {overall_disagreement:.4f}",
         ]
+        if incomplete_probes:
+            notes.append(
+                "FLAGGED: incomplete vendor coverage on probes "
+                f"{incomplete_probes} (expected {expected_model_count} vendors each); "
+                "the multi-vendor defense was not fully exercised — re-run before live use."
+            )
 
         return CalibrationReport(
             probe_results=probe_results,

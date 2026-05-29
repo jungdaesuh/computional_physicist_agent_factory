@@ -24,8 +24,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import subprocess
+import sys
+import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
@@ -44,16 +48,21 @@ from factory.artifacts import (
     EvidenceLedgerEntry,
     EvidenceResult,
     FactoryControlEvent,
+    FactoryError,
     GapCandidate,
+    HypothesisId,
+    HypothesisSpec,
     ProvenanceBlock,
     RelitigationTrigger,
     UncertaintyBlock,
+    ValidationResult,
     _ArtifactBase,
     load_artifact_verified,
     write_artifact_atomic,
     write_json_atomic,
 )
 from factory.budget import AggregateCapTriggered, BudgetExhausted, ReservationExpired
+from factory.genver import GenVerError
 from factory.ledger import Ledger
 from factory.module_contracts import ModuleContract
 from factory.paths import config_file
@@ -159,6 +168,31 @@ def terminal_to_evidence_result(terminal: TerminalState) -> EvidenceResult:
     return _TERMINAL_TO_EVIDENCE[terminal]
 
 
+class CycleStrategyFeedback(Protocol):
+    """The spec-016 strategy-archive feedback seam the StateMachine drives per cycle.
+
+    Injected so the orchestrator layer never imports ``factory.strategy`` directly
+    (the operator wires the concrete ``factory.state_machine.strategy_feedback``
+    implementation over a real StrategyArchive; mock/unit cycles pass None and the
+    archive is never touched). ``on_cycle_start`` consults the archive for
+    what-to-try-next (``select_lineages``) and registers the cycle's strategy node,
+    returning its SHA; ``on_cycle_terminal`` aggregates the cycle's candidate metrics
+    (``collect_cycle_strategy_evidence``) and attributes surprise (writing
+    ``surprise_bits`` to the terminal ``EvidenceLedgerEntry`` via the ledger sink) +
+    reward, then backfills the MAP-Elites behavior descriptor.
+    """
+
+    def on_cycle_start(self, hypothesis_id: HypothesisId, gap: GapCandidate) -> str | None: ...
+
+    def on_cycle_terminal(
+        self,
+        *,
+        strategy_sha: str,
+        entry: EvidenceLedgerEntry,
+        validation: ValidationResult | None,
+    ) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _DedupDecision:
     """Outcome of the G0 dedup pre-check (spec §5.6), computed from the real Ledger.
@@ -185,6 +219,12 @@ _GATE_VALUES: frozenset[str] = frozenset(gate.value for gate in Gate if gate is 
 
 # Gates the orchestrator actually walks (every Gate except the TERMINATE sentinel).
 _ORCHESTRATED_GATES: tuple[Gate, ...] = tuple(gate for gate in Gate if gate is not Gate.TERMINATE)
+
+# Default cadence (seconds) the between-gate control poll re-reads the persisted
+# pause/resume/abort events while a cycle is parked on an operator pause. Mirrors the
+# operator loop's own poll cadence so both honor one operator pause; injectable on the
+# StateMachine for deterministic tests (a fake sleep that resumes the cycle).
+_DEFAULT_CONTROL_POLL_SECONDS: float = 2.0
 
 # Artifact type name -> class, for verify-on-read during replay. Only the types the
 # orchestrator itself persists/reads need to be here; dispatcher-emitted artifacts
@@ -339,6 +379,9 @@ class StateMachine:
         mock_mode: bool = False,
         *,
         dispatchers: Mapping[Gate, GateDispatcher] | None = None,
+        control_poll_seconds: float = _DEFAULT_CONTROL_POLL_SECONDS,
+        control_sleep: Callable[[float], None] = time.sleep,
+        strategy_feedback: CycleStrategyFeedback | None = None,
     ) -> None:
         """Wire one cycle's orchestrator.
 
@@ -388,6 +431,10 @@ class StateMachine:
         else:
             self._dispatchers = {}
 
+        self._control_poll_seconds = control_poll_seconds
+        self._control_sleep = control_sleep
+        self._strategy_feedback = strategy_feedback
+
         self._registry: EventRegistry = EventRegistry.build()
         self._emitter: TelemetryEmitter | None = None
 
@@ -422,7 +469,23 @@ class StateMachine:
         current: Gate | TerminalState = Gate.G0_DOMAIN
         terminal: TerminalState | None = None
 
+        # Consult the strategy archive for what-to-try-next (select_lineages) and
+        # register the cycle's strategy node; its SHA tags the cycle's evidence at the
+        # terminal. None when no archive is wired (mock/unit cycles).
+        strategy_sha: str | None = None
+        if self._strategy_feedback is not None:
+            strategy_sha = self._strategy_feedback.on_cycle_start(
+                gap_hypothesis_fingerprint(gap), gap
+            )
+
         while isinstance(current, Gate):
+            # Honor an operator pause/abort BETWEEN gates (spec 015 control events):
+            # block while paused (polling the persisted events) and route an abort to
+            # a terminal so an in-flight cycle stops cleanly without an uncaught exit.
+            if self._await_control_clearance():
+                terminal = TerminalState.INTRACTABLE
+                break
+
             # G0 dedup integration: consult the Ledger BEFORE running the gate body.
             if current is Gate.G0_DOMAIN:
                 decision = self._consult_dedup_triggers(gap)
@@ -451,6 +514,16 @@ class StateMachine:
                 logger.info("gate timeout at %s: %s", current.value, exc)
                 terminal = TerminalState.INTRACTABLE
                 break
+            except GenVerError as exc:
+                # G2.5's genver harness build raised an infra fault (no DecisionClient
+                # wired, sandbox launch failure, etc.) — NOT a normal GenVerOutcome the
+                # gate body encodes. A genver infra fault means the harness is not
+                # buildable, which is a tractability dead-end -> intractable (spec §6:
+                # all non-recoverable execution faults route to a terminal, never an
+                # uncaught crash out of run_cycle).
+                logger.info("genver harness build failed at %s: %s", current.value, exc)
+                terminal = TerminalState.INTRACTABLE
+                break
             except ArtifactNotFound as exc:
                 # Upstream gate failed to persist a required input -> inconclusive.
                 logger.info("missing artifact at %s: %s", current.value, exc)
@@ -477,6 +550,15 @@ class StateMachine:
 
         assert terminal is not None  # the loop only exits by assigning a terminal
         entry = self._build_and_persist_ledger_entry(gap, inputs, terminal)
+        # Attribute the cycle's surprise + reward to its strategy and write
+        # surprise_bits onto the just-persisted EvidenceLedgerEntry (spec 016). No-op
+        # when no archive is wired (the entry is already durable; this only enriches).
+        if self._strategy_feedback is not None and strategy_sha is not None:
+            self._strategy_feedback.on_cycle_terminal(
+                strategy_sha=strategy_sha,
+                entry=entry,
+                validation=self._load_terminal_validation(inputs),
+            )
         self._emit_event(
             "cycle_complete",
             {
@@ -702,6 +784,64 @@ class StateMachine:
             },
         )
 
+    # ------------- pause/abort control poll (spec 015 cross-module contract) -----
+
+    def _await_control_clearance(self) -> bool:
+        """Block while the factory is paused; return True iff this cycle must abort.
+
+        Reads the SAME persisted ``<runs>/_control/events`` the operator writes (the
+        pause SSOT — ``factory.operator.live.factory_is_paused`` reads them too; the
+        state machine cannot import the operator layer, so it reads the events
+        directly per the cross-module contract). Returns True when an ``abort`` event
+        targets this cycle (or is global) — the run loop then routes to a terminal.
+        While the latest pause/resume event is ``pause`` (and no abort), it sleeps
+        ``_control_poll_seconds`` and re-reads, so an in-flight cycle parks between
+        gates until the operator resumes or aborts. ``mock_mode`` cycles never poll
+        (their control events live in an isolated workspace the operator routes
+        separately), so a mock acceptance run is never blocked.
+        """
+        if self._mock_mode:
+            return False
+        events_dir = self._run_dir.parent / "_control" / "events"
+        while True:
+            events = self._read_control_events(events_dir)
+            if self._abort_requested(events):
+                logger.info("control abort observed for cycle %s; halting", self._cycle_id)
+                return True
+            if not self._is_paused(events):
+                return False
+            logger.info("cycle %s paused by operator; polling control events", self._cycle_id)
+            self._control_sleep(self._control_poll_seconds)
+
+    def _read_control_events(self, events_dir: Path) -> list[FactoryControlEvent]:
+        """Load every persisted FactoryControlEvent (newest-first), skipping torn files."""
+        if not events_dir.is_dir():
+            return []
+        events: list[FactoryControlEvent] = []
+        for path in events_dir.glob("*.json"):
+            try:
+                events.append(
+                    FactoryControlEvent.model_validate_json(path.read_text(encoding="utf-8"))
+                )
+            except (OSError, ValueError) as exc:
+                logger.warning("skipping unparseable control event %s: %s", path, exc)
+        return sorted(events, key=lambda e: e.invoked_at, reverse=True)
+
+    def _is_paused(self, events: list[FactoryControlEvent]) -> bool:
+        """True iff the most recent pause/resume event is a ``pause`` (resume clears)."""
+        for event in events:  # newest-first
+            if event.event_type in ("pause", "resume"):
+                return event.event_type == "pause"
+        return False
+
+    def _abort_requested(self, events: list[FactoryControlEvent]) -> bool:
+        """True iff an ``abort`` event targets this cycle (or is global, target None)."""
+        return any(
+            event.event_type == "abort"
+            and (event.target_id is None or event.target_id == str(self._cycle_id))
+            for event in events
+        )
+
     # ------------- dedup pre-check (spec §5.6 / design RISK-1) -------------
 
     def _consult_dedup_triggers(self, gap: GapCandidate) -> _DedupDecision:
@@ -854,43 +994,35 @@ class StateMachine:
     ) -> EvidenceLedgerEntry:
         """Construct, persist, and insert the cycle's terminal ledger entry.
 
-        Maps the terminal state to its EvidenceResult (spec §5.4), builds a minimal
-        but valid ProvenanceBlock + UncertaintyBlock for EVERY terminal (RISK-9 —
-        even a discarded/dedup-skip entry needs both blocks), collects every
-        CouncilVerdict hash persisted this cycle, links a RunReport if one was
-        produced, derives relitigation triggers from the terminal state, then writes
-        the entry as an artifact and inserts it into the Ledger. Stamps the manifest
-        terminal fields as a side effect so the on-disk MANIFEST is complete.
+        Maps the terminal state to its EvidenceResult (spec §5.4) and builds a valid
+        ProvenanceBlock + UncertaintyBlock for EVERY terminal (RISK-9). A NUMERIC
+        terminal (one that ran G4) carries the REAL provenance + uncertainty from its
+        ValidationResult: the spec-009 portfolio already assembled the authoritative
+        ledger ProvenanceBlock (the §5.9 provenance check is its SSOT) and the
+        pre-registered-metric 95% CI (the only uncertainty C3 may cite). A non-numeric
+        terminal (dedup-skip / parked / discarded / pre-G4 intractable) carries the
+        cycle's real code+env provenance (never zeroed) over the input hash, with a
+        degenerate uncertainty. Collects every CouncilVerdict hash, links a RunReport
+        if produced, derives relitigation triggers, then persists + inserts the entry
+        and stamps the manifest terminal fields.
         """
         result = terminal_to_evidence_result(terminal)
-        hypothesis_id = gap_hypothesis_fingerprint(gap)
+        validation = self._load_terminal_validation(inputs)
+        # The cycle's hypothesis identity is the HypothesisSpec G1 minted from the
+        # MINED GapCandidate (G0's output), NOT the seed gap — so the terminal entry
+        # links the SAME lineage the gate artifacts carry and verify-chain reaches the
+        # full graph (HypothesisSpec -> ExperimentSpec -> ... -> entry). A cycle that
+        # terminated before G1 has no HypothesisSpec, so it keys on the seed gap.
+        hypothesis_id, parent_hash = self._terminal_identity(gap, inputs)
 
-        provenance = ProvenanceBlock(
-            code_hash="0" * 64,
-            env_hash="0" * 64,
-            input_hash=gap.provenance_hash,
-            seed=None,
-            simulator_id=None,
-            simulator_version=None,
-            container_sha=None,
-        )
-        # Degenerate-but-valid uncertainty for non-numeric terminals (RISK-9): a
-        # zero-width interval over a single point, no seeds. Numeric terminals would
-        # carry the validated block from the ValidationResult; that enrichment is a
-        # later concern — every terminal must still produce a valid entry here.
-        uncertainty = UncertaintyBlock(
-            metric_name="terminal",
-            point_estimate=0.0,
-            ci_lower=0.0,
-            ci_upper=0.0,
-            ci_method="t_interval",
-            n_seeds=0,
+        provenance, uncertainty = self._terminal_provenance_uncertainty(
+            parent_hash, validation
         )
         entry = EvidenceLedgerEntry(
             artifact_type="EvidenceLedgerEntry",
             created_at=datetime.now(UTC),
             provenance_hash="0" * 64,
-            parent_hashes=(gap.provenance_hash,),
+            parent_hashes=(parent_hash,),
             hypothesis_id=hypothesis_id,
             result=result,
             terminal_state=terminal.value,
@@ -925,6 +1057,110 @@ class StateMachine:
                 verdicts.append(ArtifactHash(path.stem))
         return tuple(sorted(verdicts))
 
+    def _load_terminal_validation(
+        self, inputs: Mapping[str, ArtifactHash]
+    ) -> ValidationResult | None:
+        """Load+verify the cycle's ValidationResult if G4 produced one (numeric terminal).
+
+        The G4 dispatcher threads the ValidationResult hash forward under its artifact
+        type; a cycle that terminated before G4 has none. Loaded through the integrity
+        boundary so a tampered result is caught loudly even at the terminal write.
+        """
+        validation_hash = inputs.get("ValidationResult")
+        if validation_hash is None:
+            return None
+        path = self._run_dir / "artifacts" / f"{validation_hash}.json"
+        return load_artifact_verified(path, ValidationResult)
+
+    def _terminal_identity(
+        self, gap: GapCandidate, inputs: Mapping[str, ArtifactHash]
+    ) -> tuple[HypothesisId, ArtifactHash]:
+        """The terminal entry's (hypothesis_id, parent_hash) — the gate lineage's identity.
+
+        Prefers the HypothesisSpec G1 minted (its ``hypothesis_id`` keys every
+        downstream gate artifact, and its hash is the entry's parent so verify-chain
+        BFS reaches the full graph). A cycle that terminated before G1 (dedup-skip,
+        scope/tooling park) has no HypothesisSpec, so it keys on the seed gap's
+        fingerprint + the seed gap hash (the dedup SSOT).
+        """
+        spec_hash = inputs.get("HypothesisSpec")
+        if spec_hash is not None:
+            spec = load_artifact_verified(
+                self._run_dir / "artifacts" / f"{spec_hash}.json", HypothesisSpec
+            )
+            return spec.hypothesis_id, spec_hash
+        return gap_hypothesis_fingerprint(gap), gap.provenance_hash
+
+    def _terminal_provenance_uncertainty(
+        self, parent_hash: ArtifactHash, validation: ValidationResult | None
+    ) -> tuple[ProvenanceBlock, UncertaintyBlock]:
+        """Resolve the terminal entry's provenance + uncertainty (spec §1.8, §5.4).
+
+        A NUMERIC terminal (G4 ran) mirrors the ValidationResult's own
+        ProvenanceBlock (the spec-009 §5.9 SSOT for the ledger write — real code/env/
+        input/seed/simulator hashes) and its pre-registered-metric 95% CI. A
+        non-numeric terminal carries the cycle's REAL code+env provenance over the
+        gap's input hash with a degenerate-but-valid uncertainty (never the old zeroed
+        code/env hashes).
+        """
+        if validation is not None and validation.provenance is not None:
+            return validation.provenance, self._uncertainty_from_validation(validation)
+        # A mock cycle must be byte-reproducible (the reference-cycle acceptance test
+        # pins the terminal hash), so its non-numeric provenance is a fixed label, not
+        # the live git/env capture; a LIVE non-numeric terminal captures the real
+        # code+env identity.
+        code_hash, env_hash = (
+            _MOCK_CODE_ENV_HASHES if self._mock_mode else _cycle_code_env_hashes()
+        )
+        provenance = ProvenanceBlock(
+            code_hash=code_hash,
+            env_hash=env_hash,
+            input_hash=parent_hash,
+            seed=None,
+            simulator_id=None,
+            simulator_version=None,
+            container_sha=None,
+        )
+        uncertainty = UncertaintyBlock(
+            metric_name="terminal",
+            point_estimate=0.0,
+            ci_lower=0.0,
+            ci_upper=0.0,
+            ci_method="t_interval",
+            n_seeds=0,
+        )
+        return provenance, uncertainty
+
+    def _uncertainty_from_validation(self, validation: ValidationResult) -> UncertaintyBlock:
+        """The real pre-registered-metric UncertaintyBlock from a numeric ValidationResult.
+
+        Uses the cherry-pick-firewall surface (``pre_registered_metric_name``/``_value``/
+        ``_uncertainty``/``ci_method``); falls back to a degenerate zero-width block
+        over the metric when the rich CI was not populated (a mock/fixture portfolio).
+        """
+        name = validation.pre_registered_metric_name or "terminal"
+        point = (
+            validation.pre_registered_metric_value
+            if validation.pre_registered_metric_value is not None
+            else 0.0
+        )
+        ci = validation.pre_registered_metric_uncertainty or (point, point)
+        method = validation.ci_method or "t_interval"
+        n_seeds = 0
+        for outcome in validation.per_check_outcomes:
+            if outcome.check_id == "statistical":
+                raw = outcome.details.get("n_seeds")
+                if isinstance(raw, int) and not isinstance(raw, bool):
+                    n_seeds = raw
+        return UncertaintyBlock(
+            metric_name=name,
+            point_estimate=point,
+            ci_lower=ci[0],
+            ci_upper=ci[1],
+            ci_method=method,
+            n_seeds=n_seeds,
+        )
+
     def _finalize_manifest(
         self, terminal: TerminalState, result: EvidenceResult, entry_hash: ArtifactHash
     ) -> None:
@@ -953,6 +1189,28 @@ class C5Context:
     high_surprise: tuple[object, ...]
     cadence_result: C5CadenceResult
     domain_scope: DomainScope
+
+
+class _StrategyLike(Protocol):
+    """The minimal strategy shape C5 reads from the archive (spec-016 Strategy)."""
+
+    @property
+    def sha(self) -> str: ...
+    @property
+    def summary_md(self) -> str: ...
+
+
+class StrategyTopK(Protocol):
+    """The spec-016 StrategyArchive seam C5 reads: top-K most-productive strategies.
+
+    Matches ``factory.strategy.StrategyArchive.top_k`` structurally so the orchestrator
+    layer never imports the strategy module (which sits below it) — the operator
+    injects the real archive and the test injects a fake. ``top_k`` returns the
+    strategies ranked by reward EMA whose ``summary_md`` carries the domain-shift
+    directives C5 deliberates over.
+    """
+
+    def top_k(self, k: int) -> tuple[_StrategyLike, ...]: ...
 
 
 class C5CouncilRunner(Protocol):
@@ -986,6 +1244,8 @@ class C5Scheduler:
         domain_scope: DomainScope,
         *,
         council_runner: C5CouncilRunner | None = None,
+        strategy_archive: StrategyTopK | None = None,
+        archive_top_k: int = 5,
         strategy_summaries: tuple[StrategyArchiveSummary, ...] = (),
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -998,8 +1258,16 @@ class C5Scheduler:
             council_runner: Optional injected C5 council call. Absent -> tick is a
                 no-op that still honors cadence (the live runner is wired by the
                 operator, mirroring the StateMachine dispatch seam).
-            strategy_summaries: Optional read-only StrategyArchive summaries
-                (spec §5.5 step 2); empty when the archive is unavailable.
+            strategy_archive: Optional spec-016 StrategyArchive (anything exposing
+                ``top_k(k)``). When supplied, C5 reads the top-K productive strategies
+                from it (spec §5.5 step 2) and parses their ``summary_md`` for approved
+                domain-shift directives — the REAL archive seam, replacing the manual
+                ``strategy_summaries``. Archive unavailability is non-fatal (spec §6).
+            archive_top_k: K for ``strategy_archive.top_k`` (spec §3
+                ``archive_productivity_top_k`` default 5).
+            strategy_summaries: Optional pre-parsed StrategyArchive summaries — the
+                fallback when no live ``strategy_archive`` is wired (kept for tests +
+                the operator's pre-archive path).
             clock: Optional zero-arg callable returning the current datetime
                 (defaults to ``datetime.now(UTC)``); injected for deterministic
                 cadence tests.
@@ -1009,6 +1277,8 @@ class C5Scheduler:
         self._ledger = ledger
         self._domain_scope = domain_scope
         self._council_runner = council_runner
+        self._strategy_archive = strategy_archive
+        self._archive_top_k = archive_top_k
         self._strategy_summaries = strategy_summaries
         self._clock = clock if clock is not None else _utc_now
         self._last_run_at: datetime | None = None
@@ -1033,7 +1303,7 @@ class C5Scheduler:
             return None
         self._last_run_at = now
 
-        cadence_result = parse_c5_cadence(self._strategy_summaries)
+        cadence_result = parse_c5_cadence(self._resolve_strategy_summaries())
         if self._council_runner is None:
             logger.info("C5Scheduler.tick: cadence elapsed but no council_runner; no-op")
             return None
@@ -1046,6 +1316,28 @@ class C5Scheduler:
         verdict = self._council_runner(context)
         self._apply_decision(verdict, cadence_result)
         return verdict
+
+    def _resolve_strategy_summaries(self) -> tuple[StrategyArchiveSummary, ...]:
+        """The StrategyArchive summaries C5 parses for domain-shift directives (§5.5 step 2).
+
+        Prefers the LIVE archive: ``strategy_archive.top_k(archive_top_k)`` returns the
+        most productive strategies (ranked by reward EMA), each carrying a
+        ``summary_md`` whose ``Allowed-domain-shift:`` lines ``parse_c5_cadence``
+        turns into approved DomainShifts. Falls back to the manually-supplied
+        ``strategy_summaries`` when no archive is wired. Archive read failure is
+        non-fatal (spec §6): C5 degrades to ledger-only signals.
+        """
+        if self._strategy_archive is None:
+            return self._strategy_summaries
+        try:
+            strategies = self._strategy_archive.top_k(self._archive_top_k)
+        except FactoryError as exc:
+            logger.warning("C5 strategy archive unavailable; degrading: %s", exc)
+            return self._strategy_summaries
+        return tuple(
+            StrategyArchiveSummary(strategy_sha=s.sha, summary_md=s.summary_md)
+            for s in strategies
+        )
 
     def _apply_decision(self, verdict: object, cadence_result: C5CadenceResult) -> None:
         """Apply a chairman decision to the DomainScope (spec §5.5 step 5)."""
@@ -1097,6 +1389,50 @@ _BUDGET_CAP_ERRORS: tuple[type[Exception], ...] = (
     AggregateCapTriggered,
     ReservationExpired,
 )
+
+
+# Deterministic code/env provenance for a MOCK cycle's non-numeric terminal. Mock
+# cycles must be byte-reproducible (the reference-cycle acceptance test pins the
+# terminal entry hash), so they carry a fixed, non-secret label rather than the live
+# git/interpreter capture. The "mock:" prefix marks the entry as a mock-workspace
+# artifact, never mistaken for a real finding's provenance.
+_MOCK_CODE_ENV_HASHES: tuple[str, str] = (
+    hashlib.sha256(b"factory:mock:code").hexdigest(),
+    hashlib.sha256(b"factory:mock:env").hexdigest(),
+)
+
+
+def _cycle_code_env_hashes() -> tuple[str, str]:
+    """The cycle's real (code_hash, env_hash) for a non-numeric terminal's provenance.
+
+    ``code_hash`` is the git HEAD commit sha of the working tree (64-hex), so a
+    re-audit can anchor a parked/discarded finding on the code that produced it;
+    ``env_hash`` is the sha-256 of the interpreter version string (a stable
+    environment fingerprint). Both fall back to a deterministic sha-256 of a fixed
+    label when git is unavailable (a wheel install / CI without `.git`) — never the
+    old all-zero placeholder, so SPEC §1.8 "provenance everywhere" holds for every
+    terminal. NUMERIC terminals instead mirror the ValidationResult's own
+    ProvenanceBlock (the spec-009 §5.9 SSOT), so this is only the pre-G4 path.
+    """
+    code_hash = _git_head_sha() or hashlib.sha256(b"factory:code:unknown").hexdigest()
+    env_hash = hashlib.sha256(sys.version.encode("utf-8")).hexdigest()
+    return code_hash, env_hash
+
+
+def _git_head_sha() -> str | None:
+    """The 40/64-hex git HEAD sha of the source tree, or None when git is unavailable."""
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = completed.stdout.strip()
+    return sha if completed.returncode == 0 and len(sha) == 40 else None
 
 
 def _build_relitigation_triggers(terminal: TerminalState) -> tuple[RelitigationTrigger, ...]:
@@ -1176,6 +1512,7 @@ __all__ = [
     "RouteCycleDetected",
     "RouteTable",
     "StateMachine",
+    "StrategyTopK",
     "TerminalState",
     "build_mock_dispatchers",
     "describe_contract",

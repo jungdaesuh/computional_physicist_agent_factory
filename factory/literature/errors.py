@@ -65,6 +65,18 @@ class PaperStoreLookupError(LiteratureError):
     pass
 
 
+class PaperPromoteFailed(LiteratureError):
+    """Raised when a paper promotion fails (e.g. PDF fetch / extraction stage)."""
+
+    pass
+
+
+class EvidenceExtractionFailed(LiteratureError):
+    """Raised when a promoted paper's extracted-evidence record fails to validate."""
+
+    pass
+
+
 class BibtexUnavailable(LiteratureError):
     """Raised when a promoted paper has insufficient metadata for BibTeX."""
 

@@ -1,10 +1,16 @@
 {
   "carve_outs": [
     {
-      "package": "mock-data-dep",
-      "version_range": ">=1.0",
+      "package": "codata-fundamental-constants",
+      "version_range": ">=2022",
       "license": "CC-BY-4.0",
-      "rationale": "CC-BY-4.0 is acceptable for non-code lookup tables or basis sets."
+      "rationale": "CODATA recommended fundamental physical constants (CC-BY-4.0) are a non-code reference data table; attribution-only, freely redistributable inside a self-contained image. Data file only (is_data_file=True); never a code dependency."
+    },
+    {
+      "package": "nist-asd-reference-lines",
+      "version_range": ">=5.0",
+      "license": "Public-Domain",
+      "rationale": "NIST Atomic Spectra Database reference line list is U.S. Government work in the public domain; redistributable as a non-code lookup table for spectroscopy validation. Data file only."
     }
   ]
 }

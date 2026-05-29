@@ -1,4 +1,24 @@
-"""Typed ReAct tool surface and validation helpers for generator-verifier turns."""
+"""Typed ReAct tool surface and validation helpers for generator-verifier turns.
+
+Tool surface (spec 008 §2/§4.5) — the agent drives the spec-006 adapter for the
+selected ``simulator_id`` to emit candidate boundaries:
+
+  * ``query_db``      — read-only SQLite over the candidates ledger.
+  * ``read_file``     — read a sandbox file (O_NOFOLLOW, byte-capped).
+  * ``list_files``    — glob the sandbox (symlinks dropped).
+  * ``run_python``    — write candidate-generating Python; it runs in the
+                        hardened sandbox and emits ``candidate_<n>.json`` boundary
+                        dicts via the injected ``propose_candidate`` helper. The
+                        TRUSTED parent then runs the adapter/simulator on each.
+  * ``write_candidate``— write one canonicalized boundary dict directly to staging.
+  * ``write_notes``   — overwrite the cycle scratchpad (<=64 KB).
+  * ``done``          — terminal: end the cycle.
+  * ``stop_run``      — terminal: end the cycle AND write runs/<cycle>/STOP.
+
+``validate_python_safety`` is the static fail-closed gate for ``run_python`` /
+``write_candidate`` code; it stays the UNTRUSTED-codegen control (the adapter's
+first-party solvers run through the separate trusted path, never via this gate).
+"""
 
 from __future__ import annotations
 
@@ -94,18 +114,31 @@ _ALWAYS_DENIED_IMPORTS: frozenset[str] = frozenset(
 # write-mode flags for the open() static check.
 _WRITE_MODE_CHARS: frozenset[str] = frozenset("waxu+")
 
+# Names the sandbox injects into the run_python namespace (the trusted candidate
+# emission seam). They are NOT module imports and must not be flagged as
+# undefined-name escapes by the safety gate — the gate only inspects imports /
+# denied builtins / write-escapes, so these need no special-casing, but we name
+# them here as the single source of truth for the prompt + the injection.
+CANDIDATE_EMIT_NAME = "propose_candidate"
+
 
 class GenVerToolName(StrEnum):
-    """Supported tool names exposed to the generator-verifier loop."""
+    """The eight-tool ReAct surface exposed to the generator-verifier loop."""
 
-    READ_FILE = "read_file"
-    WRITE_FILE = "write_file"
-    RUN_TESTS = "run_tests"
     QUERY_DB = "query_db"
-    INSPECT_AST = "inspect_ast"
-    VALIDATE_SQL = "validate_sql"
+    READ_FILE = "read_file"
+    LIST_FILES = "list_files"
+    RUN_PYTHON = "run_python"
+    WRITE_CANDIDATE = "write_candidate"
     WRITE_NOTES = "write_notes"
-    FINISH = "finish"
+    DONE = "done"
+    STOP_RUN = "stop_run"
+
+
+# Terminal tools end the cycle; read tools may not be bundled with a terminal.
+TERMINAL_TOOLS: frozenset[GenVerToolName] = frozenset(
+    {GenVerToolName.DONE, GenVerToolName.STOP_RUN}
+)
 
 
 @dataclass(frozen=True)
@@ -134,14 +167,31 @@ class ToolValidation:
 
 
 REACT_TOOL_SURFACE: tuple[ToolSpec, ...] = (
-    ToolSpec(GenVerToolName.READ_FILE, "Read a project file.", ("path",)),
-    ToolSpec(GenVerToolName.WRITE_FILE, "Write a project file.", ("path", "content")),
-    ToolSpec(GenVerToolName.RUN_TESTS, "Run a deterministic test command.", ("command",)),
-    ToolSpec(GenVerToolName.QUERY_DB, "query_db against a read-only SQLite ledger.", ("sql",)),
-    ToolSpec(GenVerToolName.INSPECT_AST, "Parse Python source with ast.", ("source",)),
-    ToolSpec(GenVerToolName.VALIDATE_SQL, "Validate SQL with sqlglot.", ("sql",)),
-    ToolSpec(GenVerToolName.WRITE_NOTES, "write_notes to the run journal.", ("content",)),
-    ToolSpec(GenVerToolName.FINISH, "Finish the turn loop.", ("summary",)),
+    ToolSpec(
+        GenVerToolName.QUERY_DB,
+        "Run one read-only SELECT/WITH/EXPLAIN against the candidates ledger.",
+        ("sql",),
+    ),
+    ToolSpec(GenVerToolName.READ_FILE, "Read a sandbox file.", ("path",)),
+    ToolSpec(GenVerToolName.LIST_FILES, "List sandbox files matching a glob.", ("glob",)),
+    ToolSpec(
+        GenVerToolName.RUN_PYTHON,
+        "Run Python that proposes candidate boundaries via propose_candidate(dict); "
+        "the adapter then runs the simulator on each.",
+        ("code",),
+    ),
+    ToolSpec(
+        GenVerToolName.WRITE_CANDIDATE,
+        "Write one canonicalized candidate boundary (control-knob dict) to staging.",
+        ("boundary",),
+    ),
+    ToolSpec(GenVerToolName.WRITE_NOTES, "Overwrite the cycle scratchpad notes.", ("content",)),
+    ToolSpec(GenVerToolName.DONE, "Finish the cycle.", ("reason",)),
+    ToolSpec(
+        GenVerToolName.STOP_RUN,
+        "Finish the cycle and request a continuous-run halt.",
+        ("reason",),
+    ),
 )
 
 
@@ -279,7 +329,7 @@ def validate_python_safety(source: str, allowed_imports: frozenset[str]) -> Tool
 
     Returns ``valid=False`` with a diagnostic listing every violation found.
     Syntax errors are surfaced as a violation too (a non-parseable harness is
-    never safe to run). This runs BEFORE any WRITE_FILE/RUN_TESTS dispatch.
+    never safe to run). This runs BEFORE any run_python / write_candidate dispatch.
     """
     try:
         tree = ast.parse(source)
@@ -293,17 +343,32 @@ def validate_python_safety(source: str, allowed_imports: frozenset[str]) -> Tool
 
 
 def validate_sql(sql: str, *, dialect: str | None = None) -> ToolValidation:
-    """Validate SQL syntax using sqlglot."""
+    """Validate that ``sql`` is a single read-only SELECT/WITH/EXPLAIN statement.
+
+    The query_db tool is read-only by contract; the read-only SQLite connection
+    is the hard boundary, but this parse-level gate rejects multi-statement and
+    non-read SQL LOUDLY before the connection ever sees it (defense in depth).
+    """
     try:
-        sqlglot.parse_one(sql, read=dialect)
+        statements = sqlglot.parse(sql, read=dialect)
     except sqlglot.errors.ParseError as exc:
         return ToolValidation(False, f"sql parse error: {exc}")
+    non_empty = [s for s in statements if s is not None]
+    if len(non_empty) != 1:
+        return ToolValidation(False, "query_db accepts exactly one SQL statement")
+    head = non_empty[0]
+    if head.key.upper() not in {"SELECT", "WITH", "UNION", "EXPLAIN"}:
+        return ToolValidation(
+            False, f"query_db allows only SELECT/WITH/EXPLAIN, got {head.key.upper()}"
+        )
     return ToolValidation(True, "ok")
 
 
 __all__ = [
+    "CANDIDATE_EMIT_NAME",
     "GenVerToolName",
     "REACT_TOOL_SURFACE",
+    "TERMINAL_TOOLS",
     "ToolCall",
     "ToolSpec",
     "ToolValidation",

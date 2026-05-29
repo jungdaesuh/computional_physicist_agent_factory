@@ -81,6 +81,10 @@ python_functions = ["test_*"]
 
 [tool.importlinter]
 root_package = "factory"
+# Required because the validation no-LLM contract forbids EXTERNAL modules
+# (anthropic / openai / google.generativeai); import-linter must build the
+# external-package graph to detect them.
+include_external_packages = true
 
 [[tool.importlinter.contracts]]
 name = "Core layers"
@@ -92,4 +96,60 @@ layers = [
     "factory.council",
     "factory.llm_client",
     "factory.artifacts",
+]
+
+[[tool.importlinter.contracts]]
+# Spec 009: G4 validation MUST be deterministic — no LLM is ever called inside the
+# portfolio. This contract forbids factory.validation from importing any council /
+# LLM-client / literature module or any LLM SDK, so the "no LLM inside G4"
+# guarantee is enforced in CI rather than trusted.
+name = "Validation portfolio is LLM-free (spec 009)"
+type = "forbidden"
+source_modules = ["factory.validation"]
+forbidden_modules = [
+    "factory.council",
+    "factory.llm_client",
+    "factory.literature",
+    "anthropic",
+    "openai",
+    # `google.generativeai` is an external subpackage; import-linter only accepts
+    # top-level external packages, so we forbid the whole `google` namespace —
+    # validation never imports any google.* module, so this is strictly safe.
+    "google",
+]
+
+[[tool.importlinter.contracts]]
+# Spec 012 §5.4 rule 4: no module other than `factory.ledger` opens the Evidence
+# Ledger SQLite file directly — every consumer reads/writes through the typed
+# `factory.ledger` public API (Ledger / EvidenceLedgerReader). This forbids the
+# ledger's pure consumers (surrogate training, RAG/report writer, the deciding
+# councils, the deterministic validation portfolio) from importing `sqlite3`
+# THEMSELVES, so a future change cannot quietly bypass the integrity/verify-on-read
+# boundary with raw SQL against the ledger.
+#
+# `ignore_imports` lists the SANCTIONED owner edges: with include_external_packages
+# the linter also traces a consumer's transitive route to sqlite3 THROUGH a
+# DB-owning module's typed API (each module below owns its OWN store, not the ledger
+# DB). Those typed-API routes are the intended boundary, not violations; ignoring the
+# owner→sqlite3 edge leaves only a consumer's own `import sqlite3` as a failure.
+name = "Evidence Ledger is accessed only via its typed API (spec 012 §5.4)"
+type = "forbidden"
+source_modules = [
+    "factory.surrogate",
+    "factory.writer",
+    "factory.council",
+    "factory.validation",
+]
+forbidden_modules = ["sqlite3"]
+ignore_imports = [
+    # Ledger-owned sqlite3 (the typed API the consumers are REQUIRED to use).
+    "factory.ledger.api -> sqlite3",
+    "factory.ledger.queries -> sqlite3",
+    "factory.ledger.triggers -> sqlite3",
+    # Other DB-owning modules, each with its OWN store (not the ledger DB), reached
+    # transitively via their typed APIs (telemetry sink, catalog registry, literature
+    # graph store).
+    "factory.telemetry.api -> sqlite3",
+    "factory.catalog.api -> sqlite3",
+    "factory.literature.graph_store -> sqlite3",
 ]

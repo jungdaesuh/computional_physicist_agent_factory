@@ -77,8 +77,8 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
     )
     select_parser.add_argument(
         "--catalog-fixture",
-        default="phase_a",
-        help="Fixture name of Catalog (e.g. phase_a)",
+        default=None,
+        help="Fixture catalog name (e.g. phase_a). Omit to select over the live registry.",
     )
     select_parser.add_argument("--budget-cap", type=float, help="Optional budget dollar cap")
 
@@ -105,27 +105,21 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
     )
     list_parser.add_argument(
         "--catalog-fixture",
-        default="phase_a",
-        help="Fixture name of Catalog",
+        default=None,
+        help="Fixture catalog name (e.g. phase_a). Omit to list over the live registry.",
     )
 
     args = parser.parse_args(argv)
 
-    # 1. Initialize Catalog
-    if args.mock_mode or args.command in ["select", "list-compatible"]:
-        # If fixture is requested, or in mock-mode, retrieve Catalog from fixture
-        catalog_fixture = getattr(args, "catalog_fixture", "phase_a")
-        # Map generic fixture name 'phase_a' or custom ones
-        try:
-            catalog = Catalog.from_fixture(catalog_fixture)
-        except Exception:
-            # Fallback to local init if fixture not found
-            catalog = Catalog(
-                registry_path=Path(args.registry_path),
-                manifest_root=Path(args.manifest_root),
-                license_db_path=Path(args.license_db),
-                mock_mode=True,
-            )
+    # 1. Initialize Catalog.
+    #    --mock-mode (or an explicit --catalog-fixture) loads the named fixture
+    #    catalog; otherwise selection runs over the REAL on-disk registry so the
+    #    operator can inspect live selection from the CLI (fixes the forced-mock
+    #    defect where select/list-compatible could never reach a live catalog).
+    catalog_fixture = getattr(args, "catalog_fixture", None)
+    use_fixture = args.mock_mode or catalog_fixture is not None
+    if use_fixture:
+        catalog = Catalog.from_fixture(catalog_fixture or "phase_a")
     else:
         catalog = Catalog(
             registry_path=Path(args.registry_path),
@@ -154,7 +148,7 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
                 catalog=catalog,
                 telemetry=TelemetryStub.no_history(),
                 weights_path=Path(args.weights_path) if args.weights_path is not None else None,
-                mock_mode=args.mock_mode or (args.catalog_fixture is not None),
+                mock_mode=use_fixture,
             )
 
             result = selector.select(

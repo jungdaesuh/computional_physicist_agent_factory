@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "baseline_config",
+    "seed",
+    "fidelity_tier"
+  ],
+  "properties": {
+    "baseline_config": {
+      "type": "object"
+    },
+    "seed": {
+      "type": "integer"
+    },
+    "fidelity_tier": {
+      "type": "string"
+    },
+    "kill_criteria": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "additionalProperties": false
+}

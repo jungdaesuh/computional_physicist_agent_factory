@@ -243,6 +243,13 @@ class OpenAlexGraphStore:
             )
         return run_id
 
+    def latest_run_id(self) -> str | None:
+        """Return the most recently started traversal run ID, or None if there are none."""
+        row = self._conn.execute(
+            "SELECT run_id FROM traversal_runs ORDER BY started_at DESC, run_id DESC LIMIT 1"
+        ).fetchone()
+        return str(row["run_id"]) if row is not None else None
+
     def finish_run(self, run_id: str, *, visited_count: int, accepted_count: int) -> None:
         with self._conn:
             self._conn.execute(

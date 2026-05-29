@@ -290,7 +290,7 @@ def get_mock_settings() -> SettingsResponse:
             "daily_burn_usd": 12.45,
             "per_hypothesis_cap_usd": 50.0,
         },
-        rate_limits={"tokens_per_minute": 80000, "requests_per_minute": 200},
+        rate_limits={"requests_per_minute": 300.0, "daily_token_headroom": 9_500_000.0},
         active_lineup=(
             {"model_id": "openai/gpt-5.5", "persona": "visionary", "enabled": True},
             {"model_id": "anthropic/claude-opus-4.7", "persona": "pessimist", "enabled": True},

@@ -1,0 +1,5 @@
+name: toroidal_rotation
+transform_fn: factory.validation.symmetries.plasma:rotate_toroidal
+expected_invariant: null
+seed: 3002
+notes: Rotation by 2*pi/Nfp leaves iota invariant for a field-periodic configuration.

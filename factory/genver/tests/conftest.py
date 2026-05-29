@@ -1,7 +1,10 @@
 # conftest.py — shared fixtures for genver tests.
 #
-# All fixtures are offline: a fixture ExperimentSpec, a scripted DecisionClient
-# (no network), a tmp sandbox dir, and an isolated mock-mode BudgetTracker.
+# All fixtures are offline: an ExperimentSpec targeting a REAL registered
+# simulator (quantum1d-schrodinger-fd, scipy eigh_tridiagonal), a scripted
+# DecisionClient (no network), and a tmp sandbox dir. Driving the loop with the
+# scripted client runs the REAL adapter/simulator on the proposed candidate — no
+# live LLM, but a genuine adapter-driven candidate-generation + promotion cycle.
 
 from __future__ import annotations
 
@@ -21,25 +24,29 @@ from factory.artifacts import (
 )
 from factory.llm_client import OpenRouterMessage, OpenRouterResponse
 
-_ALLOWLIST_SRC = Path("config/sandbox_imports.yaml")
+# A REAL registered simulator (scipy finite-difference Schrodinger); its mock
+# adapter is also registered, so both the live (scripted-client) and mock paths
+# run genuine adapter code on the proposed candidate.
+REAL_SIMULATOR_ID = "quantum1d-schrodinger-fd"
+REAL_SUCCESS_METRIC = "ground_state_energy"
 
 
 @pytest.fixture
 def experiment_spec() -> ExperimentSpec:
-    """A minimal, content-addressed ExperimentSpec for harness generation."""
+    """An ExperimentSpec targeting the real quantum-fd simulator."""
     spec = ExperimentSpec(
         artifact_type="ExperimentSpec",
         created_at=datetime.now(),
         provenance_hash="0" * 64,
         hypothesis_id=HypothesisId("hyp-test-001"),
-        simulator_id=SimulatorId("sim-test"),
+        simulator_id=SimulatorId(REAL_SIMULATOR_ID),
         control_definition=ControlDefinition(
-            baseline_simulator_id=SimulatorId("sim-test"),
-            baseline_config={"alpha": 1.0},
+            baseline_simulator_id=SimulatorId(REAL_SIMULATOR_ID),
+            baseline_config={"omega": 1.0},
         ),
         fidelity_ladder=(
             FidelityTier(
-                name="dry",
+                name="dry_run",
                 kind="dry_run",
                 cost_estimate_usd=0.0,
                 expected_runtime_seconds=1.0,
@@ -47,7 +54,7 @@ def experiment_spec() -> ExperimentSpec:
             ),
         ),
         seed_set=(1, 2),
-        success_metric="residual < 1e-3",
+        success_metric=REAL_SUCCESS_METRIC,
         kill_criteria=("solution diverges",),
     )
     return spec.model_copy(update={"provenance_hash": spec.compute_hash()})
@@ -92,10 +99,5 @@ def fenced(name: str, args: dict[str, object], *, thought: str = "thinking") -> 
     return f"{thought}\n```tool_call\n{json.dumps({'name': name, 'args': args})}\n```"
 
 
-# A benign harness using only allowlisted imports; prints non-trivial output.
-BENIGN_HARNESS = (
-    "import math\n"
-    "import numpy as np\n"
-    "value = np.array([1, 2, 3]).sum()\n"
-    "print('feasible', math.sqrt(2.0), int(value))\n"
-)
+# A run_python body that proposes one valid candidate for the quantum-fd sim.
+PROPOSE_ONE = "propose_candidate({'omega': 1.0})"

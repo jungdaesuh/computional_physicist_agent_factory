@@ -1,0 +1,23 @@
+[
+  {
+    "name": "dry_run",
+    "kind": "dry_run",
+    "cost_estimate_usd": 0.0,
+    "expected_runtime_seconds": 1.0,
+    "kill_threshold": 1.0
+  },
+  {
+    "name": "surrogate",
+    "kind": "surrogate",
+    "cost_estimate_usd": 0.01,
+    "expected_runtime_seconds": 2.0,
+    "kill_threshold": 0.8
+  },
+  {
+    "name": "oracle",
+    "kind": "oracle",
+    "cost_estimate_usd": 2.0,
+    "expected_runtime_seconds": 200.0,
+    "kill_threshold": 0.2
+  }
+]

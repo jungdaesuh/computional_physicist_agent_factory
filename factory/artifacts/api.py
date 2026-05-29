@@ -27,6 +27,7 @@ from factory.artifacts.core import (
     ArtifactProvenanceMismatch,
     ArtifactSerializationError,
     ArtifactValidationError,
+    ContentDigest,
     CycleId,
     FactoryError,
     FixtureNotFoundError,
@@ -39,27 +40,39 @@ from factory.artifacts.dedup import (
     DedupStoreEntry,
     sha256_bytes,
 )
+from factory.artifacts.feature_vector import (
+    FEATURE_SCHEMA,
+    FeatureSchema,
+    FeatureSchemaDimensionError,
+)
 from factory.artifacts.persist import (
     load_artifact_verified,
     write_artifact_atomic,
     write_json_atomic,
 )
 from factory.artifacts.results import (
+    CheckId,
     CheckOutcome,
+    CheckResult,
+    ConservationTolerance,
     CouncilId,
     CouncilVerdict,
+    CrossSimComparison,
     CrossSimulatorComparison,
     DissentEntry,
     EvidenceLedgerEntry,
     EvidenceResult,
     FactoryControlEvent,
+    LimitingCaseSpec,
     PersonaName,
     ProvenanceBlock,
     RelitigationTrigger,
+    ReportSection,
     RunReport,
     SurrogateProbeResult,
     UncertaintyBlock,
     ValidationResult,
+    ValidationVerdict,
 )
 from factory.artifacts.specifications import (
     Budget,
@@ -67,6 +80,7 @@ from factory.artifacts.specifications import (
     ControlDefinition,
     DomainScope,
     ExperimentSpec,
+    FalsifiableClaim,
     FidelityTier,
     GapCandidate,
     GapType,
@@ -85,6 +99,7 @@ logger = logging.getLogger("factory.artifacts.api")
 __all__ = [
     # Core types & exceptions
     "ArtifactHash",
+    "ContentDigest",
     "ArtifactHashStr",
     "HypothesisId",
     "CycleId",
@@ -102,14 +117,22 @@ __all__ = [
     "write_artifact_atomic",
     "load_artifact_verified",
     "write_json_atomic",
+    # Canonical surrogate feature-vector contract (dimension SSOT)
+    "FeatureSchema",
+    "FeatureSchemaDimensionError",
+    "FEATURE_SCHEMA",
     # Enums
     "GapType",
     "PersonaName",
     "CouncilId",
     "EvidenceResult",
     "StrategyKind",
+    "CheckId",
+    "CheckResult",
+    "ValidationVerdict",
     # Supporting sub-models
     "ControlDefinition",
+    "FalsifiableClaim",
     "FidelityTier",
     "BudgetLedgerEntry",
     "DissentEntry",
@@ -118,6 +141,10 @@ __all__ = [
     "ProvenanceBlock",
     "CheckOutcome",
     "CrossSimulatorComparison",
+    "CrossSimComparison",
+    "ConservationTolerance",
+    "LimitingCaseSpec",
+    "ReportSection",
     "BehaviorDescriptor",
     "ConstraintOvershootStats",
     "CompressionAlgorithm",

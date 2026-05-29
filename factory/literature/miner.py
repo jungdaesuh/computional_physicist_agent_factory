@@ -3,10 +3,12 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
 from factory.artifacts.api import ArtifactHash, GapCandidate, GapType
+from factory.literature.analysis import GapFinding, detect_gaps
 from factory.literature.client import OpenAlexClientProtocol, OpenAlexWork
 from factory.literature.errors import (
     GapMinerProducedNoCandidates,
@@ -14,7 +16,10 @@ from factory.literature.errors import (
     OpenAlexPermanentError,
     TraversalBudgetExhausted,
 )
+from factory.literature.evidence import ExtractedEvidence, extract_evidence
 from factory.literature.graph_store import OpenAlexGraphStore
+from factory.literature.llm_judge import GapJudge
+from factory.literature.ranking import ScoringWeights, order_works
 
 logger = logging.getLogger("factory.literature.miner")
 
@@ -118,70 +123,106 @@ async def traverse_openalex(
             len(skipped),
             ", ".join(skipped),
         )
-    ranked = rank_works(tuple(accepted))
+    # Traversal returns works in deterministic BFS-visitation order; ranking policy
+    # (multi-factor + MMR + graph-role) is a separate concern owned by `rank_works`,
+    # so a richer ranker never silently perturbs the traversal contract. The graph
+    # store still records the *ranked* order for postmortem inspection.
+    accepted_works = tuple(accepted)
     if graph_store is not None and run_id is not None:
-        graph_store.store_ranking(run_id, ranked)
+        graph_store.store_ranking(run_id, rank_works(accepted_works))
         graph_store.finish_run(run_id, visited_count=len(visited), accepted_count=len(accepted))
-    return ranked
+    return accepted_works
 
 
-def rank_works(works: tuple[OpenAlexWork, ...]) -> tuple[OpenAlexWork, ...]:
-    """Rank works deterministically for promotion and gap mining."""
+def rank_works(
+    works: tuple[OpenAlexWork, ...],
+    *,
+    seed_query: str = "",
+    weights: ScoringWeights | None = None,
+) -> tuple[OpenAlexWork, ...]:
+    """Rank works for promotion via the multi-factor + MMR + graph-role ranker.
 
-    return tuple(
-        sorted(
-            works,
-            key=lambda work: (
-                -int(work.is_open_access),
-                -work.citation_count,
-                work.publication_year or 0,
-                work.work_id,
-            ),
-        )
-    )
+    Thin adapter over ``ranking.order_works`` so callers that only need the ordered
+    works (CLI ``rank`` subcommand, promotion selection) get the real spec §5.3
+    ordering. For per-paper scores/roles/rationale use ``ranking.rank_papers``.
+    """
+
+    return order_works(works, seed_query=seed_query, weights=weights)
 
 
 def mine_gap_candidates(
     works: tuple[OpenAlexWork, ...],
     *,
     seed_query: str,
-) -> tuple[GapCandidate, GapCandidate, GapCandidate, GapCandidate]:
-    """Emit one deterministic GapCandidate for each supported GapType."""
+    evidence_by_id: Mapping[str, ExtractedEvidence] | None = None,
+    judge: GapJudge | None = None,
+) -> tuple[GapCandidate, ...]:
+    """Mine GapCandidate artifacts from the PROMOTED ranked papers (spec §4.4).
+
+    ``works`` is the promoted-only subset (the contract: ``GapCandidate.source_
+    papers`` are promoted Work IDs). Gap detection is real (``analysis.detect_gaps``)
+    over the citation topology and per-paper evidence — when ``evidence_by_id`` is
+    omitted, evidence is extracted deterministically from each work's title/abstract
+    so the miner still reasons over real content. An optional budget-gated
+    ``judge`` confirms/calibrates each finding via the shared LLM client.
+
+    Returns one GapCandidate per *detected* gap (0–4), ordered by descending
+    confidence. Raises ``GapMinerProducedNoCandidates`` only when there are no
+    promoted papers at all (a precondition violation). A non-empty promoted set
+    that yields no gap above the detection floor returns an EMPTY tuple — a
+    non-fatal null run the gate routes on via ``len(...) == 0`` (it must not crash
+    the orchestrator). This keeps "no input" an error and "no gap found" data.
+    """
 
     if not works:
         raise GapMinerProducedNoCandidates("Gap mining requires at least one promoted paper")
-    source_ids = tuple(work.work_id for work in works)
-    candidates = (
+    promoted_ids = tuple(work.work_id for work in works)
+    promoted_set = set(promoted_ids)
+    evidence = dict(evidence_by_id) if evidence_by_id is not None else _abstract_evidence(works)
+    findings = detect_gaps(works, evidence, seed_query=seed_query, judge=judge)
+    return tuple(
         _gap_candidate(
-            GapType.STRUCTURAL_HOLE,
-            "Sparse citation connectivity suggests an underexplored structural hole.",
-            source_ids,
-            0.72,
+            _GAP_TYPE_BY_VALUE[finding.gap_type_value],
+            finding.rationale,
+            _promoted_sources(finding, promoted_ids, promoted_set),
+            finding.confidence,
             seed_query,
-        ),
-        _gap_candidate(
-            GapType.METHODOLOGY_TRANSFER,
-            "Methods in adjacent records appear transferable to the seed domain.",
-            source_ids,
-            0.68,
-            seed_query,
-        ),
-        _gap_candidate(
-            GapType.CONTRADICTION,
-            "Local abstracts expose claims that should be reconciled before expansion.",
-            source_ids,
-            0.61,
-            seed_query,
-        ),
-        _gap_candidate(
-            GapType.NEGATIVE_RESULT,
-            "Low-citation or closed paths indicate negative-result space worth testing.",
-            source_ids,
-            0.55,
-            seed_query,
-        ),
+        )
+        for finding in findings
     )
-    return candidates
+
+
+_GAP_TYPE_BY_VALUE: Mapping[str, GapType] = {gap_type.value: gap_type for gap_type in GapType}
+
+
+def _abstract_evidence(works: Sequence[OpenAlexWork]) -> dict[str, ExtractedEvidence]:
+    """Deterministically extract evidence from each work's title/abstract.
+
+    Used when the caller did not supply PaperStore-extracted evidence, so gap
+    mining still operates over real per-paper content rather than nothing.
+    """
+    return {
+        work.work_id: extract_evidence(
+            work.work_id, title=work.title, abstract=work.abstract, text=work.abstract
+        )
+        for work in works
+    }
+
+
+def _promoted_sources(
+    finding: GapFinding,
+    promoted_ids: tuple[str, ...],
+    promoted_set: set[str],
+) -> tuple[str, ...]:
+    """Intersect a finding's evidencing works with the promoted set (spec §4.4).
+
+    A finding always evidences promoted works (the graph is built from them), but
+    the intersection makes the promoted-only invariant explicit and robust; if a
+    finding somehow referenced no promoted work, fall back to the full promoted set
+    so the GapCandidate is never sourceless.
+    """
+    sources = tuple(work_id for work_id in finding.source_work_ids if work_id in promoted_set)
+    return sources or promoted_ids
 
 
 def _load_work(

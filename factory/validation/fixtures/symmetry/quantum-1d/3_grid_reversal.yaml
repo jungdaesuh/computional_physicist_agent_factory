@@ -1,0 +1,5 @@
+name: grid_reversal
+transform_fn: factory.validation.symmetries.quantum:reverse_grid
+expected_invariant: null
+seed: 1003
+notes: Reversing the grid index ordering leaves the discrete spectrum invariant.

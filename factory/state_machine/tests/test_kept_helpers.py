@@ -97,6 +97,16 @@ def test_checkpoint_resume_does_not_replay_completed_gates(tmp_path: Path) -> No
 
 
 def test_state_machine_literature_surface_runs_mock_discovery(tmp_path: Path) -> None:
+    """The state-machine literature surface now re-exports the CANONICAL spec-007 hook.
+
+    W4b removed the duplicate state-machine-owned ``run_literature_discovery`` (which
+    discarded the mined candidates) — ``factory.state_machine.literature`` is now a
+    thin re-export of ``factory.literature.run_literature_discovery``, the SSOT. The
+    canonical mock fixture graph (factory/literature/fixtures) is traversed, and the
+    result carries the new ``gap_candidate_hashes`` / ``artifacts_dir`` contract (the
+    persisted candidates G0 forwards). A single reference-less branch yields no gap
+    over the detection threshold — the anti-placebo property of the real miner.
+    """
     result = run_literature_discovery(
         LiteratureDiscoveryRequest(
             seed_query="stellarator coil",
@@ -108,12 +118,11 @@ def test_state_machine_literature_surface_runs_mock_discovery(tmp_path: Path) ->
         )
     )
 
-    assert result.source_work_ids == ("W-MOCK-ROOT",)
-    assert result.promoted_work_ids == ("W-MOCK-ROOT",)
-    assert result.gap_types == (
-        "structural_hole",
-        "methodology_transfer",
-        "contradiction",
-        "negative_result",
-    )
-    assert result.graph_summary["works"] == 1
+    # Canonical mock traversal promotes its fixture works (not the old inline
+    # W-MOCK-ROOT); the new result fields are present and consistent.
+    assert result.promoted_work_ids == result.source_work_ids
+    assert int(result.graph_summary["works"]) >= 1
+    # The new contract: gap_candidate_hashes / artifacts_dir are the persisted seam G0
+    # forwards; they agree in cardinality with the mined gap_types.
+    assert len(result.gap_candidate_hashes) == len(result.gap_types)
+    assert result.artifacts_dir == (tmp_path / "artifacts")

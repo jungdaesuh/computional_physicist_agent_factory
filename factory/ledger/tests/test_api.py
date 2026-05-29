@@ -16,9 +16,7 @@ from factory.ledger import (
     LedgerQuery,
     LedgerSchemaMismatch,
     LedgerWriteFailed,
-    RelitigateCheckFailed,
 )
-from factory.ledger.migration import migrate_evidence_ledger
 
 
 def test_schema_mismatch(tmp_path: Path) -> None:
@@ -36,20 +34,22 @@ def test_schema_mismatch(tmp_path: Path) -> None:
         Ledger(db_path=db_file)
 
 
-def test_migrated_schema_v2_opens(tmp_path: Path) -> None:
-    """Verifies that Phase B schema migration remains readable by Ledger."""
-    db_file = tmp_path / "migrated.db"
+def test_schema_is_pinned_no_migration(tmp_path: Path) -> None:
+    """Phase A pins the schema (spec §2/§4.1/§6): a v2 DB is REFUSED, never migrated.
 
+    Regression: the ledger previously auto-migrated a v1 DB to v2 on open. The pinned
+    contract is to refuse any version != the pinned one so the SQLite projection can
+    never silently diverge from the canonical artifact JSON.
+    """
+    db_file = tmp_path / "pinned.db"
     conn = sqlite3.connect(db_file)
     conn.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
-    migrate_evidence_ledger(conn)
-    version = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
+    conn.execute("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '2');")
+    conn.commit()
     conn.close()
 
-    assert version == ("2",)
-
-    with Ledger(db_path=db_file):
-        pass
+    with pytest.raises(LedgerSchemaMismatch):
+        Ledger(db_path=db_file)
 
 
 def test_ledger_corruption_raises_on_verification(tmp_path: Path) -> None:
@@ -135,26 +135,41 @@ def test_citation_edge_recorded_when_child_inserted_before_parent(tmp_path: Path
         ]
 
 
-def test_evaluate_triggers_raises_on_unknown_check_fn(tmp_path: Path) -> None:
-    """An unregistered check_fn is surfaced loudly and its last_error persisted.
+def test_evaluate_triggers_failure_preserves_state_and_continues(tmp_path: Path) -> None:
+    """A failing check_fn keeps prior state, records last_error, and does NOT abort.
 
-    Regression: evaluate_triggers previously swallowed the failure, kept the prior
-    satisfaction state, and reported success-shaped rows. Re-litigation is an
-    integrity boundary, so an unknown/failing check must raise.
+    Spec §5.5/§6 relitigation semantics: on a check_fn error the trigger KEEPS its
+    prior currently_satisfied value (no flip), last_error is persisted, the report
+    carries the error, and the batch continues — evaluate_triggers must NOT raise.
     """
     base = EvidenceLedgerEntry.from_fixture("typical")
+    # Two triggers: one unknown (raises inside the registry), one valid Phase-A check.
     bad_trigger = base.relitigate_if[0].model_copy(update={"check_fn": "evil.module.exec"})
-    entry = _rehashed(base, hypothesis_id="HYP-BADTRIG", relitigate_if=(bad_trigger,))
+    good_trigger = base.relitigate_if[0].model_copy(
+        update={"check_fn": "factory.ledger.triggers.simulator_version_changed"}
+    )
+    entry = _rehashed(
+        base, hypothesis_id="HYP-BADTRIG", relitigate_if=(bad_trigger, good_trigger)
+    )
 
     with Ledger(db_path=tmp_path / "trig.db", artifact_root=tmp_path) as ledger:
         e_hash = ledger.insert_entry(entry)
 
-        with pytest.raises(RelitigateCheckFailed):
-            ledger.evaluate_triggers([e_hash])
+        # Keep-going: no exception, both triggers reported.
+        reports = ledger.evaluate_triggers([e_hash])
+        assert len(reports) == 2
+        bad = next(r for r in reports if r.trigger_index == 0)
+        good = next(r for r in reports if r.trigger_index == 1)
 
-        # The error is persisted to the trigger row (was silently dropped before).
+        # Failing check: error set, prior state (False) preserved (NOT flipped).
+        assert bad.error is not None and "evil.module.exec" in bad.error
+        assert bad.previous_state is False and bad.new_state is False
+        # Healthy check evaluated cleanly to False (no catalog signal under tmp_path).
+        assert good.error is None and good.new_state is False
+
         last_error = ledger._conn.execute(
-            "SELECT last_error FROM relitigate_triggers WHERE entry_hash = ?",
+            "SELECT last_error FROM relitigate_triggers "
+            "WHERE entry_hash = ? AND trigger_index = 0",
             (e_hash,),
         ).fetchone()["last_error"]
         assert last_error is not None and "evil.module.exec" in last_error

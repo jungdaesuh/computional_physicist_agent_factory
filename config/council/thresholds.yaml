@@ -1,0 +1,22 @@
+# config/council/thresholds.yaml
+# Calibratable council decision thresholds (spec 001 §5.3, §5.4, §5.5).
+#
+# These are NOT internally-owned algorithm knobs: each value is empirically
+# calibrated against a pinned open-weight model and MUST be re-calibrated (and
+# the new value recorded in CalibrationReport.notes) when that model changes.
+# Externalizing them is what makes re-calibration possible without a code edit.
+#
+#   sycophancy_threshold       max pairwise cosine over Stage-1 first opinions
+#                              above which CouncilSycophancyDetected fires.
+#                              Calibrated for sentence-transformers/all-mpnet-base-v2
+#                              on the canonical 4-vendor lineup (§5.4 — 0.85).
+#   calibration_floor          minimum overall disagreement-rate for a lineup to
+#                              pass calibrate(); below it the lineup is unusable
+#                              and PRD-002 acceptance fails (§5.5 — 0.40).
+#   nli_contradiction_threshold  P(contradiction) at/above which a first opinion
+#                              is a "material dissent" the chairman must preserve.
+#                              Calibrated for cross-encoder/nli-deberta-v3-base
+#                              (§5.3 — 0.60).
+sycophancy_threshold: 0.85
+calibration_floor: 0.40
+nli_contradiction_threshold: 0.60

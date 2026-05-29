@@ -1,8 +1,13 @@
 # __init__.py — Public interface of factory/ledger/
 #
-# Exposes Ledger store, reader, and exception classes.
+# Exposes the Ledger store, the narrow surrogate reader, the query/result value
+# types, and the exception hierarchy. Consumers import EXCLUSIVELY from this package
+# (never raw sqlite3 against the ledger DB — spec 012 §5.4, enforced by import-linter).
 
 from factory.ledger.api import (
+    AuditHighSurprise,
+    AuditHighUncertainty,
+    AuditTopCited,
     DowngradedDueToStaleness,
     EntryNotFound,
     EvidenceLedgerReader,
@@ -15,19 +20,26 @@ from factory.ledger.api import (
     LedgerWriteFailed,
     RelitigateCheckFailed,
     TrainingDataQuery,
+    TriggerEvaluationReport,
 )
+from factory.ledger.mock import build_mock_ledger
 
 __all__ = [
-    "Ledger",
-    "EvidenceLedgerReader",
-    "LedgerError",
-    "LedgerWriteFailed",
-    "LedgerCorruption",
-    "EntryNotFound",
-    "RelitigateCheckFailed",
+    "AuditHighSurprise",
+    "AuditHighUncertainty",
+    "AuditTopCited",
     "DowngradedDueToStaleness",
-    "LedgerSchemaMismatch",
+    "EntryNotFound",
+    "EvidenceLedgerReader",
+    "Ledger",
+    "LedgerCorruption",
+    "LedgerError",
     "LedgerQuery",
-    "TrainingDataQuery",
+    "LedgerSchemaMismatch",
     "LedgerTrainingRow",
+    "LedgerWriteFailed",
+    "RelitigateCheckFailed",
+    "TrainingDataQuery",
+    "TriggerEvaluationReport",
+    "build_mock_ledger",
 ]

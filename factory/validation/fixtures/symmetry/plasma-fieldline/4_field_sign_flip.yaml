@@ -1,0 +1,5 @@
+name: field_sign_flip
+transform_fn: factory.validation.symmetries.plasma:flip_field_sign
+expected_invariant: null
+seed: 3004
+notes: Flipping B->-B leaves the (winding-ratio) iota magnitude invariant.

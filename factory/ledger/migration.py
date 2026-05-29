@@ -1,12 +1,13 @@
-# migration.py — SQLite database schema migrations for Ledger and Strategy Archive
+# migration.py — Strategy Archive (spec 016) SQLite schema migration.
 #
-# This file implements the DDL migrations to transition the database schemas
-# from version 1 to version 2, supporting multi-experiment strategy mapping.
+# NOTE: the Evidence Ledger (spec 012) is PHASE-A PINNED — it has NO migration path
+# (a version mismatch is refused at open; a Phase B change routes through
+# export→upgrade→restore, runbook §2.10). The only migration that lives here is the
+# Strategy Archive's, a cross-spec seam imported by factory.strategy.archive.
 #
 # Use cases:
 # 1. Migrating StrategyArchive schema to PRIMARY KEY (sha, experiment_id)
 #    and adding problem_id column to experiments table.
-# 2. Migrating Evidence Ledger schema to version 2.
 
 from __future__ import annotations
 
@@ -108,25 +109,3 @@ def migrate_strategy_archive(conn: sqlite3.Connection) -> None:
         cursor.execute("DROP TABLE strategies_old;")
         conn.commit()
         logger.info("Successfully migrated strategies table primary key.")
-
-
-def migrate_evidence_ledger(conn: sqlite3.Connection) -> None:
-    """Migrate the Evidence Ledger schema to version 2."""
-    logger.info("migrate_evidence_ledger called")
-    cursor = conn.cursor()
-
-    # Check current version
-    cursor.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'")
-    row = cursor.fetchone()
-    if not row:
-        cursor.execute("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1')")
-        version = 1
-    else:
-        version = int(row[0])
-
-    if version < 2:
-        logger.info("Migrating Evidence Ledger schema from version 1 to 2")
-        # In version 2, we update version in schema_meta
-        cursor.execute("UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'")
-        conn.commit()
-        logger.info("Evidence Ledger schema version updated to 2.")

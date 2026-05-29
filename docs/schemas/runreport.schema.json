@@ -1,6 +1,62 @@
 {
+  "$defs": {
+    "ReportSection": {
+      "additionalProperties": false,
+      "description": "One section of a RunReport, ordered by `section_index`.\n\n`kind=\"negative_result\"` (anchor `sec:negative_result`) is the anti-p-hacking\nNegative-Result Discussion the writer (spec 011 \u00a73.1) emits for any falsified/\ninconclusive/intractable/rejected result. `body_md` is optional so an index of\nsection headers can be carried without inlining prose.",
+      "properties": {
+        "section_index": {
+          "title": "Section Index",
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "abstract",
+            "introduction",
+            "related_work",
+            "method",
+            "experiment",
+            "results",
+            "negative_result",
+            "limitations",
+            "conclusion",
+            "provenance_appendix"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "anchor": {
+          "title": "Anchor",
+          "type": "string"
+        },
+        "body_md": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Body Md"
+        }
+      },
+      "required": [
+        "section_index",
+        "kind",
+        "title",
+        "anchor"
+      ],
+      "title": "ReportSection",
+      "type": "object"
+    }
+  },
   "additionalProperties": false,
-  "description": "The publishable LaTeX/PDF document with BibTeX bibliography.",
+  "description": "The publishable LaTeX/PDF document with BibTeX bibliography.\n\n`section_index` is additive (spec 011 \u00a73.1): an ordered tuple of ReportSection\nentries enabling the mandatory `kind=\"negative_result\"` section. Default empty\npreserves backward compatibility.",
   "properties": {
     "artifact_type": {
       "title": "Artifact Type",
@@ -15,6 +71,11 @@
       "pattern": "^[0-9a-f]{64}$",
       "title": "Provenance Hash",
       "type": "string"
+    },
+    "schema_version": {
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
     },
     "parent_hashes": {
       "items": {
@@ -85,6 +146,13 @@
         }
       ],
       "title": "G6 Approved At"
+    },
+    "section_index": {
+      "items": {
+        "$ref": "#/$defs/ReportSection"
+      },
+      "title": "Section Index",
+      "type": "array"
     }
   },
   "required": [

@@ -6,6 +6,7 @@
 import logging
 
 from factory.catalog.api import (
+    SHIPPED_MANIFEST_ROOT,
     CarveOutLicense,
     Catalog,
     CatalogEntry,
@@ -14,6 +15,8 @@ from factory.catalog.api import (
     DependencyNode,
     EntryStatus,
     EquivalencePair,
+    ExecutionMode,
+    InProcessRecipe,
     IOSchema,
     KnownPathology,
     LicenseAuditReport,
@@ -24,6 +27,7 @@ from factory.catalog.api import (
     SimulatorCapabilities,
     SimulatorManifest,
     SmokeTestRecord,
+    SubprocessRecipe,
     compute_manifest_hash,
 )
 from factory.catalog.build import (
@@ -88,6 +92,9 @@ __all__ = [
     "CarveOutLicense",
     "IOSchema",
     "ContainerRecipe",
+    "ExecutionMode",
+    "InProcessRecipe",
+    "SubprocessRecipe",
     "DependencyNode",
     "DependencyGraph",
     "MaintenanceSignal",
@@ -102,6 +109,7 @@ __all__ = [
     "LicenseAuditReport",
     "ReverificationReport",
     "Catalog",
+    "SHIPPED_MANIFEST_ROOT",
     "compute_manifest_hash",
     "BuildManager",
     "BuildCommand",

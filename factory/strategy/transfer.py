@@ -17,50 +17,47 @@ logger = logging.getLogger("factory.strategy.transfer")
 def transfer_priors_from(
     conn: sqlite3.Connection,
     dest_experiment_id: int,
-    source_problem_id: str,
+    source_experiment_id: int,
     k: int,
 ) -> None:
-    """Import the top-K strategies from another sibling experiment by problem ID.
+    """Import the top-K strategies from a sibling experiment, identified by id.
+
+    Spec 016 §5.7: imports the top-K (by `reward_ema` DESC, `feasible_count` DESC,
+    `sha` ASC) strategies of `source_experiment_id` into `dest_experiment_id`. Each
+    imported row keeps the same content-addressed `summary_md`/`sha`, prefixes
+    `provenance` with `transferred_from_exp_<source_experiment_id>`, and resets
+    `reward_ema`/`surprise_ema`/`feasibility_distance_ema`/`feasible_count`/`visits`/
+    `behavior_descriptor` to NULL/0 so the importing experiment starts each lineage with
+    a clean slate. `INSERT OR IGNORE` dedups against an already-present identical
+    strategy; edges are NOT transferred (a transferred strategy is a fresh root).
 
     Args:
         conn: SQLite connection to the strategy archive database.
-        dest_experiment_id: The target experiment ID to copy strategies to.
-        source_problem_id: The problem ID of the source experiment to copy from.
+        dest_experiment_id: The target experiment ID to copy strategies into.
+        source_experiment_id: The source experiment ID (a sibling problem) to copy from.
         k: The maximum number of top strategies to transfer.
     """
     logger.info(
-        "transfer_priors_from(dest_experiment_id=%d, source_problem_id=%s, k=%d)",
+        "transfer_priors_from(dest_experiment_id=%d, source_experiment_id=%d, k=%d)",
         dest_experiment_id,
-        source_problem_id,
+        source_experiment_id,
         k,
     )
 
     cursor = conn.cursor()
-
-    source_rows = cursor.execute(
-        "SELECT id FROM experiments WHERE problem_id = ? ORDER BY id DESC",
-        (source_problem_id,),
-    ).fetchall()
-
-    if not source_rows:
-        logger.warning("No historical experiments found with problem_id %s", source_problem_id)
-        return
-
-    source_experiment_ids = [row[0] for row in source_rows]
-
-    placeholders = ",".join("?" for _ in source_experiment_ids)
-    query = f"""
-        SELECT sha, summary_md, kind, summary, experiment_id
+    rows = cursor.execute(
+        """
+        SELECT sha, summary_md, kind, summary
           FROM strategies
-         WHERE experiment_id IN ({placeholders})
+         WHERE experiment_id = ?
            AND reward_ema IS NOT NULL
          ORDER BY reward_ema DESC, feasible_count DESC, sha ASC
          LIMIT ?
-    """
-    params = source_experiment_ids + [k]
-    rows = cursor.execute(query, params).fetchall()
+        """,
+        (source_experiment_id, k),
+    ).fetchall()
 
-    for sha, summary_md, kind, summary, source_experiment_id in rows:
+    for sha, summary_md, kind, summary in rows:
         cursor.execute(
             """
             INSERT OR IGNORE INTO strategies (

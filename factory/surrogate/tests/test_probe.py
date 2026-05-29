@@ -1,122 +1,109 @@
-"""Regression tests for the G3 surrogate probe orchestration."""
+"""Tests for the G3 surrogate probe (spec 010 §5.3/§5.6).
+
+The probe is the function the state machine calls at G3. These assert the baseline
+gate (a worse-than-baseline candidate is NOT a pass), OOD escalation, cold-start
+escalation, the missing-baseline defensive escalate, and determinism — all over the
+real RF backend + LOO-kNN OOD detector.
+"""
 
 from __future__ import annotations
 
-from factory.artifacts import HypothesisId
+from factory.artifacts import HypothesisId, SurrogateProbeResult
 from factory.surrogate.probe import run_surrogate_probe
-from factory.surrogate.training import TrainingExample
+from factory.surrogate.tests.conftest import learnable_examples
 
 _ZERO_HASH = "0" * 64
 
 
-def test_cold_start_escalates_to_oracle() -> None:
-    """With insufficient ledger history the probe is OOD and escalates to G4."""
+def _probe(
+    *,
+    feature_vector: tuple[float, ...],
+    baseline_value: float | None,
+    directionality: str = "higher_is_better",
+    n: int = 60,
+) -> SurrogateProbeResult:
+    return run_surrogate_probe(
+        hypothesis_id=HypothesisId("h"),
+        experiment_spec_hash=_ZERO_HASH,
+        success_metric="iota",
+        feature_vector=feature_vector,
+        training_examples=learnable_examples(n),
+        baseline_value=baseline_value,
+        directionality=directionality,  # type: ignore[arg-type]
+    )
+
+
+def test_cold_start_escalates() -> None:
+    """Fewer than the minimum rows -> cold-start escalation (no model trained)."""
     result = run_surrogate_probe(
         hypothesis_id=HypothesisId("h"),
         experiment_spec_hash=_ZERO_HASH,
         success_metric="iota",
-        feature_vector=(1.0, 0.0, 1.0, 1.0),
-        training_examples=(),
+        feature_vector=(1.0, 0.0, 1.0, 4.0),
+        training_examples=learnable_examples(3),
+        baseline_value=1.0,
     )
     assert result.pass_vs_baseline == "escalate"
     assert result.ood_flag is True
-    assert result.surrogate_model_id == "cold-start-knn"
-    assert result.feature_vector_hash  # non-empty content hash
-
-
-def test_in_distribution_prediction_passes() -> None:
-    """A query near a dense, low-variance training cluster passes the cheap screen."""
-    examples = tuple(
-        TrainingExample(features=(1.0 + i * 1e-4, 0.0, 1.0, 1.0), target=1.0)
-        for i in range(8)
-    )
-    result = run_surrogate_probe(
-        hypothesis_id=HypothesisId("h"),
-        experiment_spec_hash=_ZERO_HASH,
-        success_metric="iota",
-        feature_vector=(1.0, 0.0, 1.0, 1.0),
-        training_examples=examples,
-    )
-    assert result.pass_vs_baseline == "pass"
-    assert result.ood_flag is False
-    assert result.surrogate_model_id.startswith("knn-")
-
-
-def test_one_below_minimum_history_still_cold_starts() -> None:
-    """Four rows (one short of the five-row minimum) is still cold-start escalation."""
-    examples = tuple(
-        TrainingExample(features=(1.0 + i * 1e-4, 0.0, 1.0, 1.0), target=1.0) for i in range(4)
-    )
-    result = run_surrogate_probe(
-        hypothesis_id=HypothesisId("h"),
-        experiment_spec_hash=_ZERO_HASH,
-        success_metric="iota",
-        feature_vector=(1.0, 0.0, 1.0, 1.0),
-        training_examples=examples,
-    )
-    assert result.pass_vs_baseline == "escalate"
-    assert result.ood_flag is True
-    assert result.surrogate_model_id == "cold-start-knn"
-    # Cold start has no trained neighbours, so the uncertainty interval is degenerate.
-    assert result.uncertainty.ci_lower == 0.0
-    assert result.uncertainty.ci_upper == 0.0
-    assert result.ood_distance_percentile == 100.0
-
-
-def test_query_far_from_training_cluster_is_classified_ood_and_escalates() -> None:
-    """A candidate far outside the trained support is OOD by distance and escalates to G4."""
-    cluster = tuple(
-        TrainingExample(features=(0.0 + i * 1e-3, 0.0, 0.0, 0.0), target=1.0) for i in range(8)
-    )
-    result = run_surrogate_probe(
-        hypothesis_id=HypothesisId("h"),
-        experiment_spec_hash=_ZERO_HASH,
-        success_metric="iota",
-        feature_vector=(100.0, 0.0, 0.0, 0.0),
-        training_examples=cluster,
-    )
-    assert result.ood_flag is True
-    assert result.ood_distance_percentile == 100.0
-    assert result.pass_vs_baseline == "escalate"
-    assert result.surrogate_model_id.startswith("knn-")  # a model WAS trained (not cold start)
-
-
-def test_high_variance_neighbourhood_escalates_even_when_in_distribution() -> None:
-    """An in-distribution query whose neighbours disagree escalates on posterior variance."""
-    # Targets alternate sharply, so any local neighbourhood has high variance.
-    examples = tuple(
-        TrainingExample(features=(float(i), 0.0), target=10.0 if i % 2 == 0 else -10.0)
-        for i in range(8)
-    )
-    result = run_surrogate_probe(
-        hypothesis_id=HypothesisId("h"),
-        experiment_spec_hash=_ZERO_HASH,
-        success_metric="iota",
-        feature_vector=(3.5, 0.0),  # interior point -> not flagged OOD by distance
-        training_examples=examples,
-    )
-    assert result.ood_flag is False  # distinct from the OOD escalation path
-    assert result.pass_vs_baseline == "escalate"
-    # Wide neighbour disagreement widens the confidence interval well beyond zero.
-    assert result.uncertainty.ci_upper - result.uncertainty.ci_lower > 1.0
-
-
-def test_in_distribution_pass_emits_self_consistent_provenance_and_interval() -> None:
-    """A passing probe records a kNN prediction, a finite CI, and a verifiable hash."""
-    examples = tuple(
-        TrainingExample(features=(1.0 + i * 1e-4, 0.0, 1.0, 1.0), target=2.0) for i in range(8)
-    )
-    result = run_surrogate_probe(
-        hypothesis_id=HypothesisId("h"),
-        experiment_spec_hash=_ZERO_HASH,
-        success_metric="iota",
-        feature_vector=(1.0, 0.0, 1.0, 1.0),
-        training_examples=examples,
-    )
-    # Prediction recovers the constant target the cluster encodes.
-    assert result.predicted_value == 2.0
-    assert result.uncertainty.point_estimate == result.predicted_value
-    assert result.uncertainty.ci_lower <= result.predicted_value <= result.uncertainty.ci_upper
-    assert result.uncertainty.metric_name == "iota"
-    # The artifact's provenance hash is internally consistent.
+    assert result.surrogate_model_id == "cold-start"
     result.verify_self()
+
+
+def test_better_than_baseline_passes() -> None:
+    """metric=1.0 predicts ~2.0; with baseline 1.0 and higher_is_better -> pass."""
+    result = _probe(feature_vector=(1.0, 0.0, 1.0, 4.0), baseline_value=1.0)
+    assert result.predicted_value > 1.0
+    assert result.ood_flag is False
+    assert result.pass_vs_baseline == "pass"
+    assert result.baseline_value == 1.0
+    result.verify_self()
+
+
+def test_worse_than_baseline_does_not_pass() -> None:
+    """A candidate predicted worse than baseline must NOT pass (spec G3) -> fail."""
+    # metric=1.0 -> predicted ~2.0. With a high baseline of 5.0 (higher_is_better),
+    # the prediction cannot beat it -> fail, never pass.
+    result = _probe(feature_vector=(1.0, 0.0, 1.0, 4.0), baseline_value=5.0)
+    assert result.predicted_value < 5.0
+    assert result.pass_vs_baseline == "fail"  # NOT "pass": worse-than-baseline is killed
+    result.verify_self()
+
+
+def test_lower_is_better_directionality() -> None:
+    """With lower_is_better, a prediction ABOVE baseline fails; below passes."""
+    # predicted ~2.0; baseline 0.5 lower_is_better -> 2.0 is worse -> fail.
+    worse = _probe(
+        feature_vector=(1.0, 0.0, 1.0, 4.0),
+        baseline_value=0.5,
+        directionality="lower_is_better",
+    )
+    assert worse.pass_vs_baseline == "fail"
+    # predicted ~2.0; baseline 10.0 lower_is_better -> 2.0 strictly beats -> pass.
+    better = _probe(
+        feature_vector=(1.0, 0.0, 1.0, 4.0),
+        baseline_value=10.0,
+        directionality="lower_is_better",
+    )
+    assert better.pass_vs_baseline == "pass"
+
+
+def test_missing_baseline_escalates() -> None:
+    """Without a baseline the surrogate cannot certify 'beats baseline' -> escalate."""
+    result = _probe(feature_vector=(1.0, 0.0, 1.0, 4.0), baseline_value=None)
+    assert result.pass_vs_baseline == "escalate"
+    assert result.ood_flag is False  # not OOD — escalation is the defensive path
+
+
+def test_ood_candidate_never_passes() -> None:
+    """A candidate far outside the training cloud is OOD and escalates (never pass)."""
+    result = _probe(feature_vector=(500.0, 80.0, 90.0, 4.0), baseline_value=1.0)
+    assert result.ood_flag is True
+    assert result.pass_vs_baseline == "escalate"  # OOD NEVER earns a pass (§10.6)
+
+
+def test_probe_is_deterministic() -> None:
+    """Identical inputs produce an identical decision + prediction (seeded backend)."""
+    first = _probe(feature_vector=(1.0, 0.0, 1.0, 4.0), baseline_value=1.0)
+    second = _probe(feature_vector=(1.0, 0.0, 1.0, 4.0), baseline_value=1.0)
+    assert first.predicted_value == second.predicted_value
+    assert first.pass_vs_baseline == second.pass_vs_baseline

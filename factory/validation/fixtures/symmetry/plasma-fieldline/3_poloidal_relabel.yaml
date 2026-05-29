@@ -1,0 +1,5 @@
+name: poloidal_relabel
+transform_fn: factory.validation.symmetries.plasma:relabel_poloidal
+expected_invariant: null
+seed: 3003
+notes: Relabelling the poloidal angle origin leaves iota invariant.

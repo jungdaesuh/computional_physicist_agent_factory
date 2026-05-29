@@ -1,0 +1,10 @@
+{
+  "baseline_config": {
+    "potential": "harmonic",
+    "omega": 1.0,
+    "grid_points": 1024,
+    "box_half_width": 5.0
+  },
+  "seed": 0,
+  "fidelity_tier": "mid_fidelity"
+}

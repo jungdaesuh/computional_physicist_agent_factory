@@ -5,12 +5,14 @@
 # absent file uses the in-code defaults; a present-but-malformed file raises
 # GenVerConfigError (integrity boundary — never a silent downgrade).
 
-# --- ReAct loop bounds ------------------------------------------------------
-# NOTE: code constant AUTO_COMPACT_TOKEN_LIMIT == 24_000 (compaction.py); spec
-# 008 cites 200_000. The genver-design blueprint reconciles to the on-disk
-# constant here and flags the spec for W2-C. max_turns mirrors turn_loop.MAX_TURNS.
+# --- ReAct loop bounds (spec 008 §4.3 — fixed, do NOT auto-tune) ------------
+# max_turns mirrors turn_loop.MAX_TURNS; auto_compact_token_limit mirrors
+# compaction.AUTO_COMPACT_TOKEN_LIMIT (spec 008 §3, FIX_PLAN §27.1).
 max_turns: 25
-auto_compact_token_limit: 24000
+auto_compact_token_limit: 200000
+preserve_turns: 5
+notes_bytes_cap: 65536
+read_bytes_cap: 262144
 
 prompt:
   max_tokens_per_call: 8192

@@ -113,7 +113,7 @@ class ReferenceAdapter(Adapter):
         return AdapterOutputSchema(
             simulator_id=self.simulator_id,
             schema_version="1.0",
-            canonical_tensor_filename="canonical.json",
+            canonical_tensor_filename="canonical.npz",
             fields=(
                 AdapterOutputField(
                     name="observables.success_metric",

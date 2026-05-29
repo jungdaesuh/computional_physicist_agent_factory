@@ -1,11 +1,43 @@
-# __init__.py — Public exports for the writer module
-#
-# This file exports the public API of the writer module. Other modules should
-# only import from `factory.writer`, not from internal files.
+"""Public exports for the RAG Writer module (spec 011).
 
-import logging
+Other modules import the Writer, its config/report types, and the typed error
+hierarchy from ``factory.writer`` — never from internal files.
+"""
 
-logger = logging.getLogger("factory.writer")
+from factory.writer.api import (
+    MODULE_CONTRACT,
+    Writer,
+    describe_contract,
+)
+from factory.writer.errors import (
+    CitationFabrication,
+    ContextOverflow,
+    LatexCompileFailed,
+    NoCouncilVerdictsToEmbed,
+    PaperStoreEmpty,
+    WriterError,
+)
+from factory.writer.mock import MockLLMClient
+from factory.writer.types import (
+    CitationAuditReport,
+    ContextBundle,
+    RetrievalConfig,
+    WriterConfig,
+)
 
-# Public exports
-__all__: list[str] = []
+__all__ = [
+    "MODULE_CONTRACT",
+    "CitationAuditReport",
+    "CitationFabrication",
+    "ContextBundle",
+    "ContextOverflow",
+    "LatexCompileFailed",
+    "MockLLMClient",
+    "NoCouncilVerdictsToEmbed",
+    "PaperStoreEmpty",
+    "RetrievalConfig",
+    "Writer",
+    "WriterConfig",
+    "WriterError",
+    "describe_contract",
+]

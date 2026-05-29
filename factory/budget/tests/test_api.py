@@ -196,3 +196,122 @@ def test_ledger_corruption(tmp_path: Path) -> None:
             ledger_path=ledger_file,
             mock_mode=False,
         )
+
+
+def test_iteration_cap_hard_stops_runaway_loop(tmp_path: Path) -> None:
+    """The per-hypothesis iteration cap (spec 013 §5.1) hard-stops a runaway loop.
+
+    This is the budget-side proof of the surface that genver's per-turn
+    record_iteration call enforces (factory/genver/agent.py): once the configured
+    iteration_cap is reached, the next record_iteration raises BudgetExhausted with
+    tier='hypothesis'/surface='iterations' rather than letting the loop run forever.
+    """
+    tracker = BudgetTracker(
+        config_path=tmp_path / "budget.yaml",
+        state_path=tmp_path / "state.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    cap = 5
+    h_id = HypothesisId("H-iter")
+    tracker.open_hypothesis(
+        h_id, HypothesisCaps(dollars=100.0, tokens=10_000, wall_clock_seconds=1e9, iterations=cap)
+    )
+
+    # A runaway generator-verifier loop: keep recording iterations until the cap
+    # trips. It MUST stop at exactly `cap` increments, not spin past it.
+    completed = 0
+    with pytest.raises(BudgetExhausted) as excinfo:
+        for _ in range(cap + 100):
+            tracker.record_iteration(h_id)
+            completed += 1
+
+    assert completed == cap
+    assert excinfo.value.tier == "hypothesis"
+    assert excinfo.value.surface == "iterations"
+    # The counter is pinned at the cap; the breaching increment was not applied.
+    assert tracker.remaining(h_id).hypothesis.iterations == 0
+    assert tracker._hypotheses_used_iterations[h_id] == cap
+
+
+def test_breakdown_includes_in_memory_entries_under_mock_mode() -> None:
+    """breakdown_by_module merges in-memory unflushed entries (spec 013 §5.6).
+
+    Under mock_mode nothing is written to disk, so a disk-only scan would always
+    report an empty breakdown. The in-memory ledger is the SSOT, so cost recorded
+    this session is attributed by module even with no ledger file on disk.
+    """
+    tracker = BudgetTracker(mock_mode=True)
+    h_id = HypothesisId("H-mem")
+    tracker.open_hypothesis(
+        h_id, HypothesisCaps(dollars=100.0, tokens=10_000, wall_clock_seconds=1e9, iterations=10)
+    )
+
+    tracker.record(
+        h_id, "council", cost_usd=1.50, tokens=100, wall_clock_seconds=2.0, description="a"
+    )
+    tracker.record(
+        h_id, "genver", cost_usd=0.25, tokens=50, wall_clock_seconds=1.0, description="b"
+    )
+    tracker.record(
+        h_id, "council", cost_usd=0.75, tokens=30, wall_clock_seconds=1.0, description="c"
+    )
+
+    # mock_mode writes no ledger file: the breakdown must still see the entries.
+    assert not tracker._ledger_path.exists()
+    breakdown = tracker.breakdown_by_module()
+    assert breakdown.by_module == {"council": 2.25, "genver": 0.25}
+    assert breakdown.total_usd == 2.5
+
+
+def test_daily_reset_uses_24h_window_and_emits_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Day reset keys off the [midnight, +24h) window and emits day_reset (§5.4).
+
+    A within-window advance does NOT reset; crossing _day_window_end does, zeroing
+    the day totals, re-anchoring the window to the latest UTC midnight, and emitting
+    a factory.budget.day_reset audit event.
+    """
+    from factory.budget import api as budget_api
+
+    captured: list[tuple[str, dict[str, object], str]] = []
+
+    def _capture(event: str, payload: dict[str, object], level: str = "info") -> None:
+        captured.append((event, payload, level))
+
+    monkeypatch.setattr(budget_api, "emit_event", _capture)
+
+    clock = MockClock("2026-05-23T20:00:00+00:00")
+    tracker = BudgetTracker(
+        config_path=tmp_path / "budget.yaml",
+        state_path=tmp_path / "state.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+        clock=clock,
+    )
+    tracker._day_cap_dollars = 10.0
+    h_id = HypothesisId("H-1")
+    tracker.open_hypothesis(
+        h_id, HypothesisCaps(dollars=100.0, tokens=100, wall_clock_seconds=100.0, iterations=10)
+    )
+    tracker.record(h_id, "test", cost_usd=8.0, tokens=1, wall_clock_seconds=1.0, description="x")
+    assert tracker._day_used_dollars == 8.0
+
+    # 1. Advance 3h to 2026-05-23T23:00 — still inside [00:00, +24h): NO reset.
+    clock.advance(3.0)
+    tracker.remaining(h_id)
+    assert tracker._day_used_dollars == 8.0
+    assert not any(evt == "factory.budget.day_reset" for evt, _, _ in captured)
+
+    # 2. Advance another 3h to 2026-05-24T02:00 — past _day_window_end: reset fires.
+    clock.advance(3.0)
+    rem = tracker.remaining(h_id)
+    assert tracker._day_used_dollars == 0.0
+    assert rem.day.dollars == 10.0
+    # Window re-anchored to the latest UTC midnight (2026-05-24T00:00) + 24h.
+    assert tracker._day_window_start == datetime.fromisoformat("2026-05-24T00:00:00+00:00")
+    assert tracker._day_window_end == datetime.fromisoformat("2026-05-25T00:00:00+00:00")
+
+    reset_events = [payload for evt, payload, _ in captured if evt == "factory.budget.day_reset"]
+    assert len(reset_events) == 1
+    assert reset_events[0]["window_start"] == "2026-05-24T00:00:00+00:00"
+    assert reset_events[0]["window_end"] == "2026-05-25T00:00:00+00:00"

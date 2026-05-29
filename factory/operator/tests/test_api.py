@@ -113,10 +113,15 @@ def test_factory_start_live_requires_seed() -> None:
 def test_factory_start_live_runs_cycles_cli(
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """`start --seed ...` drives one live cycle via run_live_cycle and prints its
     terminal EvidenceLedgerEntry. The live driver is stubbed at the StateMachine seam
     so the test makes NO network/LLM call; the discovery bounds are threaded through."""
+    # Hermetic workspace: the multi-cycle loop honors persisted pause events between
+    # cycles, so the test must run against a clean runs/ (not the developer's, which
+    # may hold a pause event) for the (stubbed) cycle to actually execute.
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path / "runs"))
     import factory.operator.cli as operator_cli
     from factory.operator.live import DiscoveryBounds
 

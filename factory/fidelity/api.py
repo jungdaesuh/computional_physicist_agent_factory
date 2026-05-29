@@ -18,12 +18,19 @@ from factory.fidelity.errors import (
     TierKillThresholdHit,
     TierOutOfOrder,
 )
+from factory.fidelity.mock import (
+    MockSurrogate,
+    mock_adapter_run,
+    mock_second_simulator_resolver,
+)
 from factory.fidelity.scheduler import (
+    MAX_LADDER_TIERS,
     FidelityDecisionAction,
     FidelityLadderScheduler,
     FidelitySchedule,
     FidelityTierDecision,
     FidelityTierResult,
+    resolve_underlying_hash,
 )
 from factory.fidelity.tiers import (
     FidelityDispatchResult,
@@ -33,17 +40,31 @@ from factory.fidelity.tiers import (
     promote_tier_results,
     run_next_tier,
 )
+from factory.fidelity.types import (
+    AdapterRunFn,
+    SecondSimulatorResolver,
+    SuccessMetricKind,
+    SurrogateProbe,
+    TierResult,
+)
 from factory.module_contracts import ModuleContract
 
 MODULE_CONTRACT = ModuleContract(
     module_name="fidelity",
     spec_id="017",
-    responsibility="Choose the next allowed fidelity tier from an experiment ladder.",
+    responsibility=(
+        "Traverse an experiment fidelity ladder, dispatching each tier to its "
+        "substrate (adapter run / surrogate probe) and promoting or killing on its "
+        "result."
+    ),
     required_inputs=(
         "ExperimentSpec",
         "SurrogateProbeResult",
+        "RunArtifacts",
     ),
-    produced_outputs=("FidelityTierDecision",),
+    # The dispatching scheduler emits a ``TierResult`` per tier; the legacy planner
+    # facade (still consumed by the G4 driver) emits ``FidelityTierDecision``.
+    produced_outputs=("TierResult", "FidelityTierDecision"),
 )
 
 
@@ -53,10 +74,13 @@ def describe_contract() -> ModuleContract:
 
 
 __all__ = [
+    "MAX_LADDER_TIERS",
+    "MODULE_CONTRACT",
     "ActiveLearningDecision",
     "ActiveLearningPolicy",
     "ActiveLearningReason",
     "AdapterRunFailed",
+    "AdapterRunFn",
     "FidelityDecisionAction",
     "FidelityDispatchResult",
     "FidelityError",
@@ -67,15 +91,22 @@ __all__ = [
     "FidelityTierDecision",
     "FidelityTierResult",
     "LadderEmpty",
-    "MODULE_CONTRACT",
     "MetricMissing",
+    "MockSurrogate",
+    "SecondSimulatorResolver",
+    "SuccessMetricKind",
     "SurrogatePredictionUnavailable",
-    "TierDispatcher",
+    "SurrogateProbe",
     "TierBudgetExhausted",
+    "TierDispatcher",
     "TierKillThresholdHit",
     "TierOutOfOrder",
+    "TierResult",
     "active_learning_trigger",
     "describe_contract",
+    "mock_adapter_run",
+    "mock_second_simulator_resolver",
     "promote_tier_results",
+    "resolve_underlying_hash",
     "run_next_tier",
 ]

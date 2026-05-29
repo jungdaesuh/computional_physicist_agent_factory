@@ -1,0 +1,12 @@
+{
+  "baseline_config": {
+    "major_radius": 3.0,
+    "minor_radius": 0.5,
+    "b_theta": 0.1,
+    "b_phi": 2.0,
+    "coil_count": 256,
+    "phi_steps": 2048
+  },
+  "seed": 0,
+  "fidelity_tier": "oracle"
+}

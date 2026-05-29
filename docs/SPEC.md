@@ -24,7 +24,7 @@ The factory is **not** a "general physics AGI." It is a stateful research loop, 
 5. **Cheap probe before expensive simulation.** Tractability dry-run → surrogate → physics-light → full-fidelity oracle. The ladder is mandatory.
 6. **Internal autonomy ≠ external autonomy.** Internal `EvidenceLedger` updates are unsupervised. arXiv, preprints, or any outside-world emission require a human gate.
 7. **Negative results are first-class outputs.** Falsified hypotheses produce an internally-published `RunReport`. Re-litigation is permitted only with new evidence (simulator updated, surrogate retrained, etc.).
-8. **Provenance everywhere.** Every artifact carries content hashes for code, env, input, seed, simulator version, and council lineup. Internal findings without provenance do not feed back into hypothesis generation.
+8. **Provenance everywhere.** Every artifact carries content hashes for code, env, input, seed, simulator version, and council lineup. Internal findings without provenance do not feed back into hypothesis generation. The content-addressed `provenance_hash` covers an artifact's *content* only: four envelope/post-hoc-metadata fields — `provenance_hash` (the digest cannot hash its own output), `created_at` (write-time audit timestamp), `schema_version` (migration version; a payload and its forward-migrated form MUST hash identically), and `surprise_bits` (post-hoc Bayesian-surprise score, informational/non-gating per §8) — are excluded from the hash, as they are not part of content identity. See spec 002 §5.1 for the authoritative exclusion-set rationale.
 
 ---
 

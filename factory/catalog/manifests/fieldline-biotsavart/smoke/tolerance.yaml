@@ -1,0 +1,9 @@
+schema_version: '1.0'
+fields:
+- path: $.observables.rotational_transform
+  kind: relative
+  tolerance: 1.0e-06
+global:
+  max_field_residual: 0.0001
+  allow_extra_fields: true
+  allow_missing_fields: false

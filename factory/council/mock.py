@@ -7,11 +7,17 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Sequence
 
 from factory.llm_client import OpenRouterMessage, OpenRouterResponse, OpenRouterResponseFormat
 
 logger = logging.getLogger("factory.council.mock")
+
+# Matches each anonymized "Voice X:" header in a Stage-2 reviewer prompt so the
+# mock ranks exactly the voices it was actually shown (the self-excluded set),
+# keeping the mock faithful to the anonymized cross-review contract (§5.2).
+_VOICE_HEADER_RE = re.compile(r"^Voice ([A-D]):", re.MULTILINE)
 
 
 class MockOpenRouterClient:
@@ -48,17 +54,15 @@ class MockOpenRouterClient:
             prompt_text += msg["content"] + "\n"
 
         # Determine Stage based on prompt content
-        if "Voice A" in prompt_text or "Rank them" in prompt_text or "reviewer" in prompt_text:
-            # Stage 2
+        if "reviewer for a decision council" in prompt_text or "Rank them" in prompt_text:
+            # Stage 2: rank exactly the voices shown to this reviewer (its own
+            # voice is excluded upstream, so it never appears in the prompt and
+            # is never ranked here).
             self.stage2_call_count += 1
+            shown_voices = _VOICE_HEADER_RE.findall(prompt_text)
             result_dict = {
-                "rankings": {"A": 1, "B": 2, "C": 3, "D": 4},
-                "critiques": {
-                    "A": "Very structured critique.",
-                    "B": "A bit too optimistic.",
-                    "C": "Sufficiently cautious.",
-                    "D": "Actionable feedback.",
-                },
+                "rankings": {voice: rank for rank, voice in enumerate(shown_voices, start=1)},
+                "critiques": {voice: f"Critique of Voice {voice}." for voice in shown_voices},
             }
             text = json.dumps(result_dict)
         elif (

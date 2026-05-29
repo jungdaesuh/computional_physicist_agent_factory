@@ -23,6 +23,25 @@ from typing import Literal, Self
 
 from factory.artifacts import ArtifactHash, HypothesisId, _ArtifactBase
 
+ProgressKind = Literal["first_feasible", "improved", "regressed", "flat"]
+
+
+def derive_progress_kind(
+    pre_best_feasibility: float | None,
+    post_best_feasibility: float | None,
+) -> ProgressKind:
+    """Classify cycle progress from pre/post best-feasibility (spec 008 §4.6)."""
+    if pre_best_feasibility is None and post_best_feasibility is not None:
+        return "first_feasible"
+    if pre_best_feasibility is None or post_best_feasibility is None:
+        return "flat"
+    delta = post_best_feasibility - pre_best_feasibility
+    if delta > 0:
+        return "improved"
+    if delta < 0:
+        return "regressed"
+    return "flat"
+
 # Content-addressed placeholder; replaced by compute_hash() at construction time
 # via model_copy(update=...). Mirrors factory/literature/miner.py:20.
 _ZERO_HASH: ArtifactHash = "0" * 64
@@ -35,7 +54,7 @@ class GenVerOutcome(StrEnum):
     GenVerOutcome -> GateOutcome table (see w2g-genver-contract.md).
     """
 
-    PROMOTED = "promoted"  # >=1 harness file promoted, all verification stages passed
+    PROMOTED = "promoted"  # >=1 candidate boundary atomically promoted to the ledger
     PROMOTED_NO_CANDIDATES = "promoted_no_candidates"  # agent finished cleanly, nothing to promote
     INTRACTABLE_MAX_TURNS = "intractable_max_turns"  # loop hit max_turns with no terminal
     INTRACTABLE_TOOL_REJECTED = "intractable_tool_rejected"  # a tool call failed validation
@@ -46,7 +65,7 @@ class GenVerOutcome(StrEnum):
 
 
 class GeneratedFile(_ArtifactBase):
-    """One promoted harness file: relative path + content sha256 + size."""
+    """One promoted candidate file: relative path + content sha256 + size."""
 
     artifact_type: Literal["GeneratedFile"] = "GeneratedFile"
     relpath: str  # path relative to sandbox_dir (POSIX, no leading slash, no '..')
@@ -62,6 +81,22 @@ class GeneratedFile(_ArtifactBase):
             relpath=relpath,
             sha256=hashlib.sha256(data).hexdigest(),
             size_bytes=len(data),
+        )
+        return entry.model_copy(update={"provenance_hash": entry.compute_hash()})
+
+    @classmethod
+    def build_promoted(cls, *, relpath: str, sha256: str, size_bytes: int) -> Self:
+        """Construct a manifest entry from an already-computed candidate sha256.
+
+        Used after atomic promotion, where the candidate's content sha256 (the
+        ledger dedup key) is already known and the staging file has been wiped.
+        """
+        entry = cls(
+            created_at=datetime.now(),
+            provenance_hash=_ZERO_HASH,
+            relpath=relpath,
+            sha256=sha256,
+            size_bytes=size_bytes,
         )
         return entry.model_copy(update={"provenance_hash": entry.compute_hash()})
 
@@ -117,14 +152,21 @@ class GenVerResult(_ArtifactBase):
     experiment_spec_hash: ArtifactHash  # parent: the ExperimentSpec it built a harness for
     outcome: GenVerOutcome
     terminal_status: str  # granular forensic mirror of outcome (== outcome.value here)
-    generated_files: tuple[GeneratedFile, ...]  # manifest + per-file sha256
-    stage_outcomes: tuple[StageOutcome, ...]  # verification stage results
+    generated_files: tuple[GeneratedFile, ...]  # promoted candidate manifest + per-file sha256
+    stage_outcomes: tuple[StageOutcome, ...]  # sandbox run_python execution outcomes
     iteration_count: int  # turns executed (len(records))
     cost_usd: float
     total_tokens: int
     sandbox_relpath: str  # sandbox/NNN relative to runs/<cycle-id>/
     diagnostic: str  # human-readable terminal reason
     isolation_level: Literal["kernel", "degraded"]  # sandbox isolation actually applied
+    # --- spec 008 recorder schema (FIX_PLAN §27.1) --------------------------
+    promoted_candidate_shas: tuple[str, ...] = ()  # candidates enqueued this cycle
+    skipped_duplicate_count: int = 0  # sha-collision duplicates (tracked separately)
+    skipped_invalid_count: int = 0  # candidates that failed validation (all-or-none)
+    progress_kind: ProgressKind = "flat"  # first_feasible / improved / regressed / flat
+    feasibility_delta: float | None = None  # post - pre best_feasibility (None if pre is None)
+    error_type: str | None = None  # taxonomized error_type (spec 008 §6), None on success
 
     @classmethod
     def build(
@@ -143,13 +185,20 @@ class GenVerResult(_ArtifactBase):
         isolation_level: Literal["kernel", "degraded"],
         parent_hashes: tuple[ArtifactHash, ...] = (),
         created_at: datetime | None = None,
+        promoted_candidate_shas: tuple[str, ...] = (),
+        skipped_duplicate_count: int = 0,
+        skipped_invalid_count: int = 0,
+        progress_kind: ProgressKind = "flat",
+        feasibility_delta: float | None = None,
+        error_type: str | None = None,
     ) -> Self:
         """Construct a GenVerResult and stamp its content-addressed provenance hash.
 
         ``terminal_status`` mirrors ``outcome.value`` (the granular forensic
         string). ``parent_hashes`` defaults to ``(experiment_spec_hash,)`` so the
         lineage links the input ExperimentSpec to this output; callers may pass
-        additional parents (e.g. a HypothesisSpec hash) explicitly.
+        additional parents (e.g. a HypothesisSpec hash) explicitly. The
+        spec-008 recorder fields default to a no-candidate, flat-progress cycle.
         """
         parents = parent_hashes if parent_hashes else (experiment_spec_hash,)
         result = cls(
@@ -168,6 +217,12 @@ class GenVerResult(_ArtifactBase):
             sandbox_relpath=sandbox_relpath,
             diagnostic=diagnostic,
             isolation_level=isolation_level,
+            promoted_candidate_shas=promoted_candidate_shas,
+            skipped_duplicate_count=skipped_duplicate_count,
+            skipped_invalid_count=skipped_invalid_count,
+            progress_kind=progress_kind,
+            feasibility_delta=feasibility_delta,
+            error_type=error_type,
         )
         return result.model_copy(update={"provenance_hash": result.compute_hash()})
 
@@ -176,5 +231,7 @@ __all__ = [
     "GeneratedFile",
     "GenVerOutcome",
     "GenVerResult",
+    "ProgressKind",
     "StageOutcome",
+    "derive_progress_kind",
 ]

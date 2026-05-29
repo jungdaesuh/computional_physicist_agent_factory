@@ -16,7 +16,13 @@ from pathlib import Path
 from typing import Protocol
 
 from factory.literature.client import OpenAlexAuthor, OpenAlexClientProtocol, OpenAlexWork
-from factory.literature.errors import BibtexUnavailable, OpenAlexAPIError, PaperStoreLookupError
+from factory.literature.errors import (
+    BibtexUnavailable,
+    EvidenceExtractionFailed,
+    OpenAlexAPIError,
+    PaperStoreLookupError,
+)
+from factory.literature.evidence import ExtractedEvidence, extract_evidence
 from factory.literature.graph_store import OpenAlexGraphStore
 
 
@@ -51,7 +57,7 @@ class UrlContentFetcher:
 
 @dataclass(frozen=True, slots=True)
 class PaperStoreEntry:
-    """Promoted paper metadata and local text/citation payloads."""
+    """Promoted paper metadata, local text/citation payloads, and extracted evidence."""
 
     work_id: str
     title: str
@@ -61,6 +67,7 @@ class PaperStoreEntry:
     abstract: str
     text: str
     bibtex: str | None
+    extracted_evidence: ExtractedEvidence
     work_path: Path
     evidence_path: Path
     pdf_path: Path | None
@@ -113,6 +120,7 @@ class PaperStore:
             abstract=_string_field(payload, "abstract", allow_empty=True),
             text=_string_field(payload, "text"),
             bibtex=_optional_string(payload.get("bibtex")),
+            extracted_evidence=_evidence_field(payload.get("extracted_evidence")),
             work_path=Path(_string_field(payload, "work_path")),
             evidence_path=Path(_string_field(payload, "evidence_path")),
             pdf_path=_optional_path(payload.get("pdf_path")),
@@ -141,6 +149,15 @@ class PaperStore:
             entry = self._write_entry(work, fetch_pdf=fetch_pdf)
             entries.append(entry)
         return tuple(entries)
+
+    def evidence_map(self, work_ids: Sequence[str]) -> dict[str, ExtractedEvidence]:
+        """Return the verified extracted evidence for each promoted Work ID.
+
+        The SSOT the Gap Miner consumes so it reasons over the *promoted* papers'
+        real evidence rather than re-deriving from abstracts. Each entry is loaded
+        through ``get`` (verify-on-read), so tampered evidence raises loudly.
+        """
+        return {work_id: self.get(work_id).extracted_evidence for work_id in work_ids}
 
     @classmethod
     def mock(cls) -> PaperStore:
@@ -198,6 +215,7 @@ class PaperStore:
             staging_pdf_path.write_bytes(pdf_payload)
         pdf_path = paper_dir / "pdf.pdf" if pdf_payload is not None else None
         text = work.abstract or work.title
+        evidence = _extract_evidence(work, text)
         bibtex = synthesize_bibtex(work)
         work_json = json.dumps(work.to_json_object(), sort_keys=True, indent=2) + "\n"
         work_sha256 = hashlib.sha256(work_json.encode("utf-8")).hexdigest()
@@ -205,7 +223,7 @@ class PaperStore:
         staging_work_path.write_text(work_json, encoding="utf-8")
         staging_ocr_path.write_text(text + "\n", encoding="utf-8")
         staging_evidence_path.write_text(
-            json.dumps({"work_id": work.work_id, "evidence": []}, sort_keys=True, indent=2) + "\n",
+            json.dumps(evidence.to_json_object(), sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
         staging_provenance_path.write_text(
@@ -234,6 +252,7 @@ class PaperStore:
             abstract=work.abstract or "",
             text=text,
             bibtex=bibtex,
+            extracted_evidence=evidence,
             work_path=work_path,
             evidence_path=evidence_path,
             pdf_path=pdf_path,
@@ -250,6 +269,7 @@ class PaperStore:
             "abstract": entry.abstract,
             "text": entry.text,
             "bibtex": entry.bibtex,
+            "extracted_evidence": entry.extracted_evidence.to_json_object(),
             "work_path": str(entry.work_path),
             "evidence_path": str(entry.evidence_path),
             "pdf_path": str(entry.pdf_path) if entry.pdf_path is not None else None,
@@ -334,6 +354,17 @@ class PaperStore:
         expected_bibtex = synthesize_bibtex(work)
         if entry.bibtex != expected_bibtex:
             raise PaperStoreLookupError(f"PaperStore entry BibTeX mismatch: {entry.work_id}")
+        # Evidence is content-derived: re-extract from the verified work and compare
+        # against both the entry's record and the on-disk evidence.json, so a tampered
+        # evidence file or entry field is caught loudly (integrity boundary).
+        expected_evidence = _extract_evidence(work, expected_text)
+        if entry.extracted_evidence != expected_evidence:
+            raise PaperStoreLookupError(f"PaperStore evidence mismatch: {entry.work_id}")
+        on_disk_evidence = ExtractedEvidence.from_json_object(
+            _read_json_object(expected_evidence_path)
+        )
+        if on_disk_evidence != expected_evidence:
+            raise PaperStoreLookupError(f"PaperStore evidence file mismatch: {entry.work_id}")
         provenance = _read_json_object(paper_dir / "PROVENANCE.json")
         expected_hash = hashlib.sha256(work_json.encode("utf-8")).hexdigest()
         if provenance.get("provider") != "openalex" or provenance.get("work_id") != entry.work_id:
@@ -355,6 +386,33 @@ class PaperStore:
                 raise PaperStoreLookupError(f"PaperStore stale PDF file: {entry.work_id}")
         elif not expected_pdf_path.is_file():
             raise PaperStoreLookupError(f"PaperStore PDF missing: {entry.work_id}")
+
+
+def _extract_evidence(work: OpenAlexWork, text: str) -> ExtractedEvidence:
+    """SSOT for deriving a promoted paper's evidence from its content.
+
+    Used identically at write time and on read-verification so the on-disk
+    evidence.json is reproducible and tamper-evident. Wraps extraction failures in
+    the spec-declared ``EvidenceExtractionFailed`` (integrity boundary: a paper
+    whose evidence cannot be formed is quarantined, not silently emptied).
+    """
+    try:
+        return extract_evidence(
+            work.work_id, title=work.title, abstract=work.abstract, text=text
+        )
+    except ValueError as exc:
+        raise EvidenceExtractionFailed(
+            f"Evidence extraction failed for {work.work_id}: {exc}"
+        ) from exc
+
+
+def _evidence_field(value: object) -> ExtractedEvidence:
+    if not isinstance(value, dict):
+        raise PaperStoreLookupError("PaperStore entry extracted_evidence must be an object")
+    try:
+        return ExtractedEvidence.from_json_object(value)
+    except ValueError as exc:
+        raise PaperStoreLookupError(f"PaperStore entry extracted_evidence invalid: {exc}") from exc
 
 
 def synthesize_bibtex(work: OpenAlexWork) -> str | None:

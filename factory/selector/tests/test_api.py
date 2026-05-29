@@ -22,6 +22,9 @@ import yaml
 
 from factory.artifacts import DomainScope, HypothesisId, HypothesisSpec
 from factory.catalog import Catalog, CatalogEntry
+from factory.catalog.build import compute_run_hash_from_text
+from factory.catalog.tests._manifest_helpers import finalize_manifest_hash
+from factory.catalog.tests._smoke_reference import reference_smoke_runtime_factory
 from factory.selector.api import (
     Selector,
     SelectorWeights,
@@ -33,6 +36,8 @@ from factory.selector.errors import (
     CatalogStaleError,
     SelectorConfigError,
 )
+
+_SELECTOR_TEST_DOCKERFILE = "FROM debian@sha256:" + "a" * 64 + "\nRUN echo build\n"
 
 
 # Helper to construct a valid manifest structure
@@ -70,10 +75,8 @@ def make_manifest_dict(
             "base_image_sha": (
                 "sha256:4a0cf8b6e0811e51f893e92cf4de6e2467d02cf691e1d2bf2467d02cf691e1d2b"
             ),
-            "install_steps_hash": (
-                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-            ),
-            "smoke_test_target": "/out/smoke_test.sh",
+            "install_steps_hash": compute_run_hash_from_text(_SELECTOR_TEST_DOCKERFILE),
+            "smoke_test_target": "/opt/sim/smoke/run.py",
             "expected_smoke_runtime_seconds": 1.0,
             "hermetic": True,
         },
@@ -128,6 +131,7 @@ def setup_test_catalog(tmp_path: Path) -> tuple[Catalog, Path]:
         license_db_path=license_db,
         builder_backend="mock",
         mock_mode=True,
+        smoke_runtime_factory=reference_smoke_runtime_factory,
     )
     return catalog, tmp_path
 
@@ -144,10 +148,10 @@ def create_and_onboard_sim(
     per_second_cost_usd: float = 0.01,
 ) -> None:
     manifest_dir = tmp_path / "source_manifests" / sim_id
-    manifest_dir.mkdir(parents=True, exist_ok=True)
-    (manifest_dir / "Dockerfile").write_text("")
 
-    # 1. Clean dict (no extra fields) for onboarding validation
+    # 1. Clean dict (no extra fields) for onboarding validation. Write the full
+    #    tree (Dockerfile + smoke fixtures + computed manifest_hash); the echo
+    #    reference solver reproduces the smoke reference so real smoke passes.
     manifest_dict_clean = make_manifest_dict(
         sim_id,
         computed_observables,
@@ -160,12 +164,13 @@ def create_and_onboard_sim(
     manifest_dict_clean.pop("expected_runtime_seconds_default", None)
     manifest_dict_clean.pop("per_second_cost_usd", None)
     manifest_dict_clean.pop("unmaintained_flag", None)
-
-    with open(manifest_dir / "manifest.yaml", "w") as f:
-        yaml.dump(manifest_dict_clean, f)
+    _write_selector_manifest_tree(manifest_dir, manifest_dict_clean)
 
     entry = catalog.onboard(manifest_dir / "manifest.yaml")
 
+    # 2. Re-write the on-disk manifest with the FULL dict (carrying the raw
+    #    cost/freshness fields the selector reads via raw YAML, which the schema's
+    #    extra="forbid" cannot hold). The verified manifest_hash is preserved.
     manifest_dict_full = make_manifest_dict(
         sim_id,
         computed_observables,
@@ -178,6 +183,49 @@ def create_and_onboard_sim(
     manifest_dict_full["manifest_hash"] = entry.manifest_hash
     with open(entry.manifest_path, "w") as f:
         yaml.dump(manifest_dict_full, f)
+
+
+def _write_selector_manifest_tree(manifest_dir: Path, manifest_dict: dict[str, Any]) -> Path:
+    """Write an onboardable manifest tree for a selector-test manifest dict."""
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    (manifest_dir / "schemas").mkdir(parents=True, exist_ok=True)
+    (manifest_dir / "smoke").mkdir(parents=True, exist_ok=True)
+    (manifest_dir / "Dockerfile").write_text(_SELECTOR_TEST_DOCKERFILE, encoding="utf-8")
+    (manifest_dir / "LICENSE").write_text("Verbatim license text.", encoding="utf-8")
+    (manifest_dir / "schemas" / "input.schema.json").write_text("{}", encoding="utf-8")
+    (manifest_dir / "schemas" / "output.schema.json").write_text("{}", encoding="utf-8")
+
+    observable = manifest_dict["capabilities"]["computed_observables"][0]
+    (manifest_dir / "smoke" / "input.json").write_text(
+        json.dumps(
+            {"baseline_config": {"observable_value": 1.0}, "seed": 0, "fidelity_tier": "dry_run"}
+        ),
+        encoding="utf-8",
+    )
+    (manifest_dir / "smoke" / "reference_output.json").write_text(
+        json.dumps({"observables": {observable: 1.0}}), encoding="utf-8"
+    )
+    (manifest_dir / "smoke" / "tolerance.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": "1.0",
+                "fields": [
+                    {"path": f"$.observables.{observable}", "kind": "absolute", "tolerance": 1.0e-9}
+                ],
+                "global": {
+                    "max_field_residual": 1.0e-3,
+                    "allow_extra_fields": True,
+                    "allow_missing_fields": False,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest_path = manifest_dir / "manifest.yaml"
+    manifest_path.write_text(
+        yaml.safe_dump(finalize_manifest_hash(manifest_dict), sort_keys=True), encoding="utf-8"
+    )
+    return manifest_path
 
 
 def make_hypothesis(
@@ -303,11 +351,12 @@ def test_license_auditor_filter(setup_test_catalog: tuple[Catalog, Path]) -> Non
     create_and_onboard_sim(catalog, tmp_path, "sim-good", ["mean_observable"])
     create_and_onboard_sim(catalog, tmp_path, "sim-license-deny", ["mean_observable"])
 
-    # Mock the license audit report directory for sim-license-deny
+    # Overwrite the audit report (now a JSON file path, not a directory) with a
+    # deny verdict so is_license_ok drops the entry.
     entry_bad = catalog.get("sim-license-deny")
-    audit_dir = Path(entry_bad.license_audit_report_path)
-    audit_dir.mkdir(parents=True, exist_ok=True)
-    with open(audit_dir / "license_audit_report.json", "w") as f:
+    audit_path = Path(entry_bad.license_audit_report_path)
+    audit_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(audit_path, "w") as f:
         json.dump({"overall_verdict": "deny"}, f)
 
     entry_good = catalog.get("sim-good")
@@ -573,3 +622,62 @@ def test_domain_scope_matches_documented_domain_label_variants(
     result = selector.select(make_hypothesis("mean_observable"), domain_scope=scope)
 
     assert tuple(candidate.simulator_id for candidate in result.candidates) == ("sim-stellarator",)
+
+
+# --------------------------------------------------------------------------
+# Real-substrate selection: a real-domain hypothesis picks a REAL simulator
+# --------------------------------------------------------------------------
+
+
+def _real_substrate_catalog(tmp_path: Path) -> Catalog:
+    """A mock-posture catalog seeded with the six shipped real manifests.
+
+    Uses the SHIPPED license DB (the real manifests are BSD-3-Clause, which the
+    selector's MIT/Apache-only fixture DB would reject) and the reference smoke seam
+    so onboarding runs the real pipeline offline.
+    """
+    from factory.catalog.api import SHIPPED_MANIFEST_ROOT
+
+    catalog = Catalog(
+        registry_path=tmp_path / "registry.sqlite",
+        manifest_root=tmp_path / "manifests",
+        license_db_path=Path("factory/catalog/data"),
+        builder_backend="mock",
+        mock_mode=True,
+        smoke_runtime_factory=reference_smoke_runtime_factory,
+    )
+    catalog.onboard_shipped_manifests(SHIPPED_MANIFEST_ROOT)
+    return catalog
+
+
+@pytest.mark.parametrize(
+    ("metric", "expected_top"),
+    [
+        ("ground_state_energy", "quantum1d-schrodinger-fd"),
+        ("orbital_energy_drift", "classical-orbit-rk"),
+        ("rotational_transform", "fieldline-biotsavart"),
+    ],
+)
+def test_selector_picks_real_simulator_for_real_domain_hypothesis(
+    tmp_path: Path,
+    metric: str,
+    expected_top: str,
+) -> None:
+    """Over the six shipped real manifests the selector ranks a REAL sim first.
+
+    The substrate is seeded from the version-controlled real manifests
+    (``Catalog.onboard_shipped_manifests``), which contains NO echo fixtures, so the
+    top-ranked candidate for each domain's real observable is a real numpy/scipy
+    simulator — never the echo fixtures sim_a/sim_b. This is the selection half of the
+    real-simulator contract (the catalog firewall is the onboarding half).
+    """
+    catalog = _real_substrate_catalog(tmp_path)
+
+    selector = Selector(catalog=catalog, telemetry=TelemetryStub.no_history(), mock_mode=True)
+    result = selector.select(make_hypothesis(metric))
+
+    assert result.failure_mode == "ok"
+    assert result.candidates, f"no candidate for real metric {metric!r}"
+    assert result.candidates[0].simulator_id == expected_top
+    selected_ids = {candidate.simulator_id for candidate in result.candidates}
+    assert selected_ids.isdisjoint({"sim_a", "sim_b"})

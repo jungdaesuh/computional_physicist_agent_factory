@@ -1,6 +1,6 @@
 # Runbook: Debugging the G4 Validation Portfolio
 
-> What this covers: triaging a FAIL or inconclusive G4 outcome by walking the eight orthogonal checks (conservation, convergence, refinement, held-out symmetry, limiting cases, statistical validity, cross-simulator, provenance) in the `ValidationResult` artifact, with a hard-halt branch for `HeldoutLeakDetected` and the reweighting policy for missing cross-simulator. · When to use: a `ValidationResult.verdict == FAIL`, a `gate_outcome == inconclusive`, a `HeldoutLeakDetected` cycle halt, or any `ValidationError` subclass surfacing in `cycle.jsonl` from `module=validation`. · Estimated time: 20 minutes for a single check failure; 60 minutes for a cross-simulator disagreement requiring operator arbitration; immediate hard-halt response for `HeldoutLeakDetected`.
+> What this covers: triaging a FAIL or inconclusive G4 outcome by walking the nine orthogonal checks (conservation, convergence, refinement, CFL, held-out symmetry, limiting cases, statistical validity, cross-simulator, provenance) in the `ValidationResult` artifact, with a hard-halt branch for `HeldoutLeakDetected` and the reweighting policy for missing cross-simulator. · When to use: a `ValidationResult.verdict == FAIL`, a `gate_outcome == inconclusive`, a `HeldoutLeakDetected` cycle halt, or any `ValidationError` subclass surfacing in `cycle.jsonl` from `module=validation`. · Estimated time: 20 minutes for a single check failure; 60 minutes for a cross-simulator disagreement requiring operator arbitration; immediate hard-halt response for `HeldoutLeakDetected`.
 
 ## 1. Prerequisites
 
@@ -11,20 +11,21 @@
 - `factory` CLI on `$PATH` for cycle-level operator commands. Validation-portfolio inspection is per-module: confirm with `python -m factory.validation --help`.
 - Domain-config knowledge: `factory/validation/config/<domain>.yaml` declares conservation invariants, refinement grid factors, Richardson order, symmetry tolerance, limiting cases, min seeds, max relative std, and the cross-simulator policy. Read this file for the cycle's domain before triaging.
 
-Mental model: **G4 is deterministic and orthogonal.** No LLM is ever called inside the portfolio. The verdict is binary (PASS / FAIL). The state machine maps that to a gate outcome of `pass`, `fail`, or `inconclusive` — the last only when cross-simulator was unavailable AND refinement+symmetry could not disambiguate (§5.10 of spec 009). Every check must run for diagnostics; the portfolio never short-circuits. If your `ValidationResult.check_outcomes` has fewer than eight entries, something stripped checks off the result — file a bug, do not patch around it.
+Mental model: **G4 is deterministic and orthogonal.** No LLM is ever called inside the portfolio (enforced by the import-linter `Validation portfolio is LLM-free` contract). The verdict is binary (PASS / FAIL) and **fail-closed**: PASS requires ALL nine `check_id`s present AND every non-skipped check passing — a missing or inapplicable-without-justification check yields FAIL, never a silent PASS over an incomplete portfolio. The state machine maps the verdict to a gate outcome of `pass`, `fail`, or `inconclusive` via `factory.validation.gate_outcome_for(result)` — `inconclusive` only when cross-simulator was unavailable AND refinement+symmetry could not disambiguate (§5.11 of spec 009). Every check must run for diagnostics; the portfolio never short-circuits. If your `ValidationResult.per_check_outcomes` has fewer than nine entries, something stripped checks off the result — the verdict is already FAIL by construction; file a bug, do not patch around it.
 
-The eight checks, with the error class each raises:
+The nine checks, with the error class each raises:
 
 | # | Check | Error class | What it catches |
 | :--- | :--- | :--- | :--- |
-| 1 | Conservation invariants | `ConservationViolated` | Energy / mass / div B / momentum residuals beyond tolerance |
+| 1 | Conservation invariants | `ConservationViolated` | Per-invariant residuals beyond tolerance (quantum normalization/virial, classical energy drift, plasma div_B smoke) |
 | 2 | Numerical convergence | `ConvergenceFailed` | Solver claims success but residual norm too high |
 | 3 | Refinement (Richardson) | `RefinementInconsistent` | Grid too coarse; answer drifts under refinement |
-| 4 | Held-out symmetry | `SymmetryHeldOutFailed` | Invariant hacking — passes seen invariants, fails unseen symmetries |
-| 5 | Limiting cases | `LimitingCaseFailed` | Wrong answer in axisymmetric / Newtonian / one-electron limit |
-| 6 | Statistical validity | `StatisticalInvalid` | Metric swap, insufficient seeds, or excessive variance |
-| 7 | Cross-simulator | `CrossSimulatorDisagreement` | Two simulators disagree past equivalence-map tolerance |
-| 8 | Provenance | `ProvenanceIncomplete` | A required hash / id / version is missing |
+| 4 | CFL / temporal stability | `CFLViolated` | Time-dependent solver violates `dt·v_max/dx_min ≤ cfl_max` (equilibrium codes skip) |
+| 5 | Held-out symmetry | `SymmetryHeldOutFailed` | Invariant hacking — passes seen invariants, fails unseen symmetries |
+| 6 | Limiting cases | `LimitingCaseFailed` | Wrong answer in axisymmetric / Newtonian / one-electron limit |
+| 7 | Statistical validity | `StatisticalInvalid` | Metric swap (vs `HypothesisSpec.pre_registered_metric`), insufficient seeds, or excessive variance |
+| 8 | Cross-simulator | `CrossSimulatorDisagreement` | Two simulators disagree past equivalence-map tolerance |
+| 9 | Provenance | `ProvenanceIncomplete` | A required hash / id / version is missing |
 
 Plus one pre-flight that aborts before any check runs:
 
@@ -56,7 +57,7 @@ ValidationResult  hash=b4e9c2d...  verdict=FAIL  cycle=20260523-abc
     provenance         PASS
 ```
 
-If multiple checks fail, the portfolio still runs all eight — read every row, not just the first failure. Multiple correlated failures (e.g., conservation + symmetry) are a stronger signal than a single failure.
+If multiple checks fail, the portfolio still runs all nine — read every row, not just the first failure. Multiple correlated failures (e.g., conservation + symmetry) are a stronger signal than a single failure.
 
 ### 2.2 Open the per-check log
 
@@ -287,7 +288,7 @@ Reproducibility of the CI is asserted by `test_validation_determinism.py`; if th
 
 This is the highest-signal disagreement G4 can produce. Two simulators independently computed the same observable and disagreed past the equivalence-map tolerance. Actions:
 
-1. **Do not pick a winner programmatically.** The state machine surfaces the disagreement to the operator for arbitration (the `inconclusive` branch may or may not trigger depending on whether refinement+symmetry passed — see §5.10 of spec 009).
+1. **Do not pick a winner programmatically.** The state machine surfaces the disagreement to the operator for arbitration (the `inconclusive` branch may or may not trigger depending on whether refinement+symmetry passed — see §5.11 of spec 009).
 2. **Inspect both simulators' published agreement bounds.** Open `factory/catalog/simulators/<primary>.yaml` and `factory/catalog/simulators/<secondary>.yaml`; cross-reference their `cross_simulator_equivalence_map[<observable>].tolerance`. If the tolerance is too tight (rare) or too loose (common), the map quality is the bug, not the candidate.
 3. **Compare simulator versions.** Disagreement after a simulator version bump is a regression signal; mark `relitigate_if` triggers for both simulator versions to force re-litigation if either updates.
 4. **Reject `inconclusive` is not a synonym for `pass`.** An `inconclusive` outcome does not promote the hypothesis to the EvidenceLedger as `passed`; it is recorded as `inconclusive` with the cross-simulator gap fully documented.
@@ -315,7 +316,7 @@ Fix at the source. **Never write a validation result to the ledger with an incom
 
 #### 2.3.9 Reweighting policy (cross-simulator unavailable)
 
-If the cross-simulator check could not run (no secondary available AND `cfg.require_cross_simulator == False`), the portfolio applies §5.7.3 reweighting:
+If the cross-simulator check could not run (no secondary available AND `cfg.require_cross_simulator == False`), the portfolio applies §5.8.3 reweighting:
 
 | Check | Default tolerance | Tightened tolerance (when reweighted) |
 | :--- | :--- | :--- |
@@ -400,7 +401,7 @@ python -m factory.validation run \
 
 Mock-mode candidates are committed under `factory/validation/fixtures/results/`:
 
-- `passing_candidate.json` — all eight checks pass.
+- `passing_candidate.json` — all nine checks pass (CFL skips for the equilibrium quantum code).
 - `refinement_inconsistent.json` — two grids disagree past tolerance.
 - `conservation_violated.json` — energy drift above tolerance.
 - `symmetry_failed.json` — invariant-hacking signature.
@@ -431,7 +432,7 @@ After applying any fix, confirm:
    python -m factory.validation run --experiment-fixture <fix> --candidate-fixture <fix> --mock-mode
    python -m factory.artifacts show runs/<new-cycle-id>/artifacts/<new-result-hash>.json
    ```
-2. **All eight checks ran.** `jq '.check_outcomes | length' <result>.json` must equal 8. If less than 8, the no-short-circuit invariant was violated — file a bug.
+2. **All nine checks ran.** `jq '.per_check_outcomes | length' <result>.json` must equal 9. If fewer than 9, the no-short-circuit invariant was violated — and the verdict is already FAIL by the fail-closed aggregate; file a bug.
 3. **The verdict is consistent with the per-check outcomes.** `ValidationResult._verdict_consistent_with_checks` is a model validator that runs at artifact construction; a violation would have surfaced as an `ArtifactValidationError` at write time. If you see a result on disk that violates this invariant, the artifact was tampered with — see `artifacts-debugging.md`.
 4. **`verify-holdout-isolation` still passes.** Especially after any change to prompt templates, allowlists, or fixture paths:
    ```bash
@@ -455,7 +456,7 @@ After applying any fix, confirm:
 
 | Symptom | Likely cause | First action |
 | :--- | :--- | :--- |
-| `ValidationResult.check_outcomes` has fewer than 8 entries | Portfolio short-circuited on first failure (forbidden) | File a bug; the no-short-circuit invariant is mandatory for diagnostic completeness |
+| `ValidationResult.per_check_outcomes` has fewer than 9 entries | Portfolio short-circuited on first failure (forbidden) | File a bug; the no-short-circuit invariant is mandatory and an incomplete portfolio is graded FAIL by construction |
 | `ConservationViolated` on `div_B` only | Magnetic-field divergence cleaning is broken in the candidate's blueprint | Check blueprint's solver step that cleans `∇·B`; if missing, the candidate is incorrect |
 | `RefinementInconsistent` with `details.mode == "two_grid_relative"` but the spec wanted Richardson | Only two grids supplied; spec 008 should have shipped ≥3 for Richardson | File against spec 008 fidelity-ladder execution |
 | `RefinementInconsistent` with `observed_order` very far from `expected_order` | Solver is not formally convergent at the expected order | Open question per spec 009 §9; for now, document the discrepancy and consider tightening `richardson_required_order` |
@@ -481,13 +482,13 @@ After applying any fix, confirm:
 
 - Spec 009 (Validation Portfolio G4) — owns every check listed in this runbook.
 - Spec 002 (Typed Artifacts) — owns the `ValidationResult`, `CheckOutcome`, and `CrossSimComparison` shapes; consult `runbooks/artifacts-debugging.md` if the result artifact itself is malformed.
-- Spec 003 (Gate State Machine) — owns the `pass`/`fail`/`inconclusive` mapping (§5.10 of spec 009) and the routing on `HeldoutLeakDetected`.
+- Spec 003 (Gate State Machine) — owns the `pass`/`fail`/`inconclusive` mapping (§5.11 of spec 009) and the routing on `HeldoutLeakDetected`.
 - Spec 004 (Simulator Catalog) — owns `cross_simulator_equivalence_map` quality; if the cross-simulator tolerance is wrong, that is the spec to update.
 - Spec 008 (Generator-Verifier Loop) — produced the `CandidateRunOutput` G4 is consuming. If the candidate's diagnostics are malformed, see `runbooks/genver-debugging.md`.
 - Spec 012 (Evidence Ledger) — destination for every `ValidationResult`; the ledger's `relitigate_if` triggers (cross-simulator gap, equivalence-map version) gate re-runs.
 - `docs/specs/009-validation-portfolio.md` §5.4 (Held-out symmetry tests) — the architectural specification of the held-out access-isolation invariant.
-- `docs/specs/009-validation-portfolio.md` §5.7.3 (Reweighting policy when cross-simulator is unavailable) — the precise definition of which tolerances tighten and by how much.
-- `docs/specs/009-validation-portfolio.md` §5.10 (Mapping the verdict to a G4 gate outcome) — the only place the `inconclusive` branch is introduced.
+- `docs/specs/009-validation-portfolio.md` §5.8.3 (Reweighting policy when cross-simulator is unavailable) — the precise definition of which tolerances tighten and by how much.
+- `docs/specs/009-validation-portfolio.md` §5.11 (Mapping the verdict to a G4 gate outcome) — the only place the `inconclusive` branch is introduced.
 - `SPEC.md` §10.3 (Invariant hacking) — the underlying failure mode the held-out symmetry check defends against.
 - `SPEC.md` §8 (Validation Portfolio) — the row-by-row table of checks and what each catches.
 - `factory/validation/tests/test_validation_typical_usage.py` — canonical pass-path test; copy this pattern for new check-coverage tests.

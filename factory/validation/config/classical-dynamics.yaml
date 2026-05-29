@@ -1,0 +1,44 @@
+# Validation portfolio config — classical-dynamics domain (spec 009 §4).
+# Tuned to the two real classical adapters (DOP853 RK + velocity-Verlet). The
+# PRIMARY conservation invariant is the Hamiltonian energy drift. This domain is
+# time-dependent (the adapters set time_dependent=True), so CFL applies and reads
+# dt / dx_min / v_max from diagnostics.
+domain: classical-dynamics
+
+conservation_tolerances:
+  - invariant: energy_drift
+    threshold: 1.0e-5
+    kind: absolute
+
+solver_residual_tolerance: 1.0e-3
+solver_max_iter_fraction: 1.0
+
+richardson_required_order: 2.0
+richardson_tolerance_factor: 1.0e-3
+refinement_required: true
+
+# Time-dependent: dt * v_max / dx_min <= cfl_max. The fixtures run dt ~ 1e-4,
+# dx_min ~ 1, v_max ~ 1, so the CFL number is ~ 1e-4 (well under the cap).
+cfl_max: 0.5
+
+symmetry_tolerance: 1.0e-3
+symmetry_case_count: 5
+
+limiting_cases:
+  - name: vanishing_gravity_limit
+    transform_fn: factory.validation.limits:vanishing_gravity_drift
+    expected_observable_fn: factory.validation.limits:vanishing_gravity_drift
+    tolerance: 1.0e-6
+
+min_seeds: 3
+recommended_seeds: 10
+max_relative_std: 0.05
+max_absolute_std: 1.0e-5
+near_zero_threshold: 1.0e-3
+ci_method: bootstrap
+bootstrap_resamples: 2000
+
+require_cross_simulator: false
+reweight_when_cross_sim_missing: true
+
+precision_floor: 1.0e-15

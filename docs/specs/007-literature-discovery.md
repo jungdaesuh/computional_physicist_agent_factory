@@ -183,15 +183,28 @@ class PromotionResult(BaseModel):
 
 # --- Extracted evidence (v1 schema TBD; carried on PaperStoreEntry) -------
 
+class NumericResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    value: float
+    unit: str
+    context: str
+
 class ExtractedEvidence(BaseModel):
-    """v1 frozen evidence record; field set TBD during implementation.
+    """v1 frozen evidence record (implemented in `factory/literature/evidence.py`).
 
     Captures stated claims, methods used, simulators referenced, datasets
     referenced, numerical results (with units), and explicit limitations /
-    negative results. Consumed by spec 011 (RAG writer).
+    negative results. Consumed by spec 011 (RAG writer) and by the Gap Miner
+    (`negative_result` / `methodology_transfer` detection).
     """
     model_config = ConfigDict(frozen=True)
-    # Fields TBD — see §4.3 / Open Questions §9.
+    work_id: str
+    claims: tuple[str, ...] = ()
+    methods: tuple[str, ...] = ()
+    simulators: tuple[str, ...] = ()
+    datasets: tuple[str, ...] = ()
+    numerical_results: tuple[NumericResult, ...] = ()
+    limitations: tuple[str, ...] = ()
 
 # --- PaperStore -----------------------------------------------------------
 
@@ -308,8 +321,18 @@ def mine_gap_candidates(
     works: tuple[OpenAlexWork, ...],
     *,
     seed_query: str,
-) -> tuple[GapCandidate, GapCandidate, GapCandidate, GapCandidate]:
-    """Emit the four canonical GapCandidate types for a promoted ranked set."""
+    evidence_by_id: Mapping[str, ExtractedEvidence] | None = None,
+    judge: GapJudge | None = None,
+) -> tuple[GapCandidate, ...]:
+    """Mine GapCandidate artifacts from the PROMOTED ranked papers via REAL analysis.
+
+    Returns one candidate per *detected* gap (0–4), ordered by descending derived
+    confidence — NOT a fixed four-tuple. `source_papers` are promoted Work IDs only
+    (§4.4). Raises `GapMinerProducedNoCandidates` only when `works` is empty; a
+    non-empty set with no gap above the detection floor returns an empty tuple (a
+    non-fatal null run the gate routes on). When `judge` is supplied, findings are
+    confirmed/calibrated by the shared OpenRouterClient (gated by a USD ceiling).
+    """
     ...
 
 # --- State-machine surface ------------------------------------------------
@@ -333,7 +356,10 @@ class LiteratureDiscoveryResult:
     source_work_ids: tuple[str, ...]
     promoted_work_ids: tuple[str, ...]
     gap_types: tuple[str, ...]
+    gap_candidate_hashes: tuple[str, ...]   # persisted GapCandidate provenance hashes (G0 -> G1)
+    artifacts_dir: Path                      # content-addressed dir the hashes resolve in
     graph_summary: dict[str, int | str]
+    gap_judge_cost_usd: float = 0.0
 
 def run_literature_discovery(
     request: LiteratureDiscoveryRequest,
@@ -508,12 +534,12 @@ This module never writes simulator config values. The state machine (spec 003) i
 - [x] Implement deterministic paper ranking.
 - [x] Implement `PaperStore` class with the public surface in §3 (`query`, `get`, `get_bibtex`, `has_bibtex`, `promote`, `mock`), backed by `runs/_paper_store/<work_id>/`.
 - [x] Implement atomic promotion (staging-then-rename) and BibTeX synthesis.
-- [ ] Freeze `ExtractedEvidence` v1 schema; coordinate with spec 011.
-- [x] Implement baseline `GapMiner` producing `GapCandidate` artifacts in all four underscored `gap_type`s.
-- [ ] Implement evidence-scored production Gap Miner rationales from PaperStore evidence.
-- [ ] Implement the 5 agent-facing tools matching SPEC.md §6.4 verbatim.
-- [ ] Author default `TraversalPolicy` YAML in `factory/literature/config/` and loader.
-- [ ] Author mock fixtures (graph snippet + canned PDF + canned evidence + canned BibTeX) under `factory/literature/fixtures/`.
+- [x] Freeze `ExtractedEvidence` v1 schema (claims/methods/simulators/datasets/numerical_results/limitations); coordinate with spec 011. (`evidence.py`)
+- [x] Implement `GapMiner` producing `GapCandidate` artifacts in all four underscored `gap_type`s via REAL graph/text analysis (`analysis.py`), not constant rationales/confidences.
+- [x] Implement evidence-scored production Gap Miner rationales from PaperStore evidence (`PaperStore.evidence_map`), with a budget-gated `OpenRouterClient` judge seam (`llm_judge.py`, model `google/gemini-3.5-flash`; `FileClient` in tests).
+- [x] Implement the 5 agent-facing tools matching SPEC.md §6.4 verbatim. (`tools.py`)
+- [x] Author default `TraversalPolicy` YAML in `factory/literature/config/` and loader. (`config/default_policy.yaml`, `config/policy.py`)
+- [x] Author mock fixtures (graph snippet + canned evidence transcript + canned BibTeX) under `factory/literature/fixtures/`.
 - [x] Write `factory/literature/cli.py` with all subcommands listed in ENTRY POINTS.
 - [x] Write the mock-mode tests listed in §7 for the implemented surfaces.
 - [ ] Write the 2 live-mode tests behind `@pytest.mark.live` (seed search is implemented; live PDF/OCR promotion remains TBD).
@@ -521,5 +547,5 @@ This module never writes simulator config values. The state machine (spec 003) i
 - [x] Write `factory/literature/README.md` (≤ 1 page, mock-mode example).
 - [x] Verify `mypy --strict factory/literature/` passes.
 - [x] Verify `python -m factory.literature --mock-mode mine-gaps --seed-query "QI stellarator coil simplicity"` works on a fresh checkout.
-- [ ] Confirm hard-boundary test (§7 `test_hard_boundary.py`) blocks any direct simulator-parameter emission.
+- [x] Confirm hard-boundary test (§7 `test_hard_boundary.py`) blocks any direct simulator-parameter emission.
 - [x] Confirm env-var test (§7 `test_openalex_api_key_env.py`) sends `mailto` when `OPENALEX_MAILTO`/`OPENALEX_EMAIL` is set, attaches `api_key` only when `OPENALEX_API_KEY` is set, and works with no env vars present.

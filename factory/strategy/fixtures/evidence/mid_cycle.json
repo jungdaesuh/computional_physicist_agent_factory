@@ -1,0 +1,12 @@
+{
+  "best_objective": -1.85,
+  "best_feasibility_distance": 0.12,
+  "feasible_count": 2,
+  "constraint_overshoots": {
+    "aspect_ratio": {
+      "n_violating": 1,
+      "mean_overshoot": 0.34,
+      "min_overshoot": 0.34
+    }
+  }
+}

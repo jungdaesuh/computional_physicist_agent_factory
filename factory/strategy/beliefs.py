@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from collections.abc import Coroutine, Iterable
 from typing import Literal, Protocol
 
 import scipy.special as sp
@@ -188,22 +189,53 @@ def _dominant_bucket(counts: tuple[int, int, int]) -> int | None:
     return counts.index(max_val)
 
 
+async def _gather_bounded[T](
+    coros: Iterable[Coroutine[object, object, T]],
+    *,
+    max_concurrency: int | None,
+) -> list[T | BaseException]:
+    """Dispatch coroutines concurrently, capping in-flight count at `max_concurrency`.
+
+    `None` means unbounded (the legacy behavior). A positive cap routes every call
+    through one shared `asyncio.Semaphore` so the 2n GuideLLM dispatch per surprise
+    never exceeds `config.llm_max_concurrency` in flight, even when several lineages
+    attribute concurrently (spec 016 §3 / §8). Exceptions are returned, not raised, so
+    the caller keeps its existing re-raise-first / usable-response policy.
+    """
+    if max_concurrency is None:
+        return list(await asyncio.gather(*coros, return_exceptions=True))
+
+    semaphore = asyncio.Semaphore(max_concurrency)
+
+    async def _run(coro: Coroutine[object, object, T]) -> T:
+        async with semaphore:
+            return await coro
+
+    return list(await asyncio.gather(*(_run(coro) for coro in coros), return_exceptions=True))
+
+
 async def binary_bayesian_surprise(
     strategy_md: str,
     evidence: str,
     guide_llm: GuideLLM,
     n: int = 5,
+    *,
+    max_concurrency: int | None = None,
 ) -> float:
-    """Elicit binary predictions and compute surprise via Beta KL."""
+    """Elicit binary predictions and compute surprise via Beta KL.
+
+    The 2n elicitations fire concurrently, capped at `max_concurrency` in flight when set
+    (the archive passes `config.llm_max_concurrency`); `None` is unbounded.
+    """
     logger.info("binary_bayesian_surprise called with n=%d", n)
     prior_q = render_prior_template(strategy_md)
     post_q = render_post_template(strategy_md, evidence)
 
-    pre_res_raw = await asyncio.gather(
-        *(guide_llm.boolean(prior_q) for _ in range(n)), return_exceptions=True
+    pre_res_raw = await _gather_bounded(
+        (guide_llm.boolean(prior_q) for _ in range(n)), max_concurrency=max_concurrency
     )
-    post_res_raw = await asyncio.gather(
-        *(guide_llm.boolean(post_q) for _ in range(n)), return_exceptions=True
+    post_res_raw = await _gather_bounded(
+        (guide_llm.boolean(post_q) for _ in range(n)), max_concurrency=max_concurrency
     )
 
     for r in pre_res_raw:
@@ -245,17 +277,25 @@ async def graded_bayesian_surprise(
     evidence: str,
     guide_llm: GuideLLM,
     n: int = 5,
+    *,
+    max_concurrency: int | None = None,
 ) -> float:
-    """Elicit categorical bucket predictions and compute surprise via Dirichlet KL."""
+    """Elicit categorical bucket predictions and compute surprise via Dirichlet KL.
+
+    The 2n elicitations fire concurrently, capped at `max_concurrency` in flight when set
+    (the archive passes `config.llm_max_concurrency`); `None` is unbounded.
+    """
     logger.info("graded_bayesian_surprise called with n=%d", n)
     prior_q = render_graded_prior_template(strategy_md)
     post_q = render_graded_post_template(strategy_md, evidence)
 
-    pre_res_raw = await asyncio.gather(
-        *(guide_llm.feasibility_bucket(prior_q) for _ in range(n)), return_exceptions=True
+    pre_res_raw = await _gather_bounded(
+        (guide_llm.feasibility_bucket(prior_q) for _ in range(n)),
+        max_concurrency=max_concurrency,
     )
-    post_res_raw = await asyncio.gather(
-        *(guide_llm.feasibility_bucket(post_q) for _ in range(n)), return_exceptions=True
+    post_res_raw = await _gather_bounded(
+        (guide_llm.feasibility_bucket(post_q) for _ in range(n)),
+        max_concurrency=max_concurrency,
     )
 
     for r in pre_res_raw:

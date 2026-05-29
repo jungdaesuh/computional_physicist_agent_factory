@@ -17,7 +17,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-import yaml
 from fastapi.testclient import TestClient
 
 from factory.artifacts import (
@@ -32,7 +31,8 @@ from factory.artifacts import (
 )
 from factory.catalog.api import Catalog
 from factory.catalog.build import MockContainerRuntime
-from factory.catalog.tests.test_catalog_typical_usage import make_valid_manifest_dict
+from factory.catalog.tests._manifest_helpers import make_valid_manifest_dict, write_manifest_tree
+from factory.catalog.tests._smoke_reference import reference_smoke_runtime_factory
 from factory.ledger.api import Ledger
 from factory.operator.http import app
 from factory.operator.live import run_mock_cycle
@@ -75,17 +75,17 @@ def temp_runs_dir(tmp_path: Path) -> Path:
         builder_backend="mock",
         mock_mode=False,
         container_runtime=MockContainerRuntime(),
+        smoke_runtime_factory=reference_smoke_runtime_factory,
     )
 
-    # Onboard sim_live_a
-    manifest_dir = runs_dir / "source_manifests" / "sim_live_a"
-    manifest_dir.mkdir(parents=True)
-    (manifest_dir / "Dockerfile").write_text("")
+    # Onboard sim_live_a (full tree: hash + Dockerfile + smoke fixtures; smoke
+    # runs the echo reference solver and matches the reference for real).
     manifest_dict = make_valid_manifest_dict("sim_live_a")
     manifest_dict["capabilities"]["computed_observables"] = ["iota"]
-    with open(manifest_dir / "manifest.yaml", "w") as f:
-        yaml.dump(manifest_dict, f)
-    catalog.onboard(manifest_dir / "manifest.yaml")
+    manifest_path = write_manifest_tree(
+        runs_dir / "source_manifests" / "sim_live_a", manifest_dict
+    )
+    catalog.onboard(manifest_path)
 
     # 2. Initialize ledger database with one passed entry
     ledger_db = runs_dir / "ledger.db"

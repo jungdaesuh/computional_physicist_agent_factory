@@ -65,9 +65,13 @@ def test_ledger_typical_usage(tmp_path: Path) -> None:
         assert count == 1
         assert export_file.exists()
 
-    # Restore in a fresh DB
+    # Restore in a fresh DB. The 'typical' fixture references a CouncilVerdict whose
+    # artifact JSON is not part of this entry-only export, so deep-verify (which walks
+    # referenced artifacts) is disabled here; the dedicated round-trip test
+    # (test_spec012.test_export_restore_roundtrip_deterministic) exercises restore +
+    # post-restore verification with resolvable references.
     with Ledger(db_path=tmp_path / "restored.db", artifact_root=tmp_path) as fresh_ledger:
-        restored_count = fresh_ledger.restore(export_file)
+        restored_count = fresh_ledger.restore(export_file, deep_verify_sample=0.0)
         assert restored_count == 1
 
         # Verify it exists in fresh ledger

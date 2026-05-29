@@ -10,7 +10,7 @@ successor resolution agree with the YAML, across all seven GateOutcome values th
 actually appear (pass / fail / qualified / ood_escalation / inconclusive).
 
 The pairs and their expected successors are enumerated here verbatim from
-``config/state_machine/gate_routes.yaml`` (21 pairs). Asserting against an
+``config/state_machine/gate_routes.yaml`` (22 pairs). Asserting against an
 independent transcription — rather than re-reading the same YAML the machine loads —
 makes this a genuine pin: if someone edits the YAML, this test must be updated too,
 surfacing the change. Each pair is its own parametrization so a failure names the
@@ -51,13 +51,18 @@ _ROUTE_CASES: tuple[tuple[str, Gate, Gate | TerminalState], ...] = (
     ("fail_at_g2", Gate.G2_WORTHINESS, TerminalState.DISCARDED),
     ("fail_at_g2_5", Gate.G2_5_TRACTABILITY, TerminalState.INTRACTABLE),
     ("fail_at_g3", Gate.G3_SURROGATE, TerminalState.FALSIFIED),
-    ("fail_at_g4", Gate.G4_VALIDATION, TerminalState.FALSIFIED),
-    ("fail_at_g5", Gate.G5_INTERPRETATION_AND_REVIEW, TerminalState.INCONCLUSIVE),
+    # G4 fail is now a FORWARD edge to G5 (the Writer authors the negative-result report
+    # before the falsified terminal — principle 7), not a direct terminal.
+    ("fail_at_g4", Gate.G4_VALIDATION, Gate.G5_INTERPRETATION_AND_REVIEW),
+    # G5 fail (a FALSIFIED cycle, after the report is written) -> terminate_falsified.
+    ("fail_at_g4", Gate.G5_INTERPRETATION_AND_REVIEW, TerminalState.FALSIFIED),
     ("fail_at_g6", Gate.G6_HUMAN_APPROVAL, TerminalState.PUBLISHED_INTERNAL_ONLY),
     # --- the remaining non-pass/non-fail outcomes ---
     ("qualified_track", Gate.G2_WORTHINESS, Gate.G2_5_TRACTABILITY),  # qualified -> G2.5
     ("ood_escalation", Gate.G3_SURROGATE, Gate.G4_VALIDATION),  # ood_escalation -> G4
-    ("inconclusive", Gate.G4_VALIDATION, TerminalState.INCONCLUSIVE),  # inconclusive
+    ("inconclusive", Gate.G4_VALIDATION, TerminalState.INCONCLUSIVE),  # G4 inconclusive
+    # G5 inconclusive (C4 rejected a PASSING validation) -> terminate_inconclusive.
+    ("reject_at_g5", Gate.G5_INTERPRETATION_AND_REVIEW, TerminalState.INCONCLUSIVE),
 )
 
 
@@ -128,14 +133,14 @@ def test_route_cases_cover_every_pair_in_the_table() -> None:
     """The parametrization exercises one case per (gate, outcome) pair the loaded
     route table defines — no edge is left untested.
 
-    The route table has 21 (gate, outcome) pairs; ``_ROUTE_CASES`` has one row per
+    The route table has 22 (gate, outcome) pairs; ``_ROUTE_CASES`` has one row per
     pair. Each tested (gate, expected-target) must be a target the table actually
     contains for that gate, and the row count must equal the pair count — together
     these guarantee full, exact coverage (a new route added to the YAML without a
     case here trips the count assertion)."""
     table = load_routes()
     defined_pairs = [(gate, outcome) for gate, outcomes in table.items() for outcome in outcomes]
-    assert len(_ROUTE_CASES) == len(defined_pairs) == 21
+    assert len(_ROUTE_CASES) == len(defined_pairs) == 22
 
     valid_targets_by_gate = {gate: set(outcomes.values()) for gate, outcomes in table.items()}
     for _scenario, gate, expected in _ROUTE_CASES:

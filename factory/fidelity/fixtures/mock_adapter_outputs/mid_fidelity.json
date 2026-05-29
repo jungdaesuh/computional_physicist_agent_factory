@@ -1,0 +1,21 @@
+{
+  "container_sha": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "cost_usd": 0.2,
+  "diagnostics": {
+    "solver_iteration_cap": 100,
+    "solver_iterations_used": 1
+  },
+  "fidelity_tier": "mid_fidelity",
+  "observables": {
+    "residual": 0.3,
+    "residual_reference": 0.0
+  },
+  "parent_experiment_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "residuals": {
+    "solver_residual_norm": 1e-09
+  },
+  "sandbox_paths": {},
+  "seed": 1,
+  "simulator_version": "mock-1.0",
+  "wall_clock_seconds": 5.0
+}

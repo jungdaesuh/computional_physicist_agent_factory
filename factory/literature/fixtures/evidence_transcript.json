@@ -1,0 +1,26 @@
+[
+  {
+    "text": "{\"confirmed\": true, \"confidence\": 0.81, \"rationale\": \"The two stellarator-coil clusters share vocabulary but no citation edge; the bridge is genuinely missing.\"}",
+    "model_id_actual": "google/gemini-3.5-flash",
+    "input_tokens": 180,
+    "output_tokens": 40
+  },
+  {
+    "text": "{\"confirmed\": true, \"confidence\": 0.74, \"rationale\": \"Bayesian optimization is established in cluster A and absent from the finite-element cluster B; transfer is plausible.\"}",
+    "model_id_actual": "google/gemini-3.5-flash",
+    "input_tokens": 175,
+    "output_tokens": 42
+  },
+  {
+    "text": "{\"confirmed\": true, \"confidence\": 0.69, \"rationale\": \"One paper asserts improved confinement while another reports no significant effect on the same configuration.\"}",
+    "model_id_actual": "google/gemini-3.5-flash",
+    "input_tokens": 168,
+    "output_tokens": 39
+  },
+  {
+    "text": "{\"confirmed\": true, \"confidence\": 0.63, \"rationale\": \"The trim-coil null result is recent and barely cited; revisiting it is warranted.\"}",
+    "model_id_actual": "google/gemini-3.5-flash",
+    "input_tokens": 160,
+    "output_tokens": 37
+  }
+]

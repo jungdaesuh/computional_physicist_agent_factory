@@ -13,9 +13,9 @@ from __future__ import annotations
 import logging
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
-from factory.artifacts.core import CycleId, _ArtifactBase
+from factory.artifacts.core import ArtifactValidationError, CycleId, _ArtifactBase
 
 logger = logging.getLogger("factory.artifacts.strategies")
 
@@ -79,6 +79,28 @@ class Strategy(_ArtifactBase):
     visits: int
     behavior_descriptor: BehaviorDescriptor
     provenance: str  # e.g., "agent_authored" | "hand_authored"
+
+    @model_validator(mode="after")
+    def _parent_shas_match_kind(self) -> Strategy:
+        """Enforce the kind↔parent-arity invariant (spec 002 §6, spec 016 §3).
+
+        novel/library have zero parents; mutate has exactly one; crossover has
+        two or more. A violation is an integrity defect, raised loudly as an
+        ArtifactValidationError (not silently accepted)."""
+        n = len(self.parent_shas)
+        if self.kind in (StrategyKind.NOVEL, StrategyKind.LIBRARY) and n != 0:
+            raise ArtifactValidationError(
+                f"Strategy kind={self.kind.value} requires zero parent_shas, got {n}"
+            )
+        if self.kind is StrategyKind.MUTATE and n != 1:
+            raise ArtifactValidationError(
+                f"Strategy kind=mutate requires exactly one parent_sha, got {n}"
+            )
+        if self.kind is StrategyKind.CROSSOVER and n < 2:
+            raise ArtifactValidationError(
+                f"Strategy kind=crossover requires two or more parent_shas, got {n}"
+            )
+        return self
 
 
 class StrategyCycleEvidence(_ArtifactBase):

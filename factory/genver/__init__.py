@@ -7,10 +7,15 @@
 import logging
 
 from factory.genver.errors import (
+    CandidateValidationError,
+    CompactionFailed,
     GenVerConfigError,
     GenVerError,
+    RollbackFailed,
     SandboxLaunchError,
     SandboxPolicyViolation,
+    StagingPromoteRaced,
+    ToolError,
 )
 from factory.genver.result import (
     GeneratedFile,
@@ -25,6 +30,8 @@ from factory.genver.types import GenVerPurpose
 logger = logging.getLogger("factory.genver")
 
 __all__: list[str] = [
+    "CandidateValidationError",
+    "CompactionFailed",
     "GenVerAgent",
     "GenVerConfigError",
     "GenVerError",
@@ -32,8 +39,11 @@ __all__: list[str] = [
     "GenVerPurpose",
     "GenVerResult",
     "GeneratedFile",
+    "RollbackFailed",
     "SandboxLaunchError",
     "SandboxPolicyViolation",
     "StageOutcome",
+    "StagingPromoteRaced",
+    "ToolError",
     "run",
 ]

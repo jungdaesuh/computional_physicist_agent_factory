@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from factory.artifacts.api import GapType
 from factory.literature.api import (
     InMemoryOpenAlexClient,
     OpenAlexAuthor,
@@ -333,7 +332,10 @@ def test_openalex_traversal_passes_max_pages_to_forward_citation_lookup() -> Non
     assert client.forward_calls == [(4, 7)]
 
 
-def test_mine_gap_candidates_emits_all_gap_types() -> None:
+def test_mine_gap_candidates_returns_nothing_for_single_referenceless_paper() -> None:
+    # The former placebo emitted all four gap types from one reference-less paper.
+    # Real detection (graph topology + content) cannot: a lone paper has no second
+    # cluster to bridge, no opposing-polarity pair, and no limitation here.
     work = OpenAlexWork(
         work_id="root",
         title="Root",
@@ -345,16 +347,7 @@ def test_mine_gap_candidates_emits_all_gap_types() -> None:
         citation_count=5,
     )
 
-    gaps = mine_gap_candidates((work,), seed_query="fusion")
-
-    assert tuple(gap.gap_type for gap in gaps) == (
-        GapType.STRUCTURAL_HOLE,
-        GapType.METHODOLOGY_TRANSFER,
-        GapType.CONTRADICTION,
-        GapType.NEGATIVE_RESULT,
-    )
-    for gap in gaps:
-        gap.verify_self()
+    assert mine_gap_candidates((work,), seed_query="fusion") == ()
 
 
 def test_mine_gap_candidates_requires_promoted_papers() -> None:

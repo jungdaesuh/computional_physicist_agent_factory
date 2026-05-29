@@ -17,12 +17,13 @@ from factory.catalog.errors import (
     ManifestValidationError,
     SmokeTestFailed,
 )
-from factory.catalog.tests.test_catalog_typical_usage import make_valid_manifest_dict
+from factory.catalog.tests._manifest_helpers import make_valid_manifest_dict, write_manifest_tree
+from factory.catalog.tests._smoke_reference import reference_smoke_runtime_factory
 
 
 @pytest.fixture
 def setup_catalog(tmp_path: Path) -> tuple[Catalog, Path, Path]:
-    """Prepares a test Catalog and database paths."""
+    """Prepares a test Catalog (real reference smoke runtime) and paths."""
     registry_path = tmp_path / "registry.sqlite"
     manifest_root = tmp_path / "manifests"
     license_db = tmp_path / "data"
@@ -39,6 +40,7 @@ def setup_catalog(tmp_path: Path) -> tuple[Catalog, Path, Path]:
         license_db_path=license_db,
         builder_backend="mock",
         mock_mode=True,
+        smoke_runtime_factory=reference_smoke_runtime_factory,
     )
     return catalog, tmp_path, manifest_root
 
@@ -46,117 +48,119 @@ def setup_catalog(tmp_path: Path) -> tuple[Catalog, Path, Path]:
 def test_manifest_validation_error(setup_catalog: tuple[Catalog, Path, Path]) -> None:
     """Verifies schema validation failure on malformed manifest dicts."""
     catalog, tmp_path, _ = setup_catalog
-    manifest_dir = tmp_path / "solver-invalid"
-    manifest_dir.mkdir(parents=True)
-
-    # Missing required display_name, schema_version
     manifest_dict = make_valid_manifest_dict("solver-invalid")
     del manifest_dict["display_name"]
-
-    with open(manifest_dir / "manifest.yaml", "w") as f:
-        yaml.dump(manifest_dict, f)
+    # write_manifest_tree finalizes the hash via the model, so a malformed dict
+    # is rejected at write time; assert the same ManifestValidationError surface.
+    manifest_dir = tmp_path / "solver-invalid"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest_dict), encoding="utf-8")
 
     with pytest.raises(ManifestValidationError):
         catalog.onboard(manifest_dir / "manifest.yaml")
 
 
-def test_license_auditor_spdx_deny(setup_catalog: tuple[Catalog, Path, Path]) -> None:
-    """Tests that a dependency with a non-OSI approved license fails onboarding."""
+def test_missing_manifest_hash_is_rejected(setup_catalog: tuple[Catalog, Path, Path]) -> None:
+    """A headerless manifest is rejected LOUD — no placeholder-hash bypass (G-05)."""
     catalog, tmp_path, _ = setup_catalog
-    manifest_dir = tmp_path / "solver-bad-license"
+    manifest_dir = tmp_path / "solver-headerless"
     manifest_dir.mkdir(parents=True)
-    (manifest_dir / "Dockerfile").write_text("")
+    (manifest_dir / "Dockerfile").write_text("", encoding="utf-8")
+    # Valid content but NO manifest_hash field -> must fail, not mint a hash.
+    manifest_dict = make_valid_manifest_dict("solver-headerless")
+    (manifest_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest_dict), encoding="utf-8")
 
+    with pytest.raises(ManifestValidationError) as exc:
+        catalog.onboard(manifest_dir / "manifest.yaml")
+    assert "missing manifest_hash" in str(exc.value)
+
+
+def test_manifest_hash_drift_is_rejected(setup_catalog: tuple[Catalog, Path, Path]) -> None:
+    """A tampered manifest (correct-looking hash, mutated content) fails LOUD."""
+    catalog, tmp_path, _ = setup_catalog
+    manifest_path = write_manifest_tree(
+        tmp_path / "solver-drift", make_valid_manifest_dict("solver-drift")
+    )
+    # Mutate content AFTER the hash was computed -> recompute mismatch.
+    raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    raw["display_name"] = "tampered display name"
+    manifest_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ManifestValidationError) as exc:
+        catalog.onboard(manifest_path)
+    assert "drift" in str(exc.value)
+
+
+def test_license_auditor_spdx_deny(setup_catalog: tuple[Catalog, Path, Path]) -> None:
+    """A dependency with a non-OSI license fails onboarding before build/smoke."""
+    catalog, tmp_path, _ = setup_catalog
     manifest_dict = make_valid_manifest_dict("solver-bad-license")
-    # Proprietary license is not in our licenses-osi.json MIT/Apache list
     manifest_dict["dependency_graph"]["nodes"][0]["license"] = "Proprietary-Commercial"
-
-    with open(manifest_dir / "manifest.yaml", "w") as f:
-        yaml.dump(manifest_dict, f)
+    manifest_path = write_manifest_tree(tmp_path / "solver-bad-license", manifest_dict)
 
     with pytest.raises(CatalogLicenseViolation) as exc_info:
-        catalog.onboard(manifest_dir / "manifest.yaml")
+        catalog.onboard(manifest_path)
     assert "Proprietary-Commercial" in str(exc_info.value)
 
 
 def test_license_auditor_phrase_deny(setup_catalog: tuple[Catalog, Path, Path]) -> None:
-    """Tests that a dependency carrying non-redistributable phrase riders fails onboarding."""
+    """A dependency carrying a non-redistributable phrase rider fails onboarding."""
     catalog, tmp_path, _ = setup_catalog
-    manifest_dir = tmp_path / "solver-phrase-deny"
-    manifest_dir.mkdir(parents=True)
-    (manifest_dir / "Dockerfile").write_text("")
-
     manifest_dict = make_valid_manifest_dict("solver-phrase-deny")
-    # License is MIT, but the text contains a non-redistributable academic-only phrase rider
     manifest_dict["dependency_graph"]["nodes"][0]["license_text"] = (
         "This software is MIT but academic use only."
     )
-
-    with open(manifest_dir / "manifest.yaml", "w") as f:
-        yaml.dump(manifest_dict, f)
+    manifest_path = write_manifest_tree(tmp_path / "solver-phrase-deny", manifest_dict)
 
     with pytest.raises(CatalogLicenseViolation) as exc_info:
-        catalog.onboard(manifest_dir / "manifest.yaml")
+        catalog.onboard(manifest_path)
     assert "academic use only" in str(exc_info.value)
 
 
 def test_container_build_integrity_fail(setup_catalog: tuple[Catalog, Path, Path]) -> None:
-    """Tests Dockerfile and manifest install-step mismatch handling."""
+    """Dockerfile RUN steps that disagree with install_steps_hash fail the build."""
     catalog, tmp_path, _ = setup_catalog
-    manifest_dir = tmp_path / "solver-build-fail"
-    manifest_dir.mkdir(parents=True)
-
-    # Dockerfile has active RUN command changing the actual install steps
-    (manifest_dir / "Dockerfile").write_text("RUN pip install something-new")
-
-    manifest_dict = make_valid_manifest_dict("solver-build-fail")
-    # The install_steps_hash in manifest_dict is for an empty set of RUN statements
-    # so it will mismatch with the RUN pip install statement.
-
-    with open(manifest_dir / "manifest.yaml", "w") as f:
-        yaml.dump(manifest_dict, f)
+    # The manifest's install_steps_hash is for the default Dockerfile; write a
+    # tree but overwrite the Dockerfile with a mismatching RUN line afterwards.
+    manifest_path = write_manifest_tree(
+        tmp_path / "solver-build-fail", make_valid_manifest_dict("solver-build-fail")
+    )
+    (manifest_path.parent / "Dockerfile").write_text(
+        "RUN pip install something-new", encoding="utf-8"
+    )
 
     with pytest.raises(ContainerBuildFailed):
-        catalog.onboard(manifest_dir / "manifest.yaml")
+        catalog.onboard(manifest_path)
 
 
 def test_smoke_test_failure(setup_catalog: tuple[Catalog, Path, Path]) -> None:
-    """Verifies that onboarding raises SmokeTestFailed when the smoke test fails."""
+    """A reference that disagrees with the solver output fails smoke LOUD (no canned verdict)."""
     catalog, tmp_path, _ = setup_catalog
-    manifest_dir = tmp_path / "solver-fail-smoke"
-    manifest_dir.mkdir(parents=True)
-    (manifest_dir / "Dockerfile").write_text("")
-
-    manifest_dict = make_valid_manifest_dict("solver-fail-smoke")
-
-    with open(manifest_dir / "manifest.yaml", "w") as f:
-        yaml.dump(manifest_dict, f)
+    # Solver echoes observable_value=1.0; reference is 9.0 -> absolute residual 8.0
+    # >> tolerance. Only the reference differs; the verdict is computed, not canned.
+    manifest_path = write_manifest_tree(
+        tmp_path / "solver-fail-smoke",
+        make_valid_manifest_dict("solver-fail-smoke"),
+        observable_value=1.0,
+        reference_value=9.0,
+    )
 
     with pytest.raises(SmokeTestFailed):
-        catalog.onboard(manifest_dir / "manifest.yaml")
+        catalog.onboard(manifest_path)
 
 
 def test_lookup_and_quarantine_error(setup_catalog: tuple[Catalog, Path, Path]) -> None:
     """Verifies CatalogLookupError and EntryQuarantined exceptions."""
     catalog, tmp_path, _ = setup_catalog
-    manifest_dir = tmp_path / "solver-quarantine"
-    manifest_dir.mkdir(parents=True)
-    (manifest_dir / "Dockerfile").write_text("")
+    manifest_path = write_manifest_tree(
+        tmp_path / "solver-quarantine", make_valid_manifest_dict("solver-quarantine")
+    )
+    catalog.onboard(manifest_path)
 
-    manifest_dict = make_valid_manifest_dict("solver-quarantine")
-    with open(manifest_dir / "manifest.yaml", "w") as f:
-        yaml.dump(manifest_dict, f)
-
-    # Onboard
-    catalog.onboard(manifest_dir / "manifest.yaml")
-
-    # Lookup non-existent
     with pytest.raises(CatalogLookupError):
         catalog.get("non-existent-solver")
 
-    # Quarantine
     catalog.quarantine("solver-quarantine", "testing quarantine raise")
 
-    # Get quarantined entry should raise EntryQuarantined
     with pytest.raises(EntryQuarantined):
         catalog.get("solver-quarantine")

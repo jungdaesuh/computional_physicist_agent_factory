@@ -1,0 +1,5 @@
+name: phi_grid_reversal
+transform_fn: factory.validation.symmetries.plasma:reverse_phi
+expected_invariant: null
+seed: 3005
+notes: Reversing the toroidal-angle grid leaves the averaged iota invariant.

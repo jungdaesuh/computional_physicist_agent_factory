@@ -22,6 +22,7 @@ import yaml
 
 from factory.artifacts import HypothesisId, HypothesisSpec
 from factory.catalog import Catalog
+from factory.catalog.tests._smoke_reference import reference_smoke_runtime_factory
 from factory.selector.api import SelectionResult, Selector
 from factory.selector.tests.test_api import create_and_onboard_sim
 
@@ -62,6 +63,7 @@ def populated_catalog(tmp_path: Path) -> tuple[Catalog, Path]:
         license_db_path=license_db,
         builder_backend="mock",
         mock_mode=True,
+        smoke_runtime_factory=reference_smoke_runtime_factory,
     )
 
     create_and_onboard_sim(

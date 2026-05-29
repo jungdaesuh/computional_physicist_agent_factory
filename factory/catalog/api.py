@@ -15,7 +15,11 @@ import datetime
 import hashlib
 import json
 import logging
+import shutil
 import sqlite3
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -37,6 +41,11 @@ logger = logging.getLogger("factory.catalog.api")
 
 if TYPE_CHECKING:
     from factory.catalog.build import ContainerRuntime
+    from factory.catalog.smoke import SmokeRuntime
+
+    # Factory: (simulator_id, manifest, smoke_input_path, sandbox_dir) -> SmokeRuntime.
+    # Injected for tests; defaults to the adapter-seam runtime in production.
+    SmokeRuntimeFactory = Callable[[str, "SimulatorManifest", Path, Path], "SmokeRuntime"]
 
 # ---------- Type aliases ----------
 SimulatorId = str
@@ -44,6 +53,24 @@ ManifestHash = str
 ImageSha = str
 ObservableName = str
 CatalogVersionHash = str
+
+
+# ---------- Substrate SSOT ----------
+
+# The on-disk root holding the curated, version-controlled real simulator manifests
+# (spec 004 §5; "open-source simulator catalog is the substrate"). Each child dir is
+# one `<simulator-id>/manifest.yaml` tree with its Dockerfile, license, schemas, and
+# smoke fixtures. This is the SINGLE source of truth for which simulators are real and
+# live-selectable — `onboard_shipped_manifests` seeds a live catalog from exactly these.
+SHIPPED_MANIFEST_ROOT = Path("factory/catalog/manifests")
+
+# Echo-fixture simulator ids: `ReferenceAdapter`s that echo their control input rather
+# than running real physics (factory/adapter/simulators/sim_a.py, sim_b.py). They exist
+# ONLY to exercise the orchestrator/selector offline. They are NEVER real-physics
+# simulators, so onboarding them into a production (live, no-test-seam) catalog would
+# let the selector rank a fake above the real sims and let G4 see a meaningless run.
+# `onboard` rejects them on the production path (LOUD); mock/test catalogs keep them.
+_ECHO_FIXTURE_SIMULATOR_IDS = frozenset({"sim_a", "sim_b"})
 
 
 # ---------- License enums ----------
@@ -110,6 +137,42 @@ class ContainerRecipe(BaseModel):
         if not self.hermetic and not self.non_hermetic_reason:
             raise ValueError("hermetic=False requires a non-empty non_hermetic_reason")
         return self
+
+
+# Execution mode literal. A manifest declares HOW its solver process is hosted,
+# independent of WHICH physics runs. Kept value-identical to
+# factory.adapter.execution.ExecutionMode (W2-EXEC); a Literal alias is the same
+# constraint regardless of declaring module, so Pydantic validation is unchanged.
+ExecutionMode = Literal["in_process", "subprocess", "container"]
+
+
+class InProcessRecipe(BaseModel):
+    """Solver-callable recipe for the in-process / subprocess execution backends.
+
+    `entrypoint` is a dotted path to the solver callable (e.g.
+    "factory.adapter.solvers.quantum_fd:solve") the backend resolves via static
+    importlib lookup. `pinned_packages` are (name, exact_version) pairs that
+    feed the §2.3 content-hash and pin smoke determinism.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    entrypoint: str
+    pinned_packages: tuple[tuple[str, str], ...]
+
+
+class SubprocessRecipe(BaseModel):
+    """Sandbox isolation knobs for the subprocess execution backend.
+
+    Extends the in-process recipe with the genver-sandbox resource floor.
+    `import_allowlist_path` is repo-relative and MUST permit numpy/scipy for the
+    trusted first-party solver child (distinct from the genver code-gen allowlist).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    sandbox_cpu_seconds: int
+    sandbox_address_space_bytes: int
+    sandbox_wall_clock_seconds: float
+    import_allowlist_path: str
 
 
 class DependencyNode(BaseModel):
@@ -179,6 +242,13 @@ class SimulatorManifest(BaseModel):
     capabilities: SimulatorCapabilities
     io_schema: IOSchema
     container_recipe: ContainerRecipe
+    # execution_mode declares which backend hosts the solver. Defaults to
+    # "container" so every spec-004 manifest authored before this field keeps its
+    # original behaviour. in_process/subprocess manifests carry the extra recipe(s)
+    # below; the container_recipe stays REQUIRED (Phase-B/OCI SSOT, smoke ref lives there).
+    execution_mode: ExecutionMode = "container"
+    in_process_recipe: InProcessRecipe | None = None
+    subprocess_recipe: SubprocessRecipe | None = None
     dependency_graph: DependencyGraph
     maintenance_signal: MaintenanceSignal
     known_pathologies: tuple[KnownPathology, ...] = Field(default_factory=tuple)
@@ -190,6 +260,17 @@ class SimulatorManifest(BaseModel):
         ms = self.maintenance_signal
         if ms.last_commit_date is None and not ms.latest_stable_tag:
             raise ValueError("MaintenanceSignal requires last_commit_date or latest_stable_tag")
+        return self
+
+    @model_validator(mode="after")
+    def _enforce_execution_recipe(self) -> SimulatorManifest:
+        """A non-container execution_mode must carry the recipe it needs (LOUD)."""
+        if self.execution_mode in ("in_process", "subprocess") and self.in_process_recipe is None:
+            raise ValueError(
+                f"execution_mode={self.execution_mode!r} requires in_process_recipe"
+            )
+        if self.execution_mode == "subprocess" and self.subprocess_recipe is None:
+            raise ValueError("execution_mode='subprocess' requires subprocess_recipe")
         return self
 
 
@@ -270,6 +351,46 @@ def compute_manifest_hash(m: SimulatorManifest) -> ManifestHash:
     return ManifestHash(hashlib.sha256(canonical).hexdigest())
 
 
+def _license_audit_report_path(simulator_id: SimulatorId) -> Path:
+    """Canonical on-disk path of the JSON license-audit report for one entry."""
+    return Path("runs/catalog") / simulator_id / "audits" / "license_audit_report.json"
+
+
+def _load_and_verify_manifest(manifest_path: Path) -> SimulatorManifest:
+    """Load a manifest and enforce the §5.1-step-3 tamper check (LOUD).
+
+    The manifest MUST carry a `manifest_hash` that matches the canonical-JSON
+    recompute over the rest of its content. An absent hash is rejected — minting
+    one for arbitrary content would skip drift verification entirely (the G-05
+    tamper bypass). A present-but-wrong hash is rejected as drift. This is an
+    integrity boundary: both failure paths raise loudly.
+    """
+    with open(manifest_path, encoding="utf-8") as f:
+        try:
+            data = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            raise ManifestValidationError(f"Invalid YAML content: {e}") from e
+    if not isinstance(data, dict):
+        raise ManifestValidationError(f"Manifest must be a YAML object: {manifest_path}")
+    if "manifest_hash" not in data or not data["manifest_hash"]:
+        raise ManifestValidationError(
+            f"Manifest {manifest_path} is missing manifest_hash. Author it with "
+            "compute_manifest_hash(...) and commit the value; onboarding will not "
+            "mint a hash for unverified content."
+        )
+    try:
+        manifest = SimulatorManifest(**data)
+    except ValidationError as e:
+        raise ManifestValidationError(f"Schema validation failed: {e}") from e
+    computed = compute_manifest_hash(manifest)
+    if manifest.manifest_hash != computed:
+        raise ManifestValidationError(
+            f"manifest_hash drift for {manifest.simulator_id}: declared "
+            f"{manifest.manifest_hash}, recomputed {computed}"
+        )
+    return manifest
+
+
 # ---------- Catalog API ----------
 
 
@@ -284,8 +405,15 @@ class Catalog:
         builder_backend: Literal["docker-buildx", "podman", "mock"] = "docker-buildx",
         mock_mode: bool = False,
         container_runtime: ContainerRuntime | None = None,
+        smoke_runtime_factory: SmokeRuntimeFactory | None = None,
     ) -> None:
-        """Initializes the Catalog manager."""
+        """Initializes the Catalog manager.
+
+        `smoke_runtime_factory` injects how a manifest's solver is executed for
+        the smoke test. It defaults to the adapter-seam runtime
+        (`factory.adapter.load(simulator_id).run(...)`); tests inject a runtime
+        that exercises the real solver directly.
+        """
         logger.info("Catalog.__init__(registry_path=%s, mock_mode=%s)", registry_path, mock_mode)
         self.registry_path = Path(registry_path)
         self.manifest_root = Path(manifest_root)
@@ -293,10 +421,23 @@ class Catalog:
         self.builder_backend = builder_backend
         self.mock_mode = mock_mode
         self.container_runtime = container_runtime
+        self.smoke_runtime_factory = smoke_runtime_factory
 
+        # check_same_thread=False: the spec-003 §5.2 orchestrator runs each gate body
+        # inside a per-gate-timeout WORKER THREAD, and the live G0/G1.5/G2.5 catalog
+        # reads happen on that worker — a different thread than the one that opened
+        # this connection. Without this flag sqlite3 raises ProgrammingError on the
+        # cross-thread handle use. Gates run STRICTLY SEQUENTIALLY (never concurrently;
+        # the orchestrator awaits each gate's future before dispatching the next), so a
+        # single connection handed off across threads is safe — but ONLY if no two
+        # threads ever touch it at the same instant. ``_db_lock`` enforces (and
+        # documents) that invariant: every connection access is serialized through it,
+        # turning "sequential by orchestrator convention" into "serialized by
+        # construction". This is an integrity boundary, not a defensive add-on.
+        self._db_lock = threading.Lock()
         if not mock_mode:
             self.registry_path.parent.mkdir(parents=True, exist_ok=True)
-            self._db_conn = sqlite3.connect(self.registry_path)
+            self._db_conn = sqlite3.connect(self.registry_path, check_same_thread=False)
             # WAL + busy_timeout so the operator's on-demand catalog readers can
             # coexist with a concurrent writer on the same registry file without
             # "database is locked". WAL is a no-op for the in-memory mock DB, so
@@ -304,72 +445,86 @@ class Catalog:
             self._db_conn.execute("PRAGMA journal_mode = WAL;")
             self._db_conn.execute("PRAGMA busy_timeout = 5000;")
         else:
-            self._db_conn = sqlite3.connect(":memory:")
+            self._db_conn = sqlite3.connect(":memory:", check_same_thread=False)
 
         self._db_conn.row_factory = sqlite3.Row
         self._bootstrap_schema()
         self._load_license_db()
 
+    @contextmanager
+    def _locked_cursor(self) -> Iterator[sqlite3.Cursor]:
+        """Yield a cursor while holding ``_db_lock`` (the cross-thread serializer).
+
+        Every read/write that touches ``_db_conn`` goes through here so the
+        connection — opened with ``check_same_thread=False`` for the gate worker
+        threads (see ``__init__``) — is never used by two threads at once. The lock
+        is held for the whole operation including any enclosing transaction.
+        """
+        with self._db_lock:
+            yield self._db_conn.cursor()
+
     def _bootstrap_schema(self) -> None:
         """Configures database tables and indices."""
-        cursor = self._db_conn.cursor()
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS catalog_entries (
-                simulator_id          TEXT PRIMARY KEY,
-                manifest_hash         TEXT NOT NULL,
-                manifest_path         TEXT NOT NULL,
-                image_sha             TEXT NOT NULL,
-                status                TEXT NOT NULL CHECK (
-                    status IN ('active','quarantined','deprecated')
-                ),
-                onboarded_at          TEXT NOT NULL,
-                last_reverified_at    TEXT,
-                last_smoke_test_json  TEXT NOT NULL,
-                license_audit_path    TEXT NOT NULL
-            );
-            """
-        )
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS catalog_observables (
-                simulator_id    TEXT NOT NULL,
-                observable      TEXT NOT NULL,
-                PRIMARY KEY (simulator_id, observable),
-                FOREIGN KEY (simulator_id)
-                    REFERENCES catalog_entries(simulator_id) ON DELETE CASCADE
-            );
-            """
-        )
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS catalog_equivalence (
-                observable          TEXT NOT NULL,
-                simulator_id_a      TEXT NOT NULL,
-                simulator_id_b      TEXT NOT NULL,
-                tolerance           REAL NOT NULL,
-                tolerance_kind      TEXT NOT NULL CHECK (
-                    tolerance_kind IN ('relative','absolute','mixed')
-                ),
-                notes               TEXT,
-                PRIMARY KEY (observable, simulator_id_a, simulator_id_b),
-                FOREIGN KEY (simulator_id_a)
-                    REFERENCES catalog_entries(simulator_id) ON DELETE CASCADE,
-                FOREIGN KEY (simulator_id_b)
-                    REFERENCES catalog_entries(simulator_id) ON DELETE CASCADE
-            );
-            """
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_entries_status      ON catalog_entries(status);"
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_observables_obs     ON catalog_observables(observable);"
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_equivalence_obs     ON catalog_equivalence(observable);"
-        )
-        self._db_conn.commit()
+        with self._locked_cursor() as cursor:
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalog_entries (
+                    simulator_id          TEXT PRIMARY KEY,
+                    manifest_hash         TEXT NOT NULL,
+                    manifest_path         TEXT NOT NULL,
+                    image_sha             TEXT NOT NULL,
+                    status                TEXT NOT NULL CHECK (
+                        status IN ('active','quarantined','deprecated')
+                    ),
+                    onboarded_at          TEXT NOT NULL,
+                    last_reverified_at    TEXT,
+                    last_smoke_test_json  TEXT NOT NULL,
+                    license_audit_path    TEXT NOT NULL
+                );
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalog_observables (
+                    simulator_id    TEXT NOT NULL,
+                    observable      TEXT NOT NULL,
+                    PRIMARY KEY (simulator_id, observable),
+                    FOREIGN KEY (simulator_id)
+                        REFERENCES catalog_entries(simulator_id) ON DELETE CASCADE
+                );
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS catalog_equivalence (
+                    observable          TEXT NOT NULL,
+                    simulator_id_a      TEXT NOT NULL,
+                    simulator_id_b      TEXT NOT NULL,
+                    tolerance           REAL NOT NULL,
+                    tolerance_kind      TEXT NOT NULL CHECK (
+                        tolerance_kind IN ('relative','absolute','mixed')
+                    ),
+                    notes               TEXT,
+                    PRIMARY KEY (observable, simulator_id_a, simulator_id_b),
+                    FOREIGN KEY (simulator_id_a)
+                        REFERENCES catalog_entries(simulator_id) ON DELETE CASCADE,
+                    FOREIGN KEY (simulator_id_b)
+                        REFERENCES catalog_entries(simulator_id) ON DELETE CASCADE
+                );
+                """
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entries_status ON catalog_entries(status);"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_observables_obs "
+                "ON catalog_observables(observable);"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_equivalence_obs "
+                "ON catalog_equivalence(observable);"
+            )
+            self._db_conn.commit()
 
     def _load_license_db(self) -> None:
         """Loads static software license maps and carve-outs."""
@@ -394,6 +549,17 @@ class Catalog:
 
     # --- Onboarding ---
 
+    def _is_test_posture(self) -> bool:
+        """True when this catalog is a test/mock instance, not the live substrate.
+
+        The single signal the echo-fixture firewall keys on: the catalog is in mock
+        mode OR a test smoke runtime was injected (``smoke_runtime_factory``). The real
+        production catalog (``factory.operator.live``) constructs ``mock_mode=False``
+        with no injected runtime/factory, so it is NOT a test posture and echo fixtures
+        cannot enter it.
+        """
+        return self.mock_mode or self.smoke_runtime_factory is not None
+
     def onboard(
         self,
         manifest_path: Path,
@@ -405,54 +571,45 @@ class Catalog:
         if not manifest_path.exists():
             raise CatalogLookupError(f"Manifest file not found: {manifest_path}")
 
-        # 1. Load and parse
-        with open(manifest_path, encoding="utf-8") as f:
-            try:
-                data = yaml.safe_load(f)
-            except Exception as e:
-                raise ManifestValidationError(f"Invalid YAML content: {e}") from e
+        # 1. Load + verify manifest hash (LOUD; no headerless placeholder bypass).
+        manifest = _load_and_verify_manifest(manifest_path)
 
-        # Ensure manifest_hash check
-        try:
-            if "manifest_hash" not in data:
-                # Mock a hash for the first instantiation, then calculate
-                data["manifest_hash"] = "temporary-onboarding-placeholder-hash"
-                m_temp = SimulatorManifest(**data)
-                h = compute_manifest_hash(m_temp)
-                data["manifest_hash"] = h
-                manifest = SimulatorManifest(**data)
-            else:
-                manifest = SimulatorManifest(**data)
-                computed = compute_manifest_hash(manifest)
-                if manifest.manifest_hash != computed:
-                    raise ManifestValidationError("manifest_hash drift")
-        except ValidationError as e:
-            raise ManifestValidationError(f"Schema validation failed: {e}") from e
+        # 1b. Echo-fixture firewall (integrity boundary): an echo-fixture id may only be
+        # onboarded into a test/mock catalog, never the live production substrate. A live
+        # catalog (mock_mode=False, no injected test smoke seam) that admitted sim_a/sim_b
+        # would let the selector rank a control-echoing fake against the real simulators.
+        if (
+            manifest.simulator_id in _ECHO_FIXTURE_SIMULATOR_IDS
+            and not self._is_test_posture()
+        ):
+            raise ManifestValidationError(
+                f"Refusing to onboard echo-fixture simulator {manifest.simulator_id!r} into a "
+                "live catalog: echo fixtures (ReferenceAdapters) compute no real physics and are "
+                "confined to mock_mode / injected-smoke-seam test catalogs. The live substrate "
+                "carries only the real shipped manifests (see onboard_shipped_manifests)."
+            )
 
-        # 2. License audit
+        # 2. License audit (writes the JSON report; the entry points at the file,
+        # not its parent directory — fixes the buggy directory pointer).
         self.audit_license(manifest_path)
+        audit_report_path = _license_audit_report_path(manifest.simulator_id)
 
         # 3. Build reproducible image
         image_sha = self.build(manifest_path, attempt_id)
 
-        # 4. Copy to manifest root directory prior to smoke test run
+        # 4. Copy the manifest tree into manifest_root so smoke/reverify resolve it.
         target_dir = self.manifest_root / manifest.simulator_id
         target_dir.mkdir(parents=True, exist_ok=True)
         target_manifest_path = target_dir / "manifest.yaml"
-
         if target_dir.resolve() != manifest_path.parent.resolve():
-            import shutil
-
             shutil.copytree(manifest_path.parent, target_dir, dirs_exist_ok=True)
-
-        # Update manifest file with calculated hash
+        # Re-serialize the verified manifest verbatim (hash already validated).
         with open(target_manifest_path, "w", encoding="utf-8") as f:
-            yaml.dump(manifest.model_dump(mode="json"), f)
+            yaml.dump(manifest.model_dump(mode="json"), f, sort_keys=True)
 
-        # 5. Smoke test
+        # 5. Smoke test — runs the manifest's solver via the execution seam and
+        # compares to the analytic reference; raises SmokeTestFailed on divergence.
         smoke_record = self.smoke(manifest.simulator_id, attempt_id)
-        if not smoke_record.passed:
-            raise SmokeTestFailed(f"Smoke test failed for {manifest.simulator_id}")
 
         # 6. Assemble entry and save to DB
         entry = CatalogEntry(
@@ -464,12 +621,14 @@ class Catalog:
             onboarded_at=datetime.datetime.now(datetime.UTC),
             last_reverified_at=None,
             last_smoke_test=smoke_record,
-            license_audit_report_path=str(Path("runs/catalog") / manifest.simulator_id / "audits"),
+            license_audit_report_path=str(audit_report_path),
         )
 
-        cursor = self._db_conn.cursor()
+        # Hold the cross-thread serializer for the whole persist transaction (the
+        # connection is shared across gate worker threads; see __init__).
         try:
-            with self._db_conn:
+            with self._db_lock, self._db_conn:
+                cursor = self._db_conn.cursor()
                 cursor.execute(
                     """
                     INSERT INTO catalog_entries (
@@ -575,9 +734,9 @@ class Catalog:
 
     def get(self, simulator_id: SimulatorId) -> CatalogEntry:
         """Retrieves a catalog entry by simulator ID."""
-        cursor = self._db_conn.cursor()
-        cursor.execute("SELECT * FROM catalog_entries WHERE simulator_id = ?", (simulator_id,))
-        row = cursor.fetchone()
+        with self._locked_cursor() as cursor:
+            cursor.execute("SELECT * FROM catalog_entries WHERE simulator_id = ?", (simulator_id,))
+            row = cursor.fetchone()
         if not row:
             raise CatalogLookupError(f"Simulator {simulator_id} not found in catalog")
 
@@ -602,9 +761,9 @@ class Catalog:
 
     def list_entries(self, status: EntryStatus = EntryStatus.ACTIVE) -> list[CatalogEntry]:
         """Lists entries matching a status."""
-        cursor = self._db_conn.cursor()
-        cursor.execute("SELECT * FROM catalog_entries WHERE status = ?", (status.value,))
-        rows = cursor.fetchall()
+        with self._locked_cursor() as cursor:
+            cursor.execute("SELECT * FROM catalog_entries WHERE status = ?", (status.value,))
+            rows = cursor.fetchall()
         entries = []
         for row in rows:
             entries.append(
@@ -628,16 +787,16 @@ class Catalog:
 
     def list_for_observable(self, observable: ObservableName) -> list[CatalogEntry]:
         """Lists active entries that compute a specific observable."""
-        cursor = self._db_conn.cursor()
-        cursor.execute(
-            """
-            SELECT e.* FROM catalog_entries e
-            JOIN catalog_observables o ON e.simulator_id = o.simulator_id
-            WHERE o.observable = ? AND e.status = 'active'
-            """,
-            (observable,),
-        )
-        rows = cursor.fetchall()
+        with self._locked_cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT e.* FROM catalog_entries e
+                JOIN catalog_observables o ON e.simulator_id = o.simulator_id
+                WHERE o.observable = ? AND e.status = 'active'
+                """,
+                (observable,),
+            )
+            rows = cursor.fetchall()
         entries = []
         for row in rows:
             entries.append(
@@ -661,9 +820,9 @@ class Catalog:
 
     def equivalence_pairs(self, observable: ObservableName) -> list[EquivalencePair]:
         """Retrieves cross-simulator equivalence mappings for an observable."""
-        cursor = self._db_conn.cursor()
-        cursor.execute("SELECT * FROM catalog_equivalence WHERE observable = ?", (observable,))
-        rows = cursor.fetchall()
+        with self._locked_cursor() as cursor:
+            cursor.execute("SELECT * FROM catalog_equivalence WHERE observable = ?", (observable,))
+            rows = cursor.fetchall()
         pairs = []
         for row in rows:
             pairs.append(
@@ -679,11 +838,12 @@ class Catalog:
 
     def version_hash(self) -> CatalogVersionHash:
         """Stable SHA-256 state signature of the current catalog registry entries."""
-        cursor = self._db_conn.cursor()
-        cursor.execute(
-            "SELECT simulator_id, manifest_hash, status FROM catalog_entries ORDER BY simulator_id"
-        )
-        rows = cursor.fetchall()
+        with self._locked_cursor() as cursor:
+            cursor.execute(
+                "SELECT simulator_id, manifest_hash, status FROM catalog_entries "
+                "ORDER BY simulator_id"
+            )
+            rows = cursor.fetchall()
         payload = []
         for row in rows:
             payload.append((row["simulator_id"], row["manifest_hash"], row["status"]))
@@ -706,9 +866,8 @@ class Catalog:
             ),
         )
 
-        report_dir = Path("runs/catalog") / report.simulator_id / "audits"
-        report_dir.mkdir(parents=True, exist_ok=True)
-        report_path = report_dir / "license_audit_report.json"
+        report_path = _license_audit_report_path(report.simulator_id)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
         with open(report_path, "w", encoding="utf-8") as f:
             f.write(report.model_dump_json(indent=2))
 
@@ -739,39 +898,89 @@ class Catalog:
             runtime = MockContainerRuntime()
         return BuildManager(runtime).build(manifest_path, attempt_id).image_sha
 
-    def smoke(self, simulator_id: SimulatorId, attempt_id: str | None = None) -> SmokeTestRecord:
-        """Runs the smoke test for a simulator."""
+    def smoke(
+        self,
+        simulator_id: SimulatorId,
+        attempt_id: str | None = None,
+        *,
+        raise_on_failure: bool = True,
+    ) -> SmokeTestRecord:
+        """Run the simulator's smoke test for real and record the measured residual.
+
+        Executes the manifest's declared solver through the execution seam
+        (`factory.adapter.load(simulator_id).run(...)` by default; an injected
+        runtime in tests) on `smoke/input.json`, then compares the produced
+        observable to the pinned analytic reference under `smoke/tolerance.yaml`.
+        `passed` is a function of the residual — there is NO canned verdict and no
+        simulator-id substring hack. On divergence: raises SmokeTestFailed when
+        `raise_on_failure` (onboarding), else returns a failing record so the
+        caller can quarantine (reverification).
+        """
         logger.info("smoke(%s, attempt_id=%s) called", simulator_id, attempt_id)
+        from factory.catalog.smoke import run_manifest_smoke
+        from factory.catalog.smoke_runtime import AdapterSmokeRuntime
+
         manifest_path = self.manifest_root / simulator_id / "manifest.yaml"
         if not manifest_path.exists():
             raise CatalogLookupError(f"Manifest not found for {simulator_id} at {manifest_path}")
+        manifest = _load_and_verify_manifest(manifest_path)
 
-        with open(manifest_path, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
-        SimulatorManifest(**data)
+        smoke_dir = manifest_path.parent / "smoke"
+        input_path = smoke_dir / "input.json"
+        reference_path = smoke_dir / "reference_output.json"
+        tolerance_path = smoke_dir / "tolerance.yaml"
+        for required in (input_path, reference_path, tolerance_path):
+            if not required.exists():
+                raise SmokeTestFailed(f"Smoke fixture missing for {simulator_id}: {required}")
 
-        if "bad" in simulator_id or "fail" in simulator_id:
-            return SmokeTestRecord(
-                ran_at=datetime.datetime.now(datetime.UTC),
-                image_sha=ImageSha("sha256:failed_smoke_test"),
-                reference_path=str(manifest_path.parent / "smoke" / "reference_output.json"),
-                actual_output_path="runs/catalog/failed_actual_output.json",
-                diff_path="runs/catalog/failed_smoke_diff.json",
-                max_field_residual=1.0,
-                passed=False,
-                runtime_seconds=0.2,
+        image_sha = self._resolve_smoke_image_sha(simulator_id, manifest_path, attempt_id)
+        attempt = attempt_id or "latest"
+        sandbox_dir = Path("runs/catalog") / simulator_id / attempt / "smoke"
+
+        if self.smoke_runtime_factory is not None:
+            runtime: SmokeRuntime = self.smoke_runtime_factory(
+                simulator_id, manifest, input_path, sandbox_dir
+            )
+        else:
+            runtime = AdapterSmokeRuntime(
+                simulator_id=simulator_id,
+                manifest=manifest,
+                smoke_input_path=input_path,
+                sandbox_dir=sandbox_dir,
+                mock_mode=self.mock_mode,
             )
 
-        return SmokeTestRecord(
-            ran_at=datetime.datetime.now(datetime.UTC),
-            image_sha=ImageSha("sha256:successful_smoke_test"),
-            reference_path=str(manifest_path.parent / "smoke" / "reference_output.json"),
-            actual_output_path="runs/catalog/successful_actual_output.json",
-            diff_path=None,
-            max_field_residual=1.2e-7,
-            passed=True,
-            runtime_seconds=0.5,
+        return run_manifest_smoke(
+            manifest=manifest,
+            image_sha=image_sha,
+            reference_output_path=reference_path,
+            tolerance_path=tolerance_path,
+            actual_output_path=sandbox_dir / "actual_output.json",
+            diff_path=sandbox_dir / "smoke.diff.json",
+            runtime=runtime,
+            raise_on_failure=raise_on_failure,
         )
+
+    def _resolve_smoke_image_sha(
+        self,
+        simulator_id: SimulatorId,
+        manifest_path: Path,
+        attempt_id: str | None,
+    ) -> ImageSha:
+        """Return the image SHA to record on the smoke record.
+
+        Reuses the already-onboarded entry's image SHA when present; otherwise
+        (re)builds deterministically so the recorded provenance is real, never the
+        old `sha256:successful_smoke_test` literal.
+        """
+        with self._locked_cursor() as cursor:
+            cursor.execute(
+                "SELECT image_sha FROM catalog_entries WHERE simulator_id = ?", (simulator_id,)
+            )
+            row = cursor.fetchone()
+        if row is not None:
+            return ImageSha(row["image_sha"])
+        return self.build(manifest_path, attempt_id)
 
     def reverify_all(self, max_age_days: int = 30) -> ReverificationReport:
         """Performs reverification of all active entries in the catalog."""
@@ -783,7 +992,8 @@ class Catalog:
 
         for entry in active:
             try:
-                smoke_rec = self.smoke(entry.simulator_id)
+                # Reverification quarantines (does not raise) on smoke regression.
+                smoke_rec = self.smoke(entry.simulator_id, raise_on_failure=False)
                 if not smoke_rec.passed:
                     self.quarantine(entry.simulator_id, "smoke regression")
                     quarantined.append(entry.simulator_id)
@@ -806,8 +1016,8 @@ class Catalog:
     def quarantine(self, simulator_id: SimulatorId, reason: str) -> None:
         """Moves an entry to quarantined status."""
         logger.info("quarantine(%s, reason=%s) called", simulator_id, reason)
-        cursor = self._db_conn.cursor()
-        with self._db_conn:
+        with self._db_lock, self._db_conn:
+            cursor = self._db_conn.cursor()
             cursor.execute(
                 "UPDATE catalog_entries SET status = 'quarantined' WHERE simulator_id = ?",
                 (simulator_id,),
@@ -823,6 +1033,29 @@ class Catalog:
                 self.onboard(p)
             except Exception as e:
                 logger.error("Failed to reindex manifest at %s: %s", p, e)
+
+    def onboard_shipped_manifests(
+        self, shipped_root: Path = SHIPPED_MANIFEST_ROOT
+    ) -> list[CatalogEntry]:
+        """Onboard exactly the real shipped manifests under ``shipped_root`` (SSOT seed).
+
+        This is the canonical way to populate a live catalog's substrate: it onboards
+        every `<id>/manifest.yaml` tree shipped in version control (the real numpy/scipy
+        simulators), and nothing else. Echo fixtures have no shipped manifest, so they
+        are never seeded here — the live selector ranks only real simulators for an
+        in-domain hypothesis. Each onboarding runs the full real pipeline (verify →
+        license audit → build → smoke → persist); a failing manifest raises LOUD rather
+        than being silently skipped (a real-substrate seed must be all-or-nothing).
+        Returns the onboarded entries ordered by simulator id.
+        """
+        logger.info("onboard_shipped_manifests(shipped_root=%s) called", shipped_root)
+        shipped_root = Path(shipped_root)
+        if not shipped_root.is_dir():
+            raise CatalogLookupError(f"Shipped manifest root not found: {shipped_root}")
+        manifest_paths = sorted(shipped_root.glob("*/manifest.yaml"))
+        if not manifest_paths:
+            raise CatalogLookupError(f"No shipped manifests under {shipped_root}")
+        return [self.onboard(manifest_path) for manifest_path in manifest_paths]
 
     @classmethod
     def mock_factory(cls, root: Path) -> Catalog:

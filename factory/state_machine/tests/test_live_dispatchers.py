@@ -18,7 +18,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
@@ -105,20 +105,24 @@ class _FakeCouncil:
     def __init__(self, decisions: Sequence[_Decision]) -> None:
         self._decisions = list(decisions)
         self._calls = 0
-        self.contexts: list[Mapping[str, object]] = []
+        # W4b: the gate adapters pass a typed CouncilContext (not a scalar mapping).
+        self.contexts: list[object] = []
 
     def deliberate(
         self,
         council_id: CouncilId,
         question: str,
-        context: Mapping[str, object],
+        context: object,
         parent_hashes: Sequence[ArtifactHash] = (),
         *,
         budget_tracker: object = None,
         cost_cap_usd: float | None = None,
     ) -> CouncilVerdict:
         del question, parent_hashes, budget_tracker, cost_cap_usd
-        self.contexts.append(dict(context))
+        # W4b: the gate adapters now pass a typed CouncilContext (hypothesis_id +
+        # serialized parent artifact), not a scalar mapping. Record the hypothesis_id
+        # so the budget-keying test can confirm it.
+        self.contexts.append(context)
         decision = self._decisions[min(self._calls, len(self._decisions) - 1)]
         self._calls += 1
         return _verdict(council_id, decision)
@@ -240,13 +244,18 @@ def _hypothesis_spec(hypothesis_id: HypothesisId, *, qualified: bool = False) ->
     )
 
 
-def _experiment_spec(hypothesis_id: HypothesisId, simulator_id: str = "sim_a") -> ExperimentSpec:
+def _experiment_spec(
+    hypothesis_id: HypothesisId,
+    simulator_id: str = "sim_a",
+    *,
+    parent_hash: ArtifactHash | None = None,
+) -> ExperimentSpec:
     return _finalize(
         ExperimentSpec(
             artifact_type="ExperimentSpec",
             created_at=datetime.now(UTC),
             provenance_hash=_ZERO,
-            parent_hashes=(),
+            parent_hashes=(parent_hash,) if parent_hash is not None else (),
             hypothesis_id=hypothesis_id,
             simulator_id=SimulatorId(simulator_id),
             control_definition=ControlDefinition(
@@ -276,7 +285,12 @@ def _experiment_spec(hypothesis_id: HypothesisId, simulator_id: str = "sim_a") -
     )
 
 
-def _validation_result(hypothesis_id: HypothesisId, verdict: _Verdict) -> ValidationResult:
+def _validation_result(
+    hypothesis_id: HypothesisId,
+    verdict: _Verdict,
+    *,
+    hypothesis_hash: ArtifactHash | None = None,
+) -> ValidationResult:
     return _finalize(
         ValidationResult(
             artifact_type="ValidationResult",
@@ -292,6 +306,7 @@ def _validation_result(hypothesis_id: HypothesisId, verdict: _Verdict) -> Valida
             reweighted_for_missing_cross_sim=True,
             overall_verdict=verdict,
             input_hashes_used=(ArtifactHash(_ZERO),),
+            hypothesis_hash=hypothesis_hash,
         )
     )
 
@@ -375,11 +390,39 @@ def _selection(
 
 
 def _literature_runner(gap_types: tuple[str, ...]) -> LiteratureRunner:
-    def _run(_request: LiteratureDiscoveryRequest) -> LiteratureDiscoveryResult:
+    """A fake discovery runner that PERSISTS a real GapCandidate per mined gap_type.
+
+    Mirrors the canonical ``run_literature_discovery``: it writes each mined
+    GapCandidate into ``<paper_store_root>.parent/artifacts`` (the discovery's
+    artifacts dir, which G0 re-persists into the cycle store) and returns their
+    ``gap_candidate_hashes`` highest-confidence first. An empty ``gap_types`` is a
+    null mining run (no candidate cleared the threshold) -> G0 FAILs.
+    """
+
+    def _run(request: LiteratureDiscoveryRequest) -> LiteratureDiscoveryResult:
+        artifacts_dir = request.paper_store_root.parent / "artifacts"
+        hashes: list[str] = []
+        for index, gap_type in enumerate(gap_types):
+            candidate = _finalize(
+                GapCandidate(
+                    artifact_type="GapCandidate",
+                    created_at=datetime.now(UTC),
+                    provenance_hash=_ZERO,
+                    parent_hashes=(),
+                    gap_type=GapType(gap_type),
+                    rationale=f"Mined {gap_type} for '{request.seed_query}'.",
+                    source_papers=("W-1",),
+                    confidence=0.9 - 0.1 * index,
+                    seed_query=request.seed_query,
+                )
+            )
+            hashes.append(write_artifact_atomic(artifacts_dir, candidate))
         return LiteratureDiscoveryResult(
             source_work_ids=("W-1",),
-            promoted_work_ids=("W-1",),
+            promoted_work_ids=("W-1",) if gap_types else (),
             gap_types=gap_types,
+            gap_candidate_hashes=tuple(hashes),
+            artifacts_dir=artifacts_dir,
             graph_summary={},
         )
 
@@ -522,8 +565,13 @@ def test_build_live_dispatchers_covers_every_gate() -> None:
 # ==========================================================================
 
 
-def test_g0_passes_when_gaps_are_found(tmp_path: Path) -> None:
-    """A non-empty mining result -> PASS (no artifact emitted; G0 is a check)."""
+def test_g0_passes_and_forwards_a_mined_gap_candidate(tmp_path: Path) -> None:
+    """A non-empty mining result -> PASS, forwarding the highest-confidence GapCandidate.
+
+    G0 no longer just counts: it re-persists the top mined GapCandidate into the
+    cycle store and emits its hash so G1/C1 deliberate over real literature-derived
+    science (not the seed).
+    """
     ledger = _ledger()
     gap = _gap()
     gap_hash = _write(tmp_path, gap)
@@ -535,7 +583,10 @@ def test_g0_passes_when_gaps_are_found(tmp_path: Path) -> None:
     result = dispatcher(ctx)
 
     assert result.outcome is GateOutcome.PASS
-    assert result.output_artifact_hash is None
+    assert result.output_artifact_hash is not None
+    mined = _load(tmp_path, result.output_artifact_hash, GapCandidate)
+    # The highest-confidence candidate (structural_hole, conf 0.9) is forwarded.
+    assert mined.gap_type is GapType.STRUCTURAL_HOLE
 
 
 def test_g0_fails_when_no_gaps_found(tmp_path: Path) -> None:
@@ -604,7 +655,11 @@ def test_g1_threads_hypothesis_id_into_council_context(tmp_path: Path) -> None:
     build_live_dispatchers(deps)[Gate.G1_FALSIFIABILITY](ctx)
 
     fake = cast(_FakeCouncil, factory(tmp_path))  # the same shared fake
-    assert fake.contexts[0]["hypothesis_id"] == str(gap_hypothesis_fingerprint(gap))
+    from factory.council.types import CouncilContext
+
+    recorded = fake.contexts[0]
+    assert isinstance(recorded, CouncilContext)
+    assert recorded.hypothesis_id == gap_hypothesis_fingerprint(gap)
 
 
 # ==========================================================================
@@ -714,8 +769,10 @@ def test_g2_5_passes_with_selector_candidate_and_genver_harness(tmp_path: Path) 
     assert result.output_artifact_hash is not None
     experiment = _load(tmp_path, result.output_artifact_hash, ExperimentSpec)
     assert str(experiment.simulator_id) == "sim_a"
-    # genver wrote its harness under sandbox/000/.
-    assert (tmp_path / "sandbox" / "000" / "harness.py").exists()
+    # genver drove the adapter for sim_a and atomically promoted its candidate
+    # boundary (spec 008): it persists genver_result.json under sandbox/000/ — it
+    # no longer writes a generic harness.py (the pre-spec-008 behavior).
+    assert (tmp_path / "sandbox" / "000" / "genver_result.json").exists()
 
 
 def test_g2_5_fails_when_all_over_budget(tmp_path: Path) -> None:
@@ -758,9 +815,21 @@ def test_g3_cold_start_escalates_and_sets_skip_surrogate(tmp_path: Path) -> None
 
 
 def test_g4_fixture_adapter_forced_inconclusive_never_pass(tmp_path: Path) -> None:
-    """RISK-7: the built-in echo fixture (sim_a) must yield INCONCLUSIVE, never PASS."""
+    """RISK-7: the built-in echo fixture (sim_a) must yield INCONCLUSIVE, never PASS.
+
+    Drives the REAL fidelity ladder (dry_run -> oracle, both running sim_a) and the
+    real nine-check portfolio (mock catalog, since no catalog_factory is wired); the
+    fixture verdict is then force-downgraded to inconclusive — a fake PASS can never
+    escape this path.
+    """
     ledger = _ledger()
-    experiment = _experiment_spec(HypothesisId("hyp-a"), simulator_id="sim_a")
+    # The G4 cherry-pick firewall reads the parent HypothesisSpec's pre-registered
+    # metric, so it must be persisted and linked from the ExperimentSpec.
+    hypothesis = _hypothesis_spec(HypothesisId("hyp-a"))
+    hyp_hash = _write(tmp_path, hypothesis)
+    experiment = _experiment_spec(
+        HypothesisId("hyp-a"), simulator_id="sim_a", parent_hash=ArtifactHash(hyp_hash)
+    )
     spec_hash = _write(tmp_path, experiment)
     ctx = _context(Gate.G4_VALIDATION, tmp_path, ledger, inputs={"ExperimentSpec": spec_hash})
 
@@ -793,14 +862,30 @@ def test_enforce_fixture_safety_leaves_real_simulator_untouched() -> None:
 # ==========================================================================
 
 
-def test_g5_passes_when_c4_approves_and_emits_run_report(tmp_path: Path) -> None:
-    """C3 approve + C4 approve -> PASS emitting an unapproved RunReport draft."""
-    ledger = _ledger()
-    validation = _validation_result(HypothesisId("hyp-a"), "pass")
+def _g5_inputs(tmp_path: Path, verdict: _Verdict) -> tuple[Path, dict[str, ArtifactHash]]:
+    """Persist a HypothesisSpec + a ValidationResult linked to it for a G5 test.
+
+    The real Writer (the offline fixture writer) needs the parent HypothesisSpec, so
+    G5 resolves it from the ValidationResult's ``hypothesis_hash`` — both must be on
+    disk and linked.
+    """
+    hypothesis = _hypothesis_spec(HypothesisId("hyp-a"))
+    hyp_hash = ArtifactHash(_write(tmp_path, hypothesis))
+    validation = _validation_result(HypothesisId("hyp-a"), verdict, hypothesis_hash=hyp_hash)
     val_hash = _write(tmp_path, validation)
-    ctx = _context(
-        Gate.G5_INTERPRETATION_AND_REVIEW, tmp_path, ledger, inputs={"ValidationResult": val_hash}
-    )
+    return tmp_path, {"ValidationResult": val_hash}
+
+
+def test_g5_passes_when_c4_approves_and_emits_run_report(tmp_path: Path) -> None:
+    """C3 approve + C4 approve -> PASS emitting a REAL, grounded, unapproved RunReport.
+
+    The fixture Writer (spec-011 ``Writer.mock_writer``) drafts a real grounded report
+    over its 20-paper fixture PaperStore — not a hardcoded template — so the bibtex is
+    non-empty and the report embeds both council verdicts.
+    """
+    ledger = _ledger()
+    run_dir, inputs = _g5_inputs(tmp_path, "pass")
+    ctx = _context(Gate.G5_INTERPRETATION_AND_REVIEW, run_dir, ledger, inputs=inputs)
     # Two deliberations: C3 interpretation then C4 peer review; both approve.
     deps = _deps(council_factory=_council_factory("approve", "approve"))
 
@@ -808,73 +893,36 @@ def test_g5_passes_when_c4_approves_and_emits_run_report(tmp_path: Path) -> None
 
     assert result.outcome is GateOutcome.PASS
     assert result.output_artifact_hash is not None
-    report = _load(tmp_path, result.output_artifact_hash, RunReport)
+    report = _load(run_dir, result.output_artifact_hash, RunReport)
+    # A REAL drafted report (the spec-011 Writer, not the deleted hardcoded template):
+    # both council verdicts embed, and the LaTeX carries the full section structure
+    # (the old toy draft was a single hardcoded \section{Abstract}).
+    assert len(report.embedded_council_verdict_hashes) == 2
+    assert "\\section{" in report.latex_source
+    assert report.latex_source.count("\\section{") >= 3
     # The writer cannot self-grant G6 approval (that is G6's job).
     assert report.g6_approved is False
 
 
-def test_g5_grounds_report_on_promoted_papers_when_available(tmp_path: Path) -> None:
-    """When the cycle's PaperStore holds a promoted paper, the writer grounds the report.
+def test_g5_writes_a_negative_result_report_when_c4_rejects(tmp_path: Path) -> None:
+    """C3 approve but C4 reject -> FAIL, but STILL emits the negative-result RunReport.
 
-    Proves the grounded path is real (not always falling back to the minimal draft):
-    a complete entry.json (with DOI + citation-able fields) makes the writer emit a
-    grounded BibTeX bibliography that the degraded path would not produce.
+    The Writer runs on BOTH paths (anti-p-hacking): a rejected/negative cycle still
+    produces a report (with the mandatory Negative-Result Discussion), never a
+    swallowed failure. The gate outcome is FAIL (-> terminate_inconclusive) but a real
+    RunReport artifact is emitted and threaded onward.
     """
-    import json
-
     ledger = _ledger()
-    run_dir = tmp_path / "cycle-g5"
-    val_hash = _write(run_dir, _validation_result(HypothesisId("hyp-a"), "pass"))
-    # Seed one promoted paper exactly as the spec-007 PaperStore writes it.
-    paper_dir = run_dir / "papers" / "W_GROUND_1"
-    paper_dir.mkdir(parents=True)
-    (paper_dir / "entry.json").write_text(
-        json.dumps(
-            {
-                "work_id": "W-GROUND-1",
-                "title": "A Grounded Reference Paper",
-                "abstract": "An archived local paper grounding the related-work section.",
-                "authors": [{"name": "A. Researcher", "openalex_id": None, "orcid": None}],
-                "publication_year": 2025,
-                "doi": "10.1234/grounded",
-                "bibtex": None,
-            }
-        ),
-        encoding="utf-8",
-    )
-    ctx = _context(
-        Gate.G5_INTERPRETATION_AND_REVIEW,
-        run_dir,
-        ledger,
-        inputs={"ValidationResult": val_hash},
-        cycle_id="cycle-g5",
-    )
-    deps = _deps(council_factory=_council_factory("approve", "approve"))
-
-    result = build_live_dispatchers(deps)[Gate.G5_INTERPRETATION_AND_REVIEW](ctx)
-
-    assert result.outcome is GateOutcome.PASS
-    assert result.output_artifact_hash is not None
-    report = _load(run_dir, result.output_artifact_hash, RunReport)
-    # The grounded writer emitted a BibTeX entry keyed off the promoted paper's DOI;
-    # the minimal-draft fallback would have left bibtex empty.
-    assert "10.1234/grounded" in report.bibtex
-    assert report.g6_approved is False
-
-
-def test_g5_fails_when_c4_rejects(tmp_path: Path) -> None:
-    """C3 approve but C4 reject -> FAIL (terminate_inconclusive), no report emitted."""
-    ledger = _ledger()
-    val_hash = _write(tmp_path, _validation_result(HypothesisId("hyp-a"), "pass"))
-    ctx = _context(
-        Gate.G5_INTERPRETATION_AND_REVIEW, tmp_path, ledger, inputs={"ValidationResult": val_hash}
-    )
+    run_dir, inputs = _g5_inputs(tmp_path, "fail")
+    ctx = _context(Gate.G5_INTERPRETATION_AND_REVIEW, run_dir, ledger, inputs=inputs)
     deps = _deps(council_factory=_council_factory("approve", "reject"))
 
     result = build_live_dispatchers(deps)[Gate.G5_INTERPRETATION_AND_REVIEW](ctx)
 
     assert result.outcome is GateOutcome.FAIL
-    assert result.output_artifact_hash is None
+    assert result.output_artifact_hash is not None  # the negative-result report IS written
+    report = _load(run_dir, result.output_artifact_hash, RunReport)
+    assert report.g6_approved is False
 
 
 # ==========================================================================

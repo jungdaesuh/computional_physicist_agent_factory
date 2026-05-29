@@ -1,13 +1,12 @@
 # errors.py — Module-specific errors for selector
 #
-# Defines the exception hierarchy for selector. All exceptions must inherit
-# from FactoryError.
+# Defines the exception hierarchy for selector. All exceptions inherit from the
+# CANONICAL factory.artifacts.FactoryError (single root) so the state machine and
+# telemetry pipeline's `except FactoryError` dispatch catches selector errors. A
+# locally re-declared FactoryError would be a distinct class and silently escape
+# that dispatch (the SSOT integrity defect S16).
 
-
-class FactoryError(Exception):
-    """Base exception class for the factory."""
-
-    pass
+from factory.artifacts import FactoryError
 
 
 class SelectorError(FactoryError):

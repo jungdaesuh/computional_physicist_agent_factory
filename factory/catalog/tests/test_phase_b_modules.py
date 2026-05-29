@@ -11,7 +11,8 @@ from factory.catalog.gate import approve_onboarding, reject_onboarding
 from factory.catalog.license import LicensePolicy, audit_manifest_path
 from factory.catalog.onboard import propose_manifest_from_repo
 from factory.catalog.smoke import SmokeBaseline, StaticSmokeRuntime, run_smoke_against_baseline
-from factory.catalog.tests.test_catalog_typical_usage import make_valid_manifest_dict
+from factory.catalog.tests._manifest_helpers import make_valid_manifest_dict, write_manifest_tree
+from factory.catalog.tests._smoke_reference import reference_smoke_runtime_factory
 
 
 def test_manifest_proposal_extraction_from_repo_files(tmp_path: Path) -> None:
@@ -34,12 +35,9 @@ def test_manifest_proposal_extraction_from_repo_files(tmp_path: Path) -> None:
 
 
 def test_build_manager_uses_mock_runtime_without_docker(tmp_path: Path) -> None:
-    manifest = make_valid_manifest_dict("solver-build")
-    manifest_dir = tmp_path / "solver-build"
-    manifest_dir.mkdir()
-    (manifest_dir / "Dockerfile").write_text("", encoding="utf-8")
-    manifest_path = manifest_dir / "manifest.yaml"
-    manifest_path.write_text(yaml.dump(manifest), encoding="utf-8")
+    manifest_path = write_manifest_tree(
+        tmp_path / "solver-build", make_valid_manifest_dict("solver-build")
+    )
 
     result = BuildManager(MockContainerRuntime()).build(manifest_path, attempt_id="attempt-1")
 
@@ -123,6 +121,7 @@ def test_phase_b_mock_catalog_scales_to_thirty_entries_across_six_domains(
         license_db_path=license_db,
         builder_backend="mock",
         mock_mode=True,
+        smoke_runtime_factory=reference_smoke_runtime_factory,
     )
     domains = (
         "stellarator-mhd",
@@ -137,9 +136,6 @@ def test_phase_b_mock_catalog_scales_to_thirty_entries_across_six_domains(
         observable = f"{domain}-phase-b-observable"
         ids = tuple(f"{domain}-solver-{entry_index}" for entry_index in range(5))
         for entry_index, simulator_id in enumerate(ids):
-            manifest_dir = tmp_path / "source_manifests" / simulator_id
-            manifest_dir.mkdir(parents=True)
-            (manifest_dir / "Dockerfile").write_text("", encoding="utf-8")
             manifest = make_valid_manifest_dict(simulator_id)
             manifest["domain"] = domain
             manifest["display_name"] = f"Phase B {domain} Solver {entry_index}"
@@ -157,12 +153,10 @@ def test_phase_b_mock_catalog_scales_to_thirty_entries_across_six_domains(
                     }
                 ]
             )
-            (manifest_dir / "manifest.yaml").write_text(
-                yaml.dump(manifest),
-                encoding="utf-8",
+            manifest_path = write_manifest_tree(
+                tmp_path / "source_manifests" / simulator_id, manifest
             )
-
-            catalog.onboard(manifest_dir / "manifest.yaml")
+            catalog.onboard(manifest_path)
 
     active_entries = catalog.list_entries()
     onboarded_domains = set()

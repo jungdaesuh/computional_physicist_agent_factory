@@ -1,0 +1,46 @@
+# Validation portfolio config — plasma-fieldline domain (spec 009 §4).
+# Tuned to the two real plasma adapters (Biot-Savart RK trace + surface
+# quadrature). `div_B` is the SECONDARY smoke invariant (structurally near-zero for
+# the discretisation; FIX_PLAN §15.4) — retained as a smoke test only. This is an
+# equilibrium (time-independent) domain, so CFL skips with reason.
+domain: plasma-fieldline
+
+conservation_tolerances:
+  - invariant: div_B
+    threshold: 1.0e-6
+    kind: absolute
+
+# The Biot-Savart trace + surface-quadrature solvers report an integration-style
+# residual norm (~2e-2 on the real oracle-tier fixtures), not a Newton residual;
+# the tolerance bounds that while still catching gross non-convergence.
+solver_residual_tolerance: 5.0e-2
+solver_max_iter_fraction: 1.0
+
+richardson_required_order: 2.0
+richardson_tolerance_factor: 1.0e-3
+refinement_required: true
+
+# Equilibrium code: CFL does not apply (the adapter is time_dependent=False).
+cfl_max: 0.5
+
+symmetry_tolerance: 1.0e-3
+symmetry_case_count: 5
+
+limiting_cases:
+  - name: vanishing_field_limit
+    transform_fn: factory.validation.limits:vanishing_field_transform
+    expected_observable_fn: factory.validation.limits:vanishing_field_transform
+    tolerance: 1.0e-3
+
+min_seeds: 3
+recommended_seeds: 10
+max_relative_std: 0.05
+max_absolute_std: 1.0e-3
+near_zero_threshold: 1.0e-6
+ci_method: bootstrap
+bootstrap_resamples: 2000
+
+require_cross_simulator: false
+reweight_when_cross_sim_missing: true
+
+precision_floor: 1.0e-15

@@ -1,8 +1,8 @@
 """Outcome-classification tests for factory.genver.run.
 
 Every non-PROMOTED GenVerOutcome reachable through run() is exercised here so the
-W2-B GenVerOutcome -> GateOutcome table is built against a tested enum (design
-§6.1 item 14). run() must NEVER raise for these normal failure modes.
+W2-B GenVerOutcome -> GateOutcome table is built against a tested enum. run() must
+NEVER raise for these normal failure modes — they are encoded in the result.
 """
 
 from __future__ import annotations
@@ -13,92 +13,75 @@ import factory.genver as genver
 from factory.artifacts import ExperimentSpec
 from factory.genver import GenVerOutcome
 
-from .conftest import BENIGN_HARNESS, ScriptedClient, fenced
+from .conftest import PROPOSE_ONE, ScriptedClient, fenced
 
 
-def test_max_turns_exhausted_no_finish(
+def test_max_turns_exhausted_no_terminal(
     experiment_spec: ExperimentSpec, sandbox_dir: Path
 ) -> None:
-    """An agent that never FINISHes hits max_turns and yields INTRACTABLE_MAX_TURNS."""
-    # Every response is a (valid) write; the agent never calls finish.
-    client = ScriptedClient([fenced("write_file", {"path": "harness.py", "content": "x = 1\n"})])
+    """An agent that never calls done/stop_run hits max_turns -> INTRACTABLE_MAX_TURNS."""
+    client = ScriptedClient([fenced("write_notes", {"content": "still thinking"})])
     result = genver.run(experiment_spec, sandbox_dir, client=client, max_turns=3, cost_cap_usd=10.0)
-
     assert result.outcome is GenVerOutcome.INTRACTABLE_MAX_TURNS
     assert result.iteration_count == 3
+    assert result.error_type == "max_turns_no_output"
 
 
 def test_tool_rejected_missing_required_arg(
     experiment_spec: ExperimentSpec, sandbox_dir: Path
 ) -> None:
-    """A WRITE_FILE missing 'content' fails validate_tool_call -> INTRACTABLE_TOOL_REJECTED."""
-    client = ScriptedClient([fenced("write_file", {"path": "harness.py"})])  # no content
+    """A run_python missing 'code' fails validate_tool_call -> INTRACTABLE_TOOL_REJECTED."""
+    client = ScriptedClient([fenced("run_python", {})])  # no code
     result = genver.run(experiment_spec, sandbox_dir, client=client, cost_cap_usd=10.0)
-
     assert result.outcome is GenVerOutcome.INTRACTABLE_TOOL_REJECTED
 
 
 def test_cost_capped_before_next_call(
     experiment_spec: ExperimentSpec, sandbox_dir: Path
 ) -> None:
-    """The agent halts with COST_CAPPED once spend reaches the soft cap, before re-invoking."""
-    # First call bills 0.001 (>= cap 0.0005); the SECOND _check_cost_cap raises.
-    client = ScriptedClient(
-        [fenced("write_file", {"path": "harness.py", "content": "x = 1\n"})],
-        cost_per_call=0.001,
-    )
+    """The agent halts COST_CAPPED once spend reaches the soft cap, before re-invoking."""
+    client = ScriptedClient([fenced("write_notes", {"content": "note"})], cost_per_call=0.001)
     result = genver.run(experiment_spec, sandbox_dir, client=client, cost_cap_usd=0.0005)
-
     assert result.outcome is GenVerOutcome.COST_CAPPED
-    # Exactly one LLM round-trip happened before the cap halted the loop.
     assert client.calls == 1
 
 
-def test_promoted_no_candidates_when_finish_without_write(
+def test_promoted_no_candidates_when_done_without_candidate(
     experiment_spec: ExperimentSpec, sandbox_dir: Path
 ) -> None:
-    """An agent that FINISHes without writing any harness yields PROMOTED_NO_CANDIDATES."""
-    client = ScriptedClient([fenced("finish", {"summary": "nothing to do"})])
+    """An agent that calls done without staging any candidate -> PROMOTED_NO_CANDIDATES."""
+    client = ScriptedClient([fenced("done", {"reason": "nothing to do"})])
     result = genver.run(experiment_spec, sandbox_dir, client=client, cost_cap_usd=10.0)
-
     assert result.outcome is GenVerOutcome.PROMOTED_NO_CANDIDATES
     assert result.generated_files == ()
+    assert result.promoted_candidate_shas == ()
 
 
-def test_stage_failed_when_harness_errors(
+def test_stop_run_writes_stop_file_and_yields_stopped_by_agent(
     experiment_spec: ExperimentSpec, sandbox_dir: Path
 ) -> None:
-    """A written-but-failing harness (nonzero exit) yields INTRACTABLE_STAGE_FAILED."""
-    failing = "import sys\nsys.exit(3)\n"
-    client = ScriptedClient(
-        [
-            fenced("write_file", {"path": "harness.py", "content": failing}),
-            fenced("run_tests", {"command": "harness.py"}),
-            fenced("finish", {"summary": "tried"}),
-        ]
-    )
+    """stop_run writes runs/<cycle>/STOP and the outcome is STOPPED_BY_AGENT."""
+    client = ScriptedClient([fenced("stop_run", {"reason": "halt requested"})])
     result = genver.run(experiment_spec, sandbox_dir, client=client, cost_cap_usd=10.0)
+    assert result.outcome is GenVerOutcome.STOPPED_BY_AGENT
+    assert (sandbox_dir / "STOP").is_file()
 
-    assert result.outcome is GenVerOutcome.INTRACTABLE_STAGE_FAILED
-    assert result.stage_outcomes[-1].passed is False
 
-
-def test_write_file_safety_rejection_is_observable(
+def test_run_python_safety_rejection_is_observable(
     experiment_spec: ExperimentSpec, sandbox_dir: Path
 ) -> None:
-    """A WRITE_FILE of unsafe Python is blocked by the safety gate and never written."""
+    """run_python importing socket is blocked by the safety gate and never executed."""
     unsafe = "import socket\nsocket.socket()\n"
     client = ScriptedClient(
         [
-            fenced("write_file", {"path": "harness.py", "content": unsafe}),
-            fenced("finish", {"summary": "gave up"}),
+            fenced("run_python", {"code": unsafe}),
+            fenced("done", {"reason": "gave up"}),
         ]
     )
     result = genver.run(experiment_spec, sandbox_dir, client=client, cost_cap_usd=10.0)
-
-    # The unsafe file was rejected (never written), so the loop finished with no candidates.
+    # The unsafe code was rejected (never ran), so the cycle finished with no candidate.
     assert result.outcome is GenVerOutcome.PROMOTED_NO_CANDIDATES
-    assert not (sandbox_dir / "harness.py").exists()
+    assert result.error_type == "empty_output_done"
 
 
 def test_every_outcome_value_is_distinct() -> None:
@@ -117,15 +100,14 @@ def test_every_outcome_value_is_distinct() -> None:
     }
 
 
-def test_run_uses_benign_harness_fixture_smoke(
+def test_adapter_driven_smoke_promotes(
     experiment_spec: ExperimentSpec, sandbox_dir: Path
 ) -> None:
-    """Sanity: the BENIGN_HARNESS fixture promotes cleanly (guards fixture drift)."""
+    """Sanity: a run_python that proposes one candidate promotes cleanly (fixture drift guard)."""
     client = ScriptedClient(
         [
-            fenced("write_file", {"path": "harness.py", "content": BENIGN_HARNESS}),
-            fenced("run_tests", {"command": "harness.py"}),
-            fenced("finish", {"summary": "ok"}),
+            fenced("run_python", {"code": PROPOSE_ONE}),
+            fenced("done", {"reason": "ok"}),
         ]
     )
     result = genver.run(experiment_spec, sandbox_dir, client=client, cost_cap_usd=10.0)

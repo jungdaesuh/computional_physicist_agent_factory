@@ -1,6 +1,6 @@
 {
   "additionalProperties": false,
-  "description": "Common base model for all factory artifacts.\n\nEnforces immutability and content-addressable provenance hashing.",
+  "description": "Common base model for all factory artifacts.\n\nEnforces immutability and content-addressable provenance hashing. The hash\ncovers content fields only; envelope/audit metadata in _HASH_EXCLUDED_FIELDS\nis excluded so timestamps, schema migrations, and post-hoc surprise scoring\nnever perturb an artifact's content identity.",
   "properties": {
     "artifact_type": {
       "title": "Artifact Type",
@@ -15,6 +15,11 @@
       "pattern": "^[0-9a-f]{64}$",
       "title": "Provenance Hash",
       "type": "string"
+    },
+    "schema_version": {
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
     },
     "parent_hashes": {
       "items": {

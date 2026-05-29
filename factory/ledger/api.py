@@ -12,26 +12,34 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import shutil
 import sqlite3
 import tempfile
-from collections.abc import Sequence
+import threading
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Concatenate, Literal, Protocol
 
+from factory import telemetry
 from factory.artifacts.api import (
     ArtifactHash,
+    CouncilVerdict,
     CycleId,
     EvidenceLedgerEntry,
     EvidenceResult,
+    ExperimentSpec,
     FactoryError,
     HypothesisId,
+    RunReport,
+    _ArtifactBase,
 )
+from factory.artifacts.persist import load_artifact_verified
 from factory.ledger.queries import (
     evaluate_trigger_state,
     run_high_uncertainty_with_dependents,
@@ -41,7 +49,23 @@ from factory.ledger.queries import (
 
 logger = logging.getLogger("factory.ledger.api")
 
-CURRENT_SCHEMA_VERSION = "2"
+# Phase A pins the schema (spec 012 §2/§4.1/§6): the DDL below is version "1" and a DB
+# whose schema_meta.schema_version differs is REFUSED (LedgerSchemaMismatch), not
+# migrated. The canonical content is the artifact JSON (the source of truth); a schema
+# change is a Phase B concern routed through export→upgrade→restore (runbook §2.10),
+# never an in-place ALTER that would let the SQLite projection diverge silently.
+CURRENT_SCHEMA_VERSION = "1"
+
+# Registered ledger telemetry event names (spec 012 §3.2). Emitting any other name
+# from this module is a taxonomy violation; these three are the only ones declared in
+# events.py and accepted by the spec-014 aggregator.
+_EVENT_ENTRY_INSERTED = "factory.ledger.entry_inserted"
+_EVENT_TRIGGER_CHECK_FAILED = "factory.ledger.trigger_check_failed"
+_EVENT_EVALUATE_TRIGGERS_COMPLETE = "factory.ledger.evaluate_triggers_complete"
+
+# Canonical SQLite DDL (spec §4.1), loaded once at import. schema.sql is the SSOT;
+# `_bootstrap_schema` executes it via executescript on first open.
+_SCHEMA_SQL = (Path(__file__).resolve().parent / "schema.sql").read_text(encoding="utf-8")
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -56,6 +80,38 @@ def _fsync_dir(directory: Path) -> None:
 def _remove_dir_tree(path: str) -> None:
     """Remove a staging directory and its contents, tolerating prior cleanup."""
     shutil.rmtree(path, ignore_errors=True)
+
+
+class _HasLock(Protocol):
+    """Structural type for a host that exposes the ledger's serialization lock."""
+
+    _lock: threading.RLock
+
+
+def _serialized[HostT: _HasLock, **P, R](
+    method: Callable[Concatenate[HostT, P], R],
+) -> Callable[Concatenate[HostT, P], R]:
+    """Serialize a connection-touching method under the host's ``_lock`` (§5.4 rule 1).
+
+    The orchestrator runs each gate in its own per-gate-timeout worker thread (spec 003
+    §5.2), so the ledger's single SQLite connection is opened ``check_same_thread=False``
+    (the handle is handed off between threads). Gates run SEQUENTIALLY — never two at
+    once — so this lock sees no real contention; it exists to make the cross-thread
+    handoff explicit and safe (a full memory barrier + one-operation-at-a-time
+    serialization) and to remain correct as defense-in-depth if the sequential
+    invariant is ever violated. The lock is re-entrant (``RLock``) because public ops
+    compose (``query`` → ``get_by_hash``, ``restore`` → ``insert_entry``) on one thread.
+
+    Both ``Ledger`` and ``EvidenceLedgerReader`` expose ``_lock`` (the reader aliases the
+    ledger's), so the same lock guards every access to the one connection.
+    """
+
+    @functools.wraps(method)
+    def _wrapper(host: HostT, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        with host._lock:
+            return method(host, *args, **kwargs)
+
+    return _wrapper
 
 
 # --------------------------------------------------------------------------
@@ -208,58 +264,98 @@ class EvidenceLedgerReader:
     def __init__(self, ledger: Ledger) -> None:
         logger.info("EvidenceLedgerReader.__init__")
         self._ledger = ledger
+        # Alias the wrapped ledger's lock so @_serialized guards this reader's direct
+        # connection access (it reaches into self._ledger._conn) with the SAME lock the
+        # Ledger uses — one lock per connection, never two.
+        self._lock = ledger._lock
 
+    @_serialized
     def query_observable(self, q: TrainingDataQuery) -> Sequence[LedgerTrainingRow]:
-        """Queries training data for surrogate models."""
-        logger.info("query_observable(q=%s)", q)
-        # Live query execution.
-        # Find entries matching the observable and constraints.
-        results: list[LedgerTrainingRow] = []
+        """Return surrogate training rows for ``q.observable`` (spec 012 §3).
 
-        # Pull entries from the underlying SQLite.
-        cursor = self._ledger._conn.cursor()
-        query_sql = """
-            SELECT e.entry_hash, e.hypothesis_id, e.primary_uncertainty
-            FROM entries e
-            WHERE e.is_stale = 0 OR ?
+        Each row's ``feature_vector`` is built from the row's *originating*
+        ``ExperimentSpec`` via the SSOT extractor ``factory.surrogate.features.
+        extract_features`` (dim-4, FEATURE_SCHEMA) — never a fabricated constant — so
+        ledger training rows and the G3 inference vector share one schema. ``true_value``
+        is the observable's reported point estimate (``UncertaintyBlock.point_estimate``).
+
+        Filtering: the SQL restricts by ``simulator_id`` / ``created_after`` /
+        ``include_stale`` (stale excluded by default — the surrogate MUST honor it),
+        then each candidate is admitted only if its originating ExperimentSpec has
+        ``success_metric == q.observable`` and at least ``q.min_seeds`` seeds. Without
+        the observable filter the surrogate for one observable would train on rows from
+        unrelated observables (silent poisoning).
+
+        Provenance is re-verified on read (delegates to ``Ledger.get_by_hash``); any row
+        whose artifact JSON fails verification raises ``LedgerCorruption`` — the
+        surrogate fails loud rather than training on poisoned data.
         """
-        params: list[Any] = [int(q.include_stale)]
+        logger.info("query_observable(q=%s)", q)
+        # Deferred import (repo pattern, cf. state_machine/gates.py): `factory.surrogate`
+        # imports `factory.ledger`, so importing the surrogate SSOT extractor at module
+        # scope would form an import cycle. The leaf `features` module itself only
+        # depends on `factory.artifacts`; resolving it here (after both packages are
+        # initialized) is cycle-free and is NOT a dynamic `import()`.
+        from factory.surrogate.features import extract_features
 
+        cursor = self._ledger._conn.cursor()
+        sql = "SELECT entry_hash FROM entries WHERE 1=1"
+        params: list[Any] = []
+        if not q.include_stale:
+            sql += " AND is_stale = 0"
         if q.simulator_id:
-            query_sql += " AND e.simulator_id = ?"
+            sql += " AND simulator_id = ?"
             params.append(q.simulator_id)
-
         if q.created_after:
-            query_sql += " AND e.created_at >= ?"
+            sql += " AND created_at >= ?"
             params.append(q.created_after.isoformat())
-
-        query_sql += " LIMIT ?"
+        sql += " ORDER BY created_at ASC LIMIT ?"
         params.append(q.limit)
 
-        cursor.execute(query_sql, params)
-        rows = cursor.fetchall()
+        cursor.execute(sql, params)
+        candidate_hashes = [r[0] for r in cursor.fetchall()]
 
-        for r in rows:
-            entry_hash = r[0]
-            hypothesis_id = HypothesisId(r[1])
-            uncertainty = r[2] or 0.0
-
-            # Fetch the actual entry to unpack the values.
+        results: list[LedgerTrainingRow] = []
+        for entry_hash in candidate_hashes:
+            # Re-verify provenance on read (fail loud on poisoned data, spec 012 §3).
             try:
-                entry = self._ledger.get_by_hash(ArtifactHash(entry_hash))
-                # For Phase A, mock a mock feature vector and value
-                results.append(
-                    LedgerTrainingRow(
-                        hypothesis_id=hypothesis_id,
-                        feature_vector=(0.5, 0.2, 0.1),
-                        true_value=entry.uncertainty.point_estimate,
-                        uncertainty=uncertainty,
-                        provenance_hash=ArtifactHash(entry_hash),
-                    )
+                entry = self._ledger.get_by_hash(
+                    ArtifactHash(entry_hash), allow_stale=q.include_stale
                 )
-            except Exception as e:
-                # Fail loud per spec 012 requirement
-                raise LedgerCorruption(f"Failed to read training row {entry_hash}: {e}") from e
+            except DowngradedDueToStaleness:
+                continue
+            except (LedgerCorruption, EntryNotFound):
+                raise
+            except Exception as exc:  # noqa: BLE001 — any read failure is corruption here
+                raise LedgerCorruption(
+                    f"Failed to read training row {entry_hash}: {exc}"
+                ) from exc
+
+            # The entry belongs to this observable iff its reported metric IS the
+            # observable. This is the SSOT linkage (entry.uncertainty.metric_name is
+            # the observable the finding measured); a same-hypothesis entry for a
+            # different metric is not a training row for q.observable.
+            if entry.uncertainty.metric_name != q.observable:
+                continue
+
+            spec = self._ledger._resolve_experiment_spec(entry, q.observable)
+            if spec is None:
+                # No originating ExperimentSpec for this observable — not a row for q.
+                continue
+            if len(spec.seed_set) < q.min_seeds:
+                continue
+
+            feature_vector = extract_features(spec)
+            results.append(
+                LedgerTrainingRow(
+                    hypothesis_id=entry.hypothesis_id,
+                    feature_vector=feature_vector.values,
+                    true_value=entry.uncertainty.point_estimate,
+                    uncertainty=abs(entry.uncertainty.ci_upper - entry.uncertainty.ci_lower)
+                    / 2.0,
+                    provenance_hash=entry.provenance_hash,
+                )
+            )
 
         return results
 
@@ -279,20 +375,54 @@ class Ledger:
         artifact_root: Path = Path("runs"),
         mock_mode: bool = False,
         verify_on_read: bool = True,
+        query_only: bool = False,
     ) -> None:
         logger.info(
-            "Ledger.__init__(db_path=%s, cycle_id=%s, mock_mode=%s)",
+            "Ledger.__init__(db_path=%s, cycle_id=%s, mock_mode=%s, query_only=%s)",
             db_path,
             cycle_id,
             mock_mode,
+            query_only,
         )
         self._db_path = ":memory:" if mock_mode else db_path
         self._cycle_id = cycle_id or CycleId("cycle-default")
         self._artifact_root = artifact_root
         self._verify_on_read = verify_on_read
+        # Serializes every access to the single SQLite connection. The orchestrator
+        # runs each gate in its own per-gate-timeout worker thread (spec 003 §5.2) and
+        # the connection is opened check_same_thread=False, so the handle is touched
+        # from different threads across a cycle; gates are SEQUENTIAL, so this lock
+        # enforces spec 012 §5.4 rule 1 ("exactly one writer at any moment") rather
+        # than arbitrating real concurrency. Re-entrant: public ops compose on one
+        # thread (query → get_by_hash). See @_serialized.
+        self._lock = threading.RLock()
+        # Concurrency rule 2 (spec 012 §5.4): a read connection opens read-only and
+        # refuses every write method. Enforced both by the SQLite handle (a write
+        # raises OperationalError) AND by a pre-check (`_ensure_writable`) so the
+        # refusal is a typed, loud error at the API boundary, not a deep SQLite trace.
+        self._query_only = query_only and not mock_mode
 
-        # Setup connection
-        self._conn = sqlite3.connect(self._db_path)
+        if self._query_only:
+            # ?mode=ro is read-only; the schema must already exist on disk (a read
+            # connection never bootstraps). PRAGMA query_only=ON is the in-engine
+            # backstop the spec names explicitly.
+            self._conn = sqlite3.connect(
+                f"file:{self._db_path}?mode=ro", uri=True, check_same_thread=False
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA query_only = ON;")
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
+            self._verify_schema_version()
+            return
+
+        # Setup writer connection. check_same_thread=False: the orchestrator runs each
+        # gate inside its own per-gate-timeout worker thread (spec 003 §5.2), so the G0
+        # dedup and G3 surrogate-training reads touch this connection from a thread
+        # other than the one __init__ ran on. Without the flag SQLite raises
+        # ProgrammingError on that cross-thread use. Safe because gates are SEQUENTIAL
+        # and every connection access is serialized under self._lock (@_serialized),
+        # so there is never true concurrency — only a handoff (spec 012 §5.4 rule 1).
+        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
 
         # Apply Pragmas. synchronous=FULL (not NORMAL): the ledger is the system of
@@ -305,31 +435,48 @@ class Ledger:
 
         self._bootstrap_schema()
 
+    def _ensure_writable(self) -> None:
+        """Refuse a write method on a read-only (`query_only`) connection (§5.4 rule 2)."""
+        if self._query_only:
+            raise LedgerWriteFailed(
+                "Ledger opened query_only=True (read-only connection); "
+                "write methods are forbidden — open a writer connection instead."
+            )
+
+    def _verify_schema_version(self) -> None:
+        """Pin check for a read-only open: refuse a DB whose schema version differs."""
+        try:
+            cursor = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            )
+            row = cursor.fetchone()
+        except sqlite3.Error as exc:
+            raise LedgerSchemaMismatch(f"Cannot read schema version (read-only): {exc}") from exc
+        if row is None or row[0] != CURRENT_SCHEMA_VERSION:
+            found = None if row is None else row[0]
+            raise LedgerSchemaMismatch(
+                f"Expected schema version {CURRENT_SCHEMA_VERSION}, found {found}"
+            )
+
     def _bootstrap_schema(self) -> None:
-        """Bootstraps the database tables and metadata version checks."""
+        """Create the schema from schema.sql (SSOT) and pin/seed the schema version.
+
+        Phase A pins the schema (spec 012 §2/§4.1/§6): a DB whose
+        ``schema_meta.schema_version`` differs is REFUSED (LedgerSchemaMismatch), never
+        migrated in place. A Phase B schema change routes through
+        export→upgrade→restore (runbook §2.10), so the SQLite projection can never
+        silently diverge from the canonical artifact JSON. The DDL lives in
+        ``factory/ledger/schema.sql`` (single source of truth) and is loaded here.
+        """
         logger.info("_bootstrap_schema() called")
         cursor = self._conn.cursor()
+        cursor.executescript(_SCHEMA_SQL)
 
-        # Create schema_meta
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS schema_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            """
-        )
-
-        # Check version
         cursor.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'")
         row = cursor.fetchone()
         if row:
             version = row[0]
-            if version == "1":
-                from factory.ledger.migration import migrate_evidence_ledger
-
-                migrate_evidence_ledger(self._conn)
-            elif version != CURRENT_SCHEMA_VERSION:
+            if version != CURRENT_SCHEMA_VERSION:
                 raise LedgerSchemaMismatch(
                     f"Expected schema version {CURRENT_SCHEMA_VERSION}, found {version}"
                 )
@@ -340,144 +487,15 @@ class Ledger:
             )
             cursor.execute("INSERT INTO schema_meta (key, value) VALUES ('phase', 'A')")
 
-        # Create entries
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS entries (
-                entry_hash         TEXT PRIMARY KEY,
-                hypothesis_id      TEXT NOT NULL,
-                result             TEXT NOT NULL CHECK (
-                    result IN ('passed','falsified','intractable','inconclusive')
-                ),
-                simulator_id       TEXT,
-                cycle_id           TEXT NOT NULL,
-                has_dissent_flag   INTEGER NOT NULL DEFAULT 0,
-                primary_uncertainty REAL,
-                surprise_bits      REAL,
-                run_report_hash    TEXT,
-                is_stale           INTEGER NOT NULL DEFAULT 0,
-                stale_reason       TEXT,
-                stale_marked_by    TEXT,
-                stale_marked_at    TEXT,
-                created_at         TEXT NOT NULL,
-                json_path          TEXT NOT NULL
-            );
-            """
-        )
-
-        # Create indexes
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_entries_hypothesis ON entries (hypothesis_id);"
-        )
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_entries_result     ON entries (result);")
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_entries_simulator  ON entries (simulator_id);"
-        )
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_entries_created    ON entries (created_at);")
-        cursor.execute("CREATE INDEX IF NOT EXISTS idx_entries_stale      ON entries (is_stale);")
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_entries_surprise   ON entries (surprise_bits);"
-        )
-
-        # Create provenance_blocks
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS provenance_blocks (
-                entry_hash         TEXT PRIMARY KEY
-                    REFERENCES entries(entry_hash) ON DELETE CASCADE,
-                code_hash          TEXT NOT NULL,
-                env_hash           TEXT NOT NULL,
-                input_hash         TEXT NOT NULL,
-                seed               INTEGER,
-                simulator_version  TEXT,
-                container_sha      TEXT
-            );
-            """
-        )
-
-        # Create relitigate_triggers
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS relitigate_triggers (
-                entry_hash             TEXT NOT NULL
-                    REFERENCES entries(entry_hash) ON DELETE CASCADE,
-                trigger_index          INTEGER NOT NULL,
-                condition              TEXT NOT NULL,
-                check_fn               TEXT NOT NULL,
-                last_evaluated_at      TEXT,
-                currently_satisfied    INTEGER NOT NULL DEFAULT 0,
-                last_error             TEXT,
-                PRIMARY KEY (entry_hash, trigger_index)
-            );
-            """
-        )
-        cursor.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_triggers_satisfied
-            ON relitigate_triggers (currently_satisfied);
-            """
-        )
-
-        # Create council_verdict_refs
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS council_verdict_refs (
-                entry_hash       TEXT NOT NULL
-                    REFERENCES entries(entry_hash) ON DELETE CASCADE,
-                verdict_hash     TEXT NOT NULL,
-                council_id       TEXT NOT NULL,
-                PRIMARY KEY (entry_hash, verdict_hash)
-            );
-            """
-        )
-        cursor.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_verdict_refs_verdict
-            ON council_verdict_refs (verdict_hash);
-            """
-        )
-
-        # Create run_report_refs
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS run_report_refs (
-                entry_hash       TEXT PRIMARY KEY
-                    REFERENCES entries(entry_hash) ON DELETE CASCADE,
-                run_report_hash  TEXT NOT NULL
-            );
-            """
-        )
-        cursor.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_run_report_refs_report
-            ON run_report_refs (run_report_hash);
-            """
-        )
-
-        # Create entry_citations
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS entry_citations (
-                cited_hash       TEXT NOT NULL,
-                citing_hash      TEXT NOT NULL REFERENCES entries(entry_hash) ON DELETE CASCADE,
-                PRIMARY KEY (cited_hash, citing_hash)
-            );
-            """
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_citations_cited  ON entry_citations (cited_hash);"
-        )
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_citations_citing ON entry_citations (citing_hash);"
-        )
-
         self._conn.commit()
 
     # ------------- CRUD -------------
 
+    @_serialized
     def insert_entry(self, entry: EvidenceLedgerEntry) -> ArtifactHash:
         """Inserts a new EvidenceLedgerEntry into the ledger DB and writes JSON."""
         logger.info("insert_entry(hypothesis_id=%s)", entry.hypothesis_id)
+        self._ensure_writable()
         entry.verify_self()
 
         # Idempotency
@@ -488,6 +506,18 @@ class Ledger:
 
         # Compute uncertainty summary
         primary_uncertainty = abs(entry.uncertainty.ci_upper - entry.uncertainty.ci_lower) / 2.0
+
+        # Denormalized provenance projection computed from the artifact BEFORE the
+        # transaction (it reads verdict JSON from disk — keep the DB txn tight):
+        #   - has_dissent_flag: 1 iff any referenced CouncilVerdict preserved a dissent
+        #     (spec §4.1 column comment / §5.1 step 3). Lost dissent provenance is a
+        #     silent integrity defect, so it is computed from the real verdicts.
+        #   - council_id per verdict ref: read from the verdict JSON (§5.1 step 5), not
+        #     a hardcoded "C1" — audits that group by council depend on it.
+        has_dissent = self._compute_has_dissent(entry)
+        verdict_council_ids = {
+            v_hash: self._lookup_council_id(v_hash) for v_hash in entry.council_verdict_hashes
+        }
 
         # Construct path
         json_rel_path = f"{self._cycle_id}/artifacts/{entry.provenance_hash}.json"
@@ -519,7 +549,7 @@ class Ledger:
                         entry_hash, hypothesis_id, result, simulator_id, cycle_id,
                         has_dissent_flag, primary_uncertainty, surprise_bits, run_report_hash,
                         is_stale, created_at, json_path
-                    ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                     """,
                     (
                         entry.provenance_hash,
@@ -527,6 +557,7 @@ class Ledger:
                         entry.result.value,
                         entry.provenance.simulator_id,
                         self._cycle_id,
+                        int(has_dissent),
                         primary_uncertainty,
                         entry.surprise_bits,
                         entry.run_report_hash,
@@ -575,7 +606,7 @@ class Ledger:
                         ),
                     )
 
-                # Verdict references
+                # Verdict references — council_id resolved from the verdict JSON.
                 for v_hash in entry.council_verdict_hashes:
                     self._conn.execute(
                         """
@@ -583,7 +614,7 @@ class Ledger:
                             (entry_hash, verdict_hash, council_id)
                         VALUES (?, ?, ?)
                         """,
-                        (entry.provenance_hash, v_hash, "C1"),
+                        (entry.provenance_hash, v_hash, verdict_council_ids[v_hash]),
                     )
 
                 # Run report references
@@ -617,8 +648,111 @@ class Ledger:
         _fsync_dir(full_json_path.parent)
         _remove_dir_tree(stage_dir)
 
+        # Telemetry (spec §3.2 / §5.1 step 6). No-op until a cycle emitter is bound
+        # (soft dependency on spec 014); a missing sink never breaks the insert path.
+        telemetry.emit(
+            _EVENT_ENTRY_INSERTED,
+            {
+                "entry_hash": entry.provenance_hash,
+                "hypothesis_id": str(entry.hypothesis_id),
+                "result": entry.result.value,
+                "cycle_id": str(self._cycle_id),
+            },
+        )
+
         return entry.provenance_hash
 
+    # ------------- provenance projection helpers (§5.1) -------------
+
+    def _find_artifact_json(self, artifact_hash: str) -> Path | None:
+        """Locate a content-addressed artifact JSON anywhere under ``artifact_root``.
+
+        Artifacts persist as ``<artifact_root>/<cycle-id>/artifacts/<hash>.json`` (the
+        state machine's layout) — the cycle segment of a *referenced* artifact (a
+        verdict, a run report, an ExperimentSpec) is not known here, so the file is
+        located by its content-addressed name. Returns None if no such file exists.
+        """
+        matches = sorted(self._artifact_root.glob(f"*/artifacts/{artifact_hash}.json"))
+        return matches[0] if matches else None
+
+    def _compute_has_dissent(self, entry: EvidenceLedgerEntry) -> bool:
+        """True iff any referenced CouncilVerdict preserved a dissent (§4.1/§5.1 step 3).
+
+        Reads each verdict JSON from disk and inspects ``preserved_dissents``. A verdict
+        whose JSON is absent at insert time contributes no dissent signal (the deep
+        integrity check is `verify(deep=True)`); the projection records dissent only on
+        positive evidence so the flag never falsely reads "no dissent".
+        """
+        for v_hash in entry.council_verdict_hashes:
+            verdict = self._load_council_verdict(v_hash)
+            if verdict is not None and verdict.preserved_dissents:
+                return True
+        return False
+
+    def _lookup_council_id(self, verdict_hash: str) -> str:
+        """Resolve a verdict's ``council_id`` by reading its JSON (§5.1 step 5).
+
+        Falls back to ``"unknown"`` (never a fabricated "C1") when the verdict JSON is
+        not present at insert time, so an audit grouping by council can distinguish a
+        genuinely-unresolved ref from a real council attribution.
+        """
+        verdict = self._load_council_verdict(verdict_hash)
+        return str(verdict.council_id) if verdict is not None else "unknown"
+
+    def _load_council_verdict(self, verdict_hash: str) -> CouncilVerdict | None:
+        """Load + verify a referenced CouncilVerdict artifact, or None if absent/unreadable."""
+        path = self._find_artifact_json(verdict_hash)
+        if path is None:
+            return None
+        try:
+            verdict = CouncilVerdict.from_json(path.read_bytes())
+            verdict.verify_self()
+        except Exception as exc:  # noqa: BLE001 — unreadable ref is "absent" for projection
+            logger.debug("council verdict %s unreadable: %s", verdict_hash, exc)
+            return None
+        return verdict
+
+    def _resolve_experiment_spec(
+        self, entry: EvidenceLedgerEntry, observable: str
+    ) -> ExperimentSpec | None:
+        """Find the ExperimentSpec that originated ``entry`` for ``observable`` (§3).
+
+        The surrogate feature vector is extracted from the *originating* ExperimentSpec.
+        That spec is not referenced by hash on the entry, so it is located in the
+        entry's own cycle ``artifacts/`` directory (where the cycle persisted it) and
+        matched on ``hypothesis_id`` AND ``success_metric == observable``. Returns None
+        when no matching spec exists — the row is then not part of this observable's
+        training set (rather than being fabricated).
+        """
+        cursor = self._conn.cursor()
+        cursor.execute(
+            "SELECT json_path FROM entries WHERE entry_hash = ?", (entry.provenance_hash,)
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        artifacts_dir = (self._artifact_root / row["json_path"]).parent
+        if not artifacts_dir.is_dir():
+            return None
+        for path in sorted(artifacts_dir.glob("*.json")):
+            if path.name == "INDEX.json":
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(raw, dict) or raw.get("artifact_type") != "ExperimentSpec":
+                continue
+            if raw.get("hypothesis_id") != entry.hypothesis_id:
+                continue
+            if raw.get("success_metric") != observable:
+                continue
+            spec = ExperimentSpec.from_json(raw)
+            spec.verify_self()
+            return spec
+        return None
+
+    @_serialized
     def get_by_hash(
         self, entry_hash: ArtifactHash, allow_stale: bool = False
     ) -> EvidenceLedgerEntry:
@@ -657,6 +791,7 @@ class Ledger:
 
         return entry
 
+    @_serialized
     def get_by_id(self, hypothesis_id: HypothesisId) -> list[EvidenceLedgerEntry]:
         """Gets all entries for a given hypothesis ID, sorted newest first."""
         logger.info("get_by_id(hypothesis_id=%s)", hypothesis_id)
@@ -674,39 +809,63 @@ class Ledger:
                 continue
         return entries
 
+    @_serialized
     def query(self, q: LedgerQuery) -> list[EvidenceLedgerEntry]:
-        """Performs a filtered query of ledger entries."""
+        """Performs a filtered query of ledger entries.
+
+        All LedgerQuery fields are honored (AND-combined): hypothesis_id, result,
+        simulator_id, cycle_id, has_dissent, created_after/before, include_stale, plus
+        every order_by including ``citation_count_desc`` (ranked by reverse-citation
+        count via the entry_citations index).
+        """
         logger.info("query(q=%s)", q)
         cursor = self._conn.cursor()
 
-        sql = "SELECT entry_hash FROM entries WHERE 1=1"
+        # citation_count_desc needs the reverse-citation count per entry; the other
+        # orderings select from `entries` alone. A LEFT JOIN + GROUP BY gives the count
+        # while still selecting only matching entries.
+        rank_by_citations = q.order_by == "citation_count_desc"
+        if rank_by_citations:
+            sql = (
+                "SELECT e.entry_hash FROM entries AS e "
+                "LEFT JOIN entry_citations AS c ON c.cited_hash = e.entry_hash WHERE 1=1"
+            )
+            col = "e."
+        else:
+            sql = "SELECT entry_hash FROM entries AS e WHERE 1=1"
+            col = "e."
         params: list[Any] = []
 
         if not q.include_stale:
-            sql += " AND is_stale = 0"
+            sql += f" AND {col}is_stale = 0"
         if q.hypothesis_id:
-            sql += " AND hypothesis_id = ?"
+            sql += f" AND {col}hypothesis_id = ?"
             params.append(q.hypothesis_id)
         if q.result:
-            sql += " AND result = ?"
+            sql += f" AND {col}result = ?"
             params.append(q.result.value)
         if q.simulator_id:
-            sql += " AND simulator_id = ?"
+            sql += f" AND {col}simulator_id = ?"
             params.append(q.simulator_id)
         if q.cycle_id:
-            sql += " AND cycle_id = ?"
+            sql += f" AND {col}cycle_id = ?"
             params.append(q.cycle_id)
+        if q.has_dissent is not None:
+            sql += f" AND {col}has_dissent_flag = ?"
+            params.append(int(q.has_dissent))
         if q.created_after:
-            sql += " AND created_at >= ?"
+            sql += f" AND {col}created_at >= ?"
             params.append(q.created_after.isoformat())
         if q.created_before:
-            sql += " AND created_at <= ?"
+            sql += f" AND {col}created_at <= ?"
             params.append(q.created_before.isoformat())
 
-        if q.order_by == "created_at_desc":
-            sql += " ORDER BY created_at DESC"
+        if rank_by_citations:
+            sql += " GROUP BY e.entry_hash ORDER BY COUNT(c.citing_hash) DESC, e.created_at DESC"
         elif q.order_by == "created_at_asc":
-            sql += " ORDER BY created_at ASC"
+            sql += " ORDER BY e.created_at ASC"
+        else:
+            sql += " ORDER BY e.created_at DESC"
 
         sql += " LIMIT ?"
         params.append(q.limit)
@@ -722,6 +881,7 @@ class Ledger:
             self.get_by_hash(ArtifactHash(r[0]), allow_stale=q.include_stale) for r in rows
         ]
 
+    @_serialized
     def update_relitigate_status(
         self,
         entry_hash: ArtifactHash,
@@ -735,6 +895,7 @@ class Ledger:
             trigger_index,
             currently_satisfied,
         )
+        self._ensure_writable()
         with self._conn:
             self._conn.execute(
                 """
@@ -750,9 +911,11 @@ class Ledger:
                 ),
             )
 
+    @_serialized
     def mark_stale(self, entry_hash: ArtifactHash, reason: str, marked_by: str) -> None:
         """Flags an entry as stale, excluding it from default queries."""
         logger.info("mark_stale(entry_hash=%s)", entry_hash)
+        self._ensure_writable()
         with self._conn:
             self._conn.execute(
                 """
@@ -763,9 +926,11 @@ class Ledger:
                 (reason, marked_by, datetime.now(UTC).isoformat(), entry_hash),
             )
 
+    @_serialized
     def update_surprise(self, entry_hash: ArtifactHash, bits: float) -> None:
         """Writes/updates the surprise bits index on an entry."""
         logger.info("update_surprise(entry_hash=%s, bits=%f)", entry_hash, bits)
+        self._ensure_writable()
         cursor = self._conn.cursor()
         cursor.execute("SELECT 1 FROM entries WHERE entry_hash = ?", (entry_hash,))
         if not cursor.fetchone():
@@ -779,6 +944,7 @@ class Ledger:
 
     # ------------- Audit (C5 surface) -------------
 
+    @_serialized
     def top_cited_entries(self, k: int = 20, min_uncertainty: float = 0.0) -> list[AuditTopCited]:
         """Retrieves top cited entries for audit."""
         logger.info("top_cited_entries(k=%d)", k)
@@ -794,6 +960,7 @@ class Ledger:
             for r in rows
         ]
 
+    @_serialized
     def high_uncertainty_with_dependents(
         self,
         uncertainty_threshold: float,
@@ -815,6 +982,7 @@ class Ledger:
             for r in rows
         ]
 
+    @_serialized
     def top_high_surprise_with_dependents(self, k: int) -> list[AuditHighSurprise]:
         """Retrieves surprise × citation composite ranking list."""
         logger.info("top_high_surprise_with_dependents(k=%d)", k)
@@ -831,6 +999,7 @@ class Ledger:
             for r in rows
         ]
 
+    @_serialized
     def flagged_stale_entries(self) -> list[EvidenceLedgerEntry]:
         """Gets all stale entries (staleness gate explicitly bypassed for this read)."""
         logger.info("flagged_stale_entries")
@@ -841,27 +1010,110 @@ class Ledger:
 
     # ------------- Verification -------------
 
+    @_serialized
     def verify(self, entry_hash: ArtifactHash, deep: bool = False) -> None:
-        """Verifies the integrity of a stored entry."""
+        """Verify a stored entry's integrity (spec §2/§3/§5.3).
+
+        Shallow: re-read the entry JSON and recompute its provenance_hash (via
+        get_by_hash); a mismatch raises LedgerCorruption.
+
+        Deep (``deep=True``): additionally walk the integrity boundary — confirm every
+        referenced CouncilVerdict JSON and the RunReport JSON exist on disk under
+        artifact_root AND hash to their referenced hash. A dangling or tampered
+        reference raises LedgerCorruption (LOUD); a referenced-artifact integrity
+        failure poisons the entry and must never pass silently.
+        """
         logger.info("verify(entry_hash=%s, deep=%s)", entry_hash, deep)
-        # Fetching executes verify_self
-        self.get_by_hash(entry_hash)
+        # Shallow verify (recomputes the entry hash); allow_stale so a quarantined
+        # entry can still be integrity-checked during an audit.
+        entry = self.get_by_hash(entry_hash, allow_stale=True)
+        if not deep:
+            return
+
+        for v_hash in entry.council_verdict_hashes:
+            self._deep_verify_ref(v_hash, CouncilVerdict, "CouncilVerdict")
+        if entry.run_report_hash is not None:
+            self._deep_verify_ref(entry.run_report_hash, RunReport, "RunReport")
+
+    def _deep_verify_ref[DeepRefT: _ArtifactBase](
+        self, ref_hash: str, artifact_cls: type[DeepRefT], label: str
+    ) -> None:
+        """Confirm a referenced artifact JSON exists on disk and hashes to ``ref_hash``.
+
+        The integrity boundary for deep verify: a missing file, an unparseable/tampered
+        file, or a content hash that disagrees with the referenced hash all raise
+        LedgerCorruption (LOUD). Reusing load_artifact_verified gives a single
+        verify-on-read implementation (SSOT) and a uniform tamper signal.
+        """
+        path = self._find_artifact_json(ref_hash)
+        if path is None:
+            raise LedgerCorruption(
+                f"deep verify: referenced {label} {ref_hash} not found under "
+                f"{self._artifact_root}"
+            )
+        try:
+            artifact = load_artifact_verified(path, artifact_cls)
+        except Exception as exc:  # noqa: BLE001 — any load/verify failure is corruption
+            raise LedgerCorruption(
+                f"deep verify: referenced {label} {ref_hash} failed verification: {exc}"
+            ) from exc
+        if artifact.provenance_hash != ref_hash:
+            raise LedgerCorruption(
+                f"deep verify: {label} at {path} hashes to {artifact.provenance_hash}, "
+                f"referenced as {ref_hash}"
+            )
+
+    @_serialized
+    def find_orphan_artifacts(self) -> list[Path]:
+        """List EvidenceLedgerEntry JSON files under artifact_root with no DB row (§5.1).
+
+        The insert flow can leave a sidecar without a row only if a write crashed
+        between commit and publish (rare) or a dev hand-wrote one; `ledger verify
+        --orphans` surfaces them for recovery (re-insert) or cleanup. Only files whose
+        ``artifact_type`` is ``EvidenceLedgerEntry`` are considered — other artifact
+        types (verdicts, specs) legitimately live in the same directories without a
+        ledger row.
+        """
+        logger.info("find_orphan_artifacts()")
+        cursor = self._conn.cursor()
+        known = {row[0] for row in cursor.execute("SELECT entry_hash FROM entries").fetchall()}
+        orphans: list[Path] = []
+        for path in sorted(self._artifact_root.glob("*/artifacts/*.json")):
+            if path.name == "INDEX.json" or path.stem in known:
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, dict) and raw.get("artifact_type") == "EvidenceLedgerEntry":
+                orphans.append(path)
+        return orphans
 
     # ------------- Re-litigation -------------
 
+    @_serialized
     def evaluate_triggers(
         self,
         entry_hashes: Sequence[ArtifactHash] | None = None,
     ) -> list[TriggerEvaluationReport]:
-        """Evaluate relitigation triggers and persist the new satisfaction state.
+        """Re-run every relitigation check_fn and persist the new satisfaction state.
 
-        Re-litigation is a correctness boundary: it decides whether a prior finding
-        must be re-examined. A check that fails to evaluate is therefore surfaced
-        loudly — the offending trigger's last_error is persisted and a
-        RelitigateCheckFailed is raised — never collapsed to "state unchanged".
+        Spec §5.5/§6 relitigation semantics (keep-going, never abort):
+          - On a successful check, ``currently_satisfied`` is updated to the result and
+            ``last_error`` is cleared.
+          - On a check_fn ERROR (unknown check, or a check that raised), the trigger
+            KEEPS its prior ``currently_satisfied`` value (it is NOT flipped to True or
+            False), ``last_error`` is persisted, a ``factory.ledger.trigger_check_failed``
+            event is emitted, and the batch CONTINUES to the next trigger. The state
+            machine treats "error" as "not currently satisfied" for its G0 decision.
+
+        A failing check is an actionable signal for human review, never a reason to
+        abort the batch or to mistrust the entry. A single summary
+        ``factory.ledger.evaluate_triggers_complete`` event closes every run.
         """
         logger.info("evaluate_triggers(entry_hashes=%s)", entry_hashes)
-        reports = []
+        self._ensure_writable()
+        reports: list[TriggerEvaluationReport] = []
         cursor = self._conn.cursor()
 
         sql = (
@@ -888,24 +1140,54 @@ class Ledger:
                 new_state = evaluate_trigger_state(
                     e_hash, idx, check_fn, self._cycle_id, self._artifact_root
                 )
-            except Exception as e:
-                self._record_trigger_error(ArtifactHash(e_hash), idx, str(e))
-                raise RelitigateCheckFailed(
-                    f"Trigger {idx} on entry {e_hash} (check_fn={check_fn!r}) failed: {e}"
-                ) from e
+                err: str | None = None
+            except Exception as exc:  # noqa: BLE001 — keep-going: any check failure is non-fatal
+                err = f"{type(exc).__name__}: {exc}"
 
-            self.update_relitigate_status(ArtifactHash(e_hash), idx, new_state)
+            if err is None:
+                # Successful check: persist the freshly computed state, clear last_error.
+                self.update_relitigate_status(ArtifactHash(e_hash), idx, new_state)
+                persisted_state = new_state
+            else:
+                # Failed check: keep the prior state, record the error, emit telemetry,
+                # and continue with the rest of the batch.
+                self._record_trigger_error(ArtifactHash(e_hash), idx, err)
+                persisted_state = curr_sat
+                telemetry.emit(
+                    _EVENT_TRIGGER_CHECK_FAILED,
+                    {
+                        "entry_hash": str(e_hash),
+                        "trigger_index": int(idx),
+                        "check_fn": str(check_fn),
+                        "error": err,
+                    },
+                    level="warn",
+                )
+
             reports.append(
                 TriggerEvaluationReport(
                     entry_hash=ArtifactHash(e_hash),
                     trigger_index=idx,
                     condition=cond,
                     previous_state=curr_sat,
-                    new_state=new_state,
-                    error=None,
+                    new_state=persisted_state,
+                    error=err,
                 )
             )
 
+        telemetry.emit(
+            _EVENT_EVALUATE_TRIGGERS_COMPLETE,
+            {
+                "evaluated_count": len(reports),
+                "failed_count": sum(1 for rep in reports if rep.error is not None),
+                "flipped_to_true_count": sum(
+                    1
+                    for rep in reports
+                    if rep.error is None and not rep.previous_state and rep.new_state
+                ),
+                "cycle_id": str(self._cycle_id),
+            },
+        )
         return reports
 
     def _record_trigger_error(
@@ -927,41 +1209,85 @@ class Ledger:
 
     # ------------- Backup / Export -------------
 
+    @_serialized
     def export(self, dst: Path, output_format: Literal["jsonl"] = "jsonl") -> int:
-        """Exports ledger entries to a JSONL file."""
+        """Stream every entry to a deterministic JSONL dump (spec §5.8).
+
+        Each line is the full EvidenceLedgerEntry (read back through get_by_hash, so it
+        passes verification) plus a ``_ledger_state`` sidecar carrying the SQLite-only
+        mutable state: ``is_stale``, ``surprise_bits``, and the per-trigger evaluation
+        state (``currently_satisfied``/``last_evaluated_at``/``last_error``). Rows are
+        sorted by ``created_at`` then ``entry_hash`` so the dump is byte-deterministic
+        for a given DB state and a re-export round-trips identically.
+        """
         logger.info("export(dst=%s)", dst)
         if output_format != "jsonl":
             raise LedgerError(f"Unsupported export format: {output_format}")
         cursor = self._conn.cursor()
-        cursor.execute("SELECT entry_hash, is_stale, surprise_bits FROM entries")
+        cursor.execute(
+            "SELECT entry_hash, is_stale, surprise_bits FROM entries "
+            "ORDER BY created_at ASC, entry_hash ASC"
+        )
         rows = cursor.fetchall()
 
         count = 0
         with open(dst, "w", encoding="utf-8") as f:
             for r in rows:
-                entry = self.get_by_hash(ArtifactHash(r[0]))
+                entry = self.get_by_hash(ArtifactHash(r[0]), allow_stale=True)
                 payload = entry.model_dump(mode="json")
-                # Add private sidecar state
                 payload["_ledger_state"] = {
                     "is_stale": bool(r[1]),
                     "surprise_bits": r[2],
+                    "triggers": self._export_trigger_state(r[0]),
                 }
-                f.write(json.dumps(payload) + "\n")
+                f.write(json.dumps(payload, sort_keys=True) + "\n")
                 count += 1
         return count
 
-    def restore(self, src: Path, input_format: Literal["jsonl"] = "jsonl") -> int:
-        """Restores ledger entries from a JSONL file."""
+    def _export_trigger_state(self, entry_hash: str) -> list[dict[str, Any]]:
+        """Read the per-trigger mutable state for an entry, ordered by trigger_index."""
+        cursor = self._conn.cursor()
+        cursor.execute(
+            "SELECT trigger_index, currently_satisfied, last_evaluated_at, last_error "
+            "FROM relitigate_triggers WHERE entry_hash = ? ORDER BY trigger_index ASC",
+            (entry_hash,),
+        )
+        return [
+            {
+                "trigger_index": row["trigger_index"],
+                "currently_satisfied": bool(row["currently_satisfied"]),
+                "last_evaluated_at": row["last_evaluated_at"],
+                "last_error": row["last_error"],
+            }
+            for row in cursor.fetchall()
+        ]
+
+    @_serialized
+    def restore(
+        self,
+        src: Path,
+        input_format: Literal["jsonl"] = "jsonl",
+        deep_verify_sample: float = 0.05,
+    ) -> int:
+        """Rebuild a fresh DB from a JSONL dump (spec §5.8).
+
+        Refuses a non-empty DB (it would mix histories). For each line: re-validate the
+        artifact, re-verify its hash (via insert_entry), re-establish the stale flag,
+        surprise_bits, AND the per-trigger evaluation state from ``_ledger_state``.
+        After all inserts, runs shallow verify on every entry and deep verify on a
+        ``deep_verify_sample`` fraction (default 5%); a failure raises LedgerCorruption
+        and leaves the partial DB in place for inspection.
+        """
         logger.info("restore(src=%s)", src)
+        self._ensure_writable()
         if input_format != "jsonl":
             raise LedgerError(f"Unsupported restore format: {input_format}")
-        # Refuse non-empty
         cursor = self._conn.cursor()
         cursor.execute("SELECT COUNT(*) FROM entries")
         if cursor.fetchone()[0] > 0:
             raise LedgerError("Cannot restore onto a non-empty database.")
 
-        count = 0
+        restored_hashes: list[ArtifactHash] = []
         with open(src, encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -969,18 +1295,46 @@ class Ledger:
                 data = json.loads(line)
                 sidecar = data.pop("_ledger_state", {})
                 entry = EvidenceLedgerEntry.from_json(data)
-
-                # Insert entry
                 self.insert_entry(entry)
 
-                # Restore mutable sidecar state
                 if sidecar.get("is_stale"):
                     self.mark_stale(entry.provenance_hash, "Restored stale status", "restore_op")
                 if sidecar.get("surprise_bits") is not None:
                     self.update_surprise(entry.provenance_hash, sidecar["surprise_bits"])
-                count += 1
-        return count
+                for trig in sidecar.get("triggers", []):
+                    self._restore_trigger_state(entry.provenance_hash, trig)
+                restored_hashes.append(entry.provenance_hash)
 
+        # Post-restore integrity: shallow verify all; deep verify a sample (§5.8).
+        # deep_verify_sample=0.0 disables the deep pass (used when referenced artifacts
+        # — verdicts/reports — were not archived alongside the entry-only export).
+        for entry_hash in restored_hashes:
+            self.verify(entry_hash, deep=False)
+        if deep_verify_sample > 0.0 and restored_hashes:
+            sample_count = max(1, int(len(restored_hashes) * deep_verify_sample))
+            for entry_hash in restored_hashes[:sample_count]:
+                self.verify(entry_hash, deep=True)
+        return len(restored_hashes)
+
+    def _restore_trigger_state(self, entry_hash: ArtifactHash, trig: dict[str, Any]) -> None:
+        """Re-establish one trigger's mutable state from an export sidecar entry."""
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE relitigate_triggers
+                SET currently_satisfied = ?, last_evaluated_at = ?, last_error = ?
+                WHERE entry_hash = ? AND trigger_index = ?
+                """,
+                (
+                    int(bool(trig.get("currently_satisfied"))),
+                    trig.get("last_evaluated_at"),
+                    trig.get("last_error"),
+                    entry_hash,
+                    trig.get("trigger_index"),
+                ),
+            )
+
+    @_serialized
     def close(self) -> None:
         """Closes connection."""
         logger.info("close() called")

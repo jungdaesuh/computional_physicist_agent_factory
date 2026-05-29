@@ -1,0 +1,35 @@
+{
+  "artifact_type": "HypothesisSpec",
+  "created_at": "2026-05-23T12:00:00Z",
+  "provenance_hash": "0ac4963d473e38ea73b76c95efe8b33e9d8a306a4a8f6caca5d5391c8351ddb7",
+  "parent_hashes": [
+    "f4c7df3f8f37eb6b892d220d61850bd1a684d68c8224b4dc01ba49e9326b421e"
+  ],
+  "hypothesis_id": "HYP-001",
+  "parent_gap_hash": "f4c7df3f8f37eb6b892d220d61850bd1a684d68c8224b4dc01ba49e9326b421e",
+  "if_then": "If the 1D quantum harmonic oscillator is solved at omega=1, then the ground-state energy equals 0.5 hbar*omega.",
+  "measurable_metric": "ground_state_energy",
+  "expected_effect_size": 0.5,
+  "expected_effect_unit": "hartree",
+  "confidence_interval": [
+    0.49,
+    0.51
+  ],
+  "kill_criteria": [
+    "ground_state_energy deviates from 0.5 by more than 1e-2"
+  ],
+  "pre_registered_metric": "ground_state_energy",
+  "qualified_track": false,
+  "falsifiable_claim": {
+    "metric": "ground_state_energy",
+    "claimed_value": 0.5,
+    "tolerance": 0.01,
+    "tolerance_kind": "absolute",
+    "direction": "equals"
+  },
+  "control_parameters": {
+    "potential": "harmonic",
+    "omega": 1.0,
+    "box_length": 12.0
+  }
+}

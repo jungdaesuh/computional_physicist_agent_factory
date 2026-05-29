@@ -1,0 +1,107 @@
+# adapter_sandbox_imports.yaml — import allowlist for the TRUSTED FIRST-PARTY
+# solver child of the adapter SubprocessBackend.
+#
+# SECURITY BOUNDARY — read carefully:
+#   This file is a SEPARATE allowlist from config/sandbox_imports.yaml. The genver
+#   code-gen sandbox (which runs UNTRUSTED, LLM-authored Python) consults ONLY
+#   config/sandbox_imports.yaml and is NOT changed by this file. This file applies
+#   ONLY to the adapter's SubprocessBackend, which runs FIRST-PARTY, repo-authored,
+#   version-pinned, content-hashed solver code from factory/adapter/solvers/.
+#
+#   It is STRUCTURALLY IMPOSSIBLE for this allowlist to apply to the genver child:
+#   factory.genver.sandbox.run_in_sandbox takes the allowlist file as an explicit
+#   per-call `allowlist_path` argument. genver always passes config/sandbox_imports.yaml;
+#   the adapter SubprocessBackend always passes THIS file. There is no shared global —
+#   the path is chosen at the call site. The two files MUST stay disjoint by construction.
+#
+#   ISOLATION POSTURE (per W2 risk-decision #3, APPROVED): the solver child here runs
+#   FIRST-PARTY numeric code, so a wider import surface than the untrusted code-gen list
+#   is acceptable. On macOS the genver sandbox isolation is DEGRADED by design (the
+#   production Linux container is the real outer boundary); the in-process backend is the
+#   primary Phase-A path and the subprocess backend is the out-of-process variant. The
+#   non-`numpy`/`scipy` entries below are the DETERMINISTIC import closure that pinned
+#   numpy/scipy (1.17.1) + json/hashlib pull in when the solver subpackages run inside
+#   the child (verified as a fixpoint by re-running the real driver until no new import
+#   is requested). They are scipy/stdlib closure, NOT solver-executed network calls — the
+#   numeric solvers issue no socket, subprocess, or filesystem-escape operations.
+#
+# Format: an `allowed:` key followed by `  - name` list items (parsed by the sandbox
+# child's hand-rolled YAML subset reader; same format as the genver file).
+
+# --- Pure-stdlib computation / data shaping (no I/O escape surface) ---------
+allowed:
+  - math
+  - cmath
+  - statistics
+  - decimal
+  - fractions
+  - itertools
+  - functools
+  - operator
+  - collections
+  - dataclasses
+  - enum
+  - typing
+  - types
+  - numbers
+  - string
+  - re
+  - inspect
+  - warnings
+  - json
+  - hashlib
+  - time
+  - contextlib
+  - abc
+  - logging
+  - sys
+  - traceback
+  - pathlib
+  - os
+
+# --- importlib: REQUIRED so the trusted driver can load a first-party solver
+#     module by absolute file path. NOT present on the genver (untrusted) list.
+  - importlib
+
+# --- Scientific stack (the trusted solver's real toolbox) -------------------
+  - numpy
+  - scipy
+
+# --- Stdlib C-accelerators + format/crypto/help helpers in the json/hashlib +
+#     scipy serialization closure (pinned-interpreter fixpoint; stdlib only) -----
+  - _blake2
+  - _colorize
+  - _decimal
+  - _hashlib
+  - _heapq
+  - _json
+  - _pyrepl
+  - _string
+  - argparse
+  - atexit
+  - base64
+  - binascii
+  - concurrent
+  - copy
+  - difflib
+  - email
+  - fileinput
+  - gc
+  - gettext
+  - heapq
+  - hmac
+  - ipaddress
+  - pkgutil
+  - pprint
+  - pydoc
+  - secrets
+  - unittest
+  - urllib
+  - zipfile
+
+# --- numpy/scipy-internal top-level helpers (C-extension dispatch + optional
+#     accelerators that scipy.linalg / scipy.integrate reference) ---------------
+  - charset_normalizer
+  - scikits
+  - sksparse
+  - uarray

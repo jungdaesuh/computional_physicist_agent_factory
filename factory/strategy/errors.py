@@ -48,6 +48,17 @@ class BehaviorDescriptorMissing(StrategyArchiveError):
     pass
 
 
+class BehaviorDescriptorCorrupt(StrategyArchiveError):
+    """Raised when a persisted behavior_descriptor_json cannot be parsed/validated.
+
+    A NULL descriptor means "not yet backfilled" (handled silently); a stored but
+    unparseable descriptor is a stored-state integrity defect, surfaced loudly rather
+    than masked into an empty descriptor that would zero novelty and drop the cell.
+    """
+
+    pass
+
+
 class GuideLLMRefusal(StrategyArchiveError):
     """Raised when GuideLLM refuses or gets safety-filtered twice on a prompt."""
 

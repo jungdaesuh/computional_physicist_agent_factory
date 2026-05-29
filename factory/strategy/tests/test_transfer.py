@@ -65,8 +65,8 @@ def test_transfer_priors_from_success(db_conn: sqlite3.Connection) -> None:
     )
     db_conn.commit()
 
-    # Transfer from problem 'stellarator-mhd' (experiment 1) to experiment 2
-    transfer_priors_from(db_conn, dest_experiment_id=2, source_problem_id="stellarator-mhd", k=5)
+    # Transfer from source experiment 1 (by id, per spec §3/§5.7) to experiment 2
+    transfer_priors_from(db_conn, dest_experiment_id=2, source_experiment_id=1, k=5)
 
     # Check that strategy was copied to experiment 2
     row = cursor.execute(
