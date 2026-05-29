@@ -274,6 +274,10 @@ class OpenRouterResponse:
     input_tokens: int
     output_tokens: int
     cost_usd: float
+    # The provider's completion stop reason ("stop" = finished, "length" = cut off at
+    # max_tokens, ...). None means "not reported / replayed" and is treated as complete.
+    # Consumers that must not ship a truncated body (e.g. the RAG writer) guard on it.
+    finish_reason: str | None = None
 
     def to_transcript_entry(self) -> TranscriptEntry:
         """Serialize to the ``FileClient`` replay shape (cost is recomputed on replay).
@@ -519,6 +523,7 @@ class OpenRouterClient:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_usd=cost,
+            finish_reason=response.choices[0].finish_reason,
         )
 
     def _classify_failure(self, model: str, exc: APIError) -> _RetryDecision:

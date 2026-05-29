@@ -1,5 +1,5 @@
 name: spatial_rotation
-transform_fn: factory.validation.symmetries.classical:rotate_frame
+transform_fn: rotate_frame
 expected_invariant: null
 seed: 2002
 notes: A rigid rotation of the orbital plane leaves the energy drift invariant.

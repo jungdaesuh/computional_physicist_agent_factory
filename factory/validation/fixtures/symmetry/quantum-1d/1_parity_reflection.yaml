@@ -1,5 +1,5 @@
 name: parity_reflection
-transform_fn: factory.validation.symmetries.quantum:reflect_x
+transform_fn: reflect_x
 expected_invariant: null
 seed: 1001
 notes: Parity x->-x leaves the bound-state energy invariant for a symmetric potential.

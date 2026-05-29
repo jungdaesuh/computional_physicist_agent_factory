@@ -1,13 +1,11 @@
 # errors.py — Module-specific errors for literature
 #
-# Defines the exception hierarchy for literature. All exceptions must inherit
-# from FactoryError.
+# Defines the exception hierarchy for literature. All exceptions inherit from the
+# ONE canonical `factory.artifacts.FactoryError` (SSOT) so a system-wide
+# `except FactoryError` dispatch (telemetry, fidelity, C5) genuinely catches them —
+# a module-local `FactoryError` base would silently escape that dispatch.
 
-
-class FactoryError(Exception):
-    """Base exception class for the factory."""
-
-    pass
+from factory.artifacts import FactoryError
 
 
 class LiteratureError(FactoryError):

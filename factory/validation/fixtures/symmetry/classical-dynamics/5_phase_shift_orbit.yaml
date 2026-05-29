@@ -1,5 +1,5 @@
 name: phase_shift_orbit
-transform_fn: factory.validation.symmetries.classical:shift_anomaly
+transform_fn: shift_anomaly
 expected_invariant: null
 seed: 2005
 notes: Shifting the orbital phase (mean anomaly) leaves the per-period drift invariant.

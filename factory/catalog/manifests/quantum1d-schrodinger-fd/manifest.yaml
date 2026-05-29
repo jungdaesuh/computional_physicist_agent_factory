@@ -22,9 +22,9 @@ container_recipe:
   smoke_test_target: /opt/sim/smoke/run.py
 cross_simulator_equivalence_map:
 - cross_simulator_id: quantum1d-schrodinger-numerov
-  notes: 'Historical agreement (this host 2026-05-29): FD E0=0.500003, Numerov E0=0.5000000
-    on the harmonic well; agree within 1e-4 relative. Tolerance = looser of the two
-    smoke tolerances (FD grid-limited 1e-4).'
+  notes: 'FD (finite-difference eigensolve) and Numerov (shooting) independently compute
+    the harmonic-well ground-state energy and agree within 1e-4 relative; the FD value
+    is grid-limited (~1e-4). Tolerance = looser of the two smoke tolerances.'
   observable: ground_state_energy
   tolerance: 0.0001
   tolerance_kind: relative
@@ -110,7 +110,7 @@ maintenance_signal:
   last_observed_at: '2026-05-29T00:00:00Z'
   latest_stable_tag: v1.17.1
   upstream_repo_url: https://github.com/scipy/scipy
-manifest_hash: 11622d8b0c3128936e513bddcc2531efe0151a7546f79aa1f1cda5e0f1e4507d
+manifest_hash: 1ab82cc06e4f7d3e67ac969e8e10a3f6b22c6caef7a20ddc92eeba9323c14de5
 schema_version: '1.0'
 simulator_id: quantum1d-schrodinger-fd
 subprocess_recipe: null

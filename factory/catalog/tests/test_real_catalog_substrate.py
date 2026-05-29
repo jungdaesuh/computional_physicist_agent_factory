@@ -104,8 +104,9 @@ def test_three_equivalence_pairs_persist_bidirectionally(tmp_path: Path) -> None
         # both directions present
         assert (observable, sim_a) in directed
         assert (observable, sim_b) in directed
-        # historical agreement measurement recorded
-        assert any(p.notes and "Historical agreement" in p.notes for p in pairs)
+        # every equivalence pair records an informative (non-empty) agreement note —
+        # behavior ("the map is content-ful"), not a brittle pinned phrase
+        assert all(p.notes and p.notes.strip() for p in pairs)
 
 
 def test_real_smoke_fails_loud_on_reference_drift(tmp_path: Path) -> None:

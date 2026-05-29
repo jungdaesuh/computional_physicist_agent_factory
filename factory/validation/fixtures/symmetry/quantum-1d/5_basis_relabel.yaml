@@ -1,5 +1,5 @@
 name: basis_relabel
-transform_fn: factory.validation.symmetries.quantum:relabel_basis
+transform_fn: relabel_basis
 expected_invariant: null
 seed: 1005
 notes: Relabelling degenerate basis functions leaves the ground-state energy invariant.

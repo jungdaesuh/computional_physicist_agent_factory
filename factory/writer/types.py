@@ -62,7 +62,9 @@ class WriterConfig:
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     drafting_model_id: str = "google/gemini-3.5-flash"
     safety_cost_cap_usd: float = 2.00
-    max_section_tokens: int = 1024  # output cap per section LLM call
+    max_section_tokens: int = 4096  # output cap per section LLM call (fits a full
+    # paper section incl. a multi-citation Related Work; a draft that still hits this
+    # cap is rejected loudly by the finish_reason guard, never silently truncated)
     sections: Sequence[str] = DEFAULT_SECTIONS
     omit_negative_result_section_if_passed: bool = True
     allow_empty_related_work: bool = False  # permissive degraded mode (§6)

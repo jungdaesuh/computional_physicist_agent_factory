@@ -1,5 +1,5 @@
 name: galilean_offset
-transform_fn: factory.validation.symmetries.classical:translate_origin
+transform_fn: translate_origin
 expected_invariant: null
 seed: 2004
 notes: A coordinate-origin translation leaves the energy drift invariant.

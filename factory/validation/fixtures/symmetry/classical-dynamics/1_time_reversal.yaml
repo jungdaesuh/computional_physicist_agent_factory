@@ -1,5 +1,5 @@
 name: time_reversal
-transform_fn: factory.validation.symmetries.classical:reverse_time
+transform_fn: reverse_time
 expected_invariant: null
 seed: 2001
 notes: Time reversal t->-t leaves the conserved orbital energy drift invariant.

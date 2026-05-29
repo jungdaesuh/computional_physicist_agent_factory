@@ -73,8 +73,8 @@ scenarios:
   # which now routes through G5 — the Negative-Result Writer gate — before the falsified
   # terminal). Together with `published_external` (every pass route), `qualified_track`
   # (G2 qualified), `ood_escalation` (G3 ood_escalation), `inconclusive` (G4
-  # inconclusive), and `reject_at_g5` (G5 inconclusive), these cover all 22 (gate,
-  # outcome) pairs in gate_routes.yaml.
+  # inconclusive), `reject_at_g5` (G5 inconclusive), and `park_at_g6` (G6 parked),
+  # these cover all 23 (gate, outcome) pairs in gate_routes.yaml.
   # ----------------------------------------------------------------------
 
   # G0 fail -> terminate_parked_for_scope_expansion.
@@ -155,3 +155,18 @@ scenarios:
     G4: {outcome: pass}
     G5: {outcome: pass}
     G6: {outcome: fail, notes: "mock G6 internal only"}
+
+  # G6 parked (NO operator decision) -> terminate_published_internal_only: the finding
+  # is internally published and external release is withheld pending a human decision —
+  # NEVER an external publish, and never an uncaught crash. (Prior to the parked-route
+  # fix the run loop raised GateRouteUndefined here.)
+  park_at_g6:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: pass}
+    G2: {outcome: pass}
+    G2.5: {outcome: pass}
+    G3: {outcome: pass}
+    G4: {outcome: pass}
+    G5: {outcome: pass}
+    G6: {outcome: parked, notes: "mock G6 no operator decision -> internal only"}

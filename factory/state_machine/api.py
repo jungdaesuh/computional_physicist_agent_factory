@@ -40,6 +40,7 @@ from typing import Protocol
 
 import yaml
 
+from factory.adapter.errors import AdapterContractViolation, AdapterError
 from factory.artifacts import (
     ArtifactHash,
     Budget,
@@ -62,10 +63,21 @@ from factory.artifacts import (
     write_json_atomic,
 )
 from factory.budget import AggregateCapTriggered, BudgetExhausted, ReservationExpired
+from factory.council import CouncilError
+from factory.fidelity.errors import FidelityError, LadderEmpty, TierOutOfOrder
 from factory.genver import GenVerError
 from factory.ledger import Ledger
+from factory.literature.config.policy import PolicyConfigError
+from factory.literature.errors import (
+    GraphStoreCorruption,
+    LiteratureError,
+    OpenAlexAuthError,
+    OpenAlexPermanentError,
+)
+from factory.llm_client import TransientAPIError
 from factory.module_contracts import ModuleContract
 from factory.paths import config_file
+from factory.selector.errors import SelectorConfigError, SelectorError
 from factory.state_machine.c5 import (
     C5CadenceResult,
     DomainShift,
@@ -117,6 +129,7 @@ from factory.state_machine.types import (
     gap_hypothesis_fingerprint,
 )
 from factory.telemetry import EventRegistry, TelemetryEmitter
+from factory.writer.errors import CitationFabrication, NoCouncilVerdictsToEmbed, WriterError
 
 logger = logging.getLogger("factory.state_machine.api")
 
@@ -528,6 +541,26 @@ class StateMachine:
                 # Upstream gate failed to persist a required input -> inconclusive.
                 logger.info("missing artifact at %s: %s", current.value, exc)
                 terminal = TerminalState.INCONCLUSIVE
+                break
+            except _GATE_EXECUTION_FAULTS as exc:
+                # A per-cycle execution fault (council exhausted/refused, transient
+                # literature/LLM API failure, simulator-adapter run failure, operational
+                # writer/selector failure): route THIS cycle to a documented terminal and
+                # let the autonomous factory continue — never crash the run loop on a
+                # transient vendor fault (spec §6). But a config/auth, integrity, or
+                # state-machine-bug fault that merely subclasses one of these bases is NOT
+                # a per-cycle condition — it re-raises LOUD (see _LOUD_FAULTS) so a
+                # misconfiguration, a fabrication, a corrupted cache, or an orchestration
+                # bug fails fast and is never absorbed into an intractable terminal.
+                if isinstance(exc, _LOUD_FAULTS):
+                    raise
+                logger.warning(
+                    "gate execution fault at %s: %s: %s",
+                    current.value,
+                    type(exc).__name__,
+                    exc,
+                )
+                terminal = TerminalState.INTRACTABLE
                 break
 
             self._persist_gate_result(result)
@@ -1388,6 +1421,68 @@ _BUDGET_CAP_ERRORS: tuple[type[Exception], ...] = (
     BudgetExhausted,
     AggregateCapTriggered,
     ReservationExpired,
+)
+
+# Per-cycle EXECUTION faults a gate body can raise that mean "this hypothesis cycle
+# cannot be carried to a decision" — an exhausted/refused LLM council, an OpenAlex /
+# literature API failure, a simulator-adapter failure, a writer failure, a selector
+# failure, or a transient LLM transport fault. An autonomous factory MUST route these
+# to a documented terminal (terminate_intractable, spec §6) and continue with the next
+# hypothesis — never crash the whole run loop on a transient vendor 429. This mirrors
+# the GenVerError treatment; the fault is logged at WARNING and recorded on the
+# terminal entry's notes (traceable, not silently absorbed).
+#
+# These are caught as BROAD module bases for simplicity; the handler then RE-RAISES
+# the `_LOUD_FAULTS` carve-out below. Anything NOT in that carve-out is a genuine
+# transient/per-cycle fault (LLM/council exhaustion, a transient API failure, a
+# simulator-adapter run failure, an operational writer/selector failure) and is the
+# intended intractable route.
+#
+# Deliberately EXCLUDED so they stay LOUD and propagate untouched (not even caught):
+# artifact tamper (ArtifactProvenanceMismatch / *ValidationError), an undefined route
+# (GateRouteUndefined), ledger/budget corruption, and OpenRouterAuthError (NOT a
+# TransientAPIError). TransientAPIError covers only retry-exhausted transient transport
+# (rate-limit / connect).
+_GATE_EXECUTION_FAULTS: tuple[type[Exception], ...] = (
+    CouncilError,
+    WriterError,
+    LiteratureError,
+    AdapterError,
+    SelectorError,
+    TransientAPIError,
+    FidelityError,
+)
+# Faults that subclass an execution-fault base but MUST NOT be absorbed into a per-cycle
+# terminal — the handler re-raises them so they fail fast and loud. Three classes, each
+# the wrong thing to silently route to intractable:
+#   - CONFIG/AUTH (operator misconfiguration): OpenAlexAuthError, OpenAlexPermanentError
+#     (literature), PolicyConfigError (literature traversal policy), SelectorConfigError
+#     (selector weights). Consistent with OpenRouterAuthError staying loud on the LLM side.
+#   - INTEGRITY / corruption (never define away — SOFTWARE_DESIGN integrity boundary):
+#     CitationFabrication (writer, SPEC §9 RAG-is-local-only), GraphStoreCorruption
+#     (literature cache).
+#   - STATE-MACHINE / ADAPTER / LADDER BUG (a should-never-happen invariant violation —
+#     abort and notify the operator): NoCouncilVerdictsToEmbed (G5 invoked the Writer
+#     before C3+C4 ran, spec-011 §6); AdapterContractViolation (an adapter emitted output
+#     violating its declared run-artifact contract — a code bug, spec-006 §"code-bug");
+#     LadderEmpty / TierOutOfOrder (a malformed ExperimentSpec ladder or a scheduler
+#     driven out of order — a build/orchestration bug, spec-017).
+# The Council family has no config/integrity/bug subclass — every member is a genuine
+# per-cycle execution fault. The remaining Adapter faults (AdapterRuntimeFailure,
+# AdapterNotRegistered, SimulatorConfigInvalid) and Fidelity faults (AdapterRunFailed,
+# TierBudgetExhausted, SurrogatePredictionUnavailable, MetricMissing) ARE per-cycle
+# (a simulator that fails/can't-run this hypothesis) and correctly route to intractable.
+_LOUD_FAULTS: tuple[type[Exception], ...] = (
+    OpenAlexAuthError,
+    OpenAlexPermanentError,
+    PolicyConfigError,
+    SelectorConfigError,
+    CitationFabrication,
+    GraphStoreCorruption,
+    NoCouncilVerdictsToEmbed,
+    AdapterContractViolation,
+    LadderEmpty,
+    TierOutOfOrder,
 )
 
 

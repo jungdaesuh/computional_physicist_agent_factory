@@ -19,8 +19,15 @@ from factory.writer.errors import CitationFabrication
 from factory.writer.types import CitationAuditReport, ContextBundle
 
 # Matches \cite, \citep, \citet, \citealp ... with one brace group of comma-joined
-# keys (e.g. \citep{a, b}). Optional [..] pre/post notes are skipped.
-_CITE_RE = re.compile(r"\\cite[a-zA-Z]*\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}")
+# keys (e.g. \citep{a, b}). Optional [..] pre/post notes are skipped. The key group
+# is `[^}\\]*` — it excludes the close brace AND the backslash: a BibTeX key never
+# contains a backslash, so excluding it stops a TRUNCATED `\cite{key` (an LLM section
+# cut off mid-citation by a token cap) from greedily swallowing a following LaTeX
+# command (e.g. an appended `\marginpar{...}`) up to the next `}` and manufacturing a
+# bogus key. A dangling unclosed cite then matches nothing (correct: a torn citation
+# is not a real one); the truncation itself is caught loudly upstream by the
+# finish_reason guard in `SectionDrafter.draft`.
+_CITE_RE = re.compile(r"\\cite[a-zA-Z]*\s*(?:\[[^\]]*\]\s*){0,2}\{([^}\\]*)\}")
 # A full 64-hex provenance hash (an internal Ledger reference key).
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 

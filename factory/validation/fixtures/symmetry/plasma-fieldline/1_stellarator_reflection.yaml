@@ -1,5 +1,5 @@
 name: stellarator_reflection
-transform_fn: factory.validation.symmetries.plasma:stellarator_symmetry
+transform_fn: stellarator_symmetry
 expected_invariant: null
 seed: 3001
 notes: Stellarator-symmetric reflection leaves the rotational transform iota invariant.

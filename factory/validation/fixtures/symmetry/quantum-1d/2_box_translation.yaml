@@ -1,5 +1,5 @@
 name: box_translation
-transform_fn: factory.validation.symmetries.quantum:translate_box
+transform_fn: translate_box
 expected_invariant: null
 seed: 1002
 notes: A rigid shift of the Dirichlet box leaves the eigenvalue invariant.

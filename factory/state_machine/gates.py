@@ -1168,9 +1168,13 @@ def _write_run_report(
 
     The Writer is the injected ``deps.writer_factory`` (live: a real Writer over the
     cycle's PaperStore + Ledger + LLM client); absent a factory a fixture writer
-    grounded on the cycle's PaperStore is built so the gate is still real. A
-    ``WriterError`` is NOT swallowed — it propagates so the orchestrator surfaces it,
-    never a hardcoded near-empty draft into the human gate (the W-5 integrity hole).
+    grounded on the cycle's PaperStore is built so the gate is still real. This gate
+    body NEVER swallows a ``WriterError`` — it propagates to ``run_cycle``, never a
+    hardcoded near-empty draft into the human gate (the W-5 integrity hole). The
+    orchestrator then splits it (``api.py`` ``_LOUD_FAULTS``): an INTEGRITY/bug writer
+    fault (``CitationFabrication`` — a fabricated citation; ``NoCouncilVerdictsToEmbed``
+    — a G5-before-C3/C4 orchestration bug) re-raises LOUD, while an operational writer
+    fault (empty store, context overflow) routes the cycle to ``terminate_intractable``.
     """
     writer = deps.writer_factory(ctx) if deps.writer_factory is not None else _fixture_writer(ctx)
     return writer.write_report(
@@ -1244,16 +1248,25 @@ def _preliminary_ledger_entry(
 
 
 def _run_g6(ctx: GateContext, _deps: LiveGateDeps) -> GateResult:
-    """G6 human-approval gate: read the operator's persisted signed decision (RISK-8).
+    """G6 human-approval gate: read the operator's persisted decision (RISK-8).
 
-    NEVER auto-passes. Reads the persisted G6 FactoryControlEvent (event_type
-    approve/reject, target_id == cycle_id) that the operator's http layer wrote
-    (cross-module contract #5). A signed approval -> PASS (->
-    terminate_published_external); a rejection -> FAIL (->
-    terminate_published_internal_only); NO decision yet -> PARKED (the cycle awaits
-    human action; the run loop has no `parked` route at G6, so the orchestrator
-    surfaces it as awaiting — it is explicitly NOT a pass). A pure check gate:
-    no artifact emitted.
+    NEVER auto-publishes externally. Reads the persisted G6 FactoryControlEvent
+    (event_type approve/reject, target_id == cycle_id) that the operator authors
+    through the token-authenticated operator HTTP layer (cross-module contract #5). An
+    approval -> PASS (-> terminate_published_external); a rejection -> FAIL (->
+    terminate_published_internal_only); NO decision yet -> PARKED, which the route
+    table (gate_routes.yaml) maps to terminate_published_internal_only: the finding is
+    INTERNALLY published and external release is WITHHELD pending a human decision —
+    explicitly NOT an external publish, and never an uncaught crash. A pure check
+    gate: no artifact emitted.
+
+    Trust boundary (P6): the decision's integrity rests on (1) write access to
+    `runs/_control/events/` and (2) the operator HTTP layer's bearer-token auth; the
+    autonomous loop never writes a FactoryControlEvent, so it cannot self-approve.
+    Cryptographic operator-binding of the event (an asymmetric signature the
+    autonomous process cannot forge) is a documented Phase-B hardening, not a Phase-A
+    requirement — Phase A's guarantee is that no automated path reaches
+    terminate_published_external without an operator-authored approve event.
     """
     _load_input(ctx, "RunReport", RunReport)  # require the report exists + verifies
     decision = _latest_g6_decision(ctx.run_dir, str(ctx.cycle_id))
@@ -1263,7 +1276,10 @@ def _run_g6(ctx: GateContext, _deps: LiveGateDeps) -> GateResult:
             GateOutcome.PARKED,
             output_artifact_hash=None,
             cost_usd=0.0,
-            notes="G6 awaiting operator decision (no signed approve/reject event found)",
+            notes=(
+                "G6 awaiting operator decision (no approve/reject event found): "
+                "internally published, external release withheld"
+            ),
         )
     outcome = GateOutcome.PASS if decision.event_type == "approve" else GateOutcome.FAIL
     return _terminate_result(

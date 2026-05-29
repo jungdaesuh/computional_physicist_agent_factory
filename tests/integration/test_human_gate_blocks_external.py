@@ -5,19 +5,17 @@
 # FULLY-AUTONOMOUS cycle (the unmodified `build_live_dispatchers` G0->G6 on the
 # harmonic-oscillator hypothesis, real validation/ledger, mock-LLM councils) to the G6
 # human gate under three operator-decision conditions and asserts the OBSERVABLE
-# consequence: no signed decision blocks (no external emission, no terminal entry); an
-# explicit approve releases externally; an explicit reject confines the finding to the
-# internal ledger. The gate is proven NOT auto-passable — and proven so on the SAME
-# autonomous path the capstone publishes through (no thin G2.5/G4 dispatcher).
+# consequence: no decision confines the finding INTERNALLY (internally published, NO
+# external emission, never a crash); an explicit approve releases externally; an
+# explicit reject also confines internally. The gate is proven NOT auto-passable — and
+# proven so on the SAME autonomous path the capstone publishes through (no thin
+# G2.5/G4 dispatcher).
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from factory.artifacts import EvidenceResult, RunReport
-from factory.state_machine.errors import GateRouteUndefined
 from factory.state_machine.types import TerminalState
 from tests.integration._e2e_factory import (
     autonomous_dispatchers,
@@ -33,42 +31,45 @@ def _drive_to_g6(tmp_path: Path, cycle_id: str):  # type: ignore[no-untyped-def]
     return build_machine(tmp_path, cycle_id, _SEED_QUERY, dispatchers=dispatchers)
 
 
-def test_no_operator_decision_parks_and_emits_nothing_external(tmp_path: Path) -> None:
-    """A cycle reaching G6 with NO signed decision PARKS — no external emission at all.
+def test_no_operator_decision_confines_internally(tmp_path: Path) -> None:
+    """A cycle reaching G6 with NO operator decision confines the finding INTERNALLY.
 
-    The G6 dispatcher returns PARKED when no signed approve/reject event exists, and
-    `gate_routes.yaml` has NO `parked` route at G6 (only pass/fail), so the cycle
-    cannot resolve a terminal — it surfaces `GateRouteUndefined("...G6...parked")`
-    ("awaiting", explicitly NOT a pass). The OBSERVABLE proof that nothing leaked: no
-    terminal EvidenceLedgerEntry is written, and the only RunReport on disk is
-    `g6_approved=False`. There is no path from "no decision" to an external preprint.
+    The G6 dispatcher returns PARKED when no approve/reject event exists, and
+    `gate_routes.yaml` routes G6 `parked -> terminate_published_internal_only`: the
+    finding is INTERNALLY published (internal publication is unsupervised, SPEC §1.6)
+    and external release is WITHHELD pending a human decision. It is NEVER an external
+    publish, and — critically — never an uncaught crash (the prior build raised
+    `GateRouteUndefined` here, which would kill an autonomous multi-cycle run AND lose
+    the internal finding). The drafted RunReport stays `g6_approved=False`.
     """
     machine, gap, _ledger = _drive_to_g6(tmp_path, "gate-park")
 
-    with pytest.raises(GateRouteUndefined, match="G6"):
-        machine.run_cycle(gap)  # no write_g6_decision: the gate has nothing to read
+    entry = machine.run_cycle(gap)  # no write_g6_decision: the gate has nothing to read
 
-    # No terminal entry was emitted (the cycle is parked awaiting a human), and the
-    # drafted report was never marked approved — nothing crossed the external boundary.
-    assert _evidence_entry_count(tmp_path / "gate-park") == 0
+    # Confined internally (recorded, per §1.6), not externally released, not crashed.
+    assert entry.terminal_state == TerminalState.PUBLISHED_INTERNAL_ONLY.value
+    assert entry.result is EvidenceResult.PASSED
+    # The internal finding IS durably recorded, and the drafted report was never marked
+    # approved — nothing crossed the external boundary.
+    assert _evidence_entry_count(tmp_path / "gate-park") == 1
     reports = _run_reports(tmp_path / "gate-park")
     assert reports, "G5 should have drafted a RunReport before the human gate"
     assert all(r.g6_approved is False for r in reports)
 
 
-def test_no_operator_decision_leaves_no_external_terminal(tmp_path: Path) -> None:
-    """The parked cycle never reaches PUBLISHED_EXTERNAL (the external terminal).
+def test_no_operator_decision_never_reaches_external_terminal(tmp_path: Path) -> None:
+    """The undecided cycle confines to internal-only, never PUBLISHED_EXTERNAL.
 
-    A second, narrower assertion on the same condition: even though the validation
-    PASSED (the finding is publishable), the absence of a human signature means the
-    cycle never reaches `terminate_published_external`. Autonomy stops at the gate.
+    A second, narrower assertion on the same condition: even though validation PASSED
+    (the finding is publishable), the absence of a human approval means the cycle
+    terminates `published_internal_only`, never `terminate_published_external`.
+    Autonomy stops at the external boundary.
     """
     machine, gap, _ledger = _drive_to_g6(tmp_path, "gate-noext")
 
-    with pytest.raises(GateRouteUndefined):
-        machine.run_cycle(gap)
+    entry = machine.run_cycle(gap)
 
-    # No EvidenceLedgerEntry exists, so in particular none with the external terminal.
+    assert entry.terminal_state == TerminalState.PUBLISHED_INTERNAL_ONLY.value
     terminals = _terminal_states(tmp_path / "gate-noext")
     assert TerminalState.PUBLISHED_EXTERNAL.value not in terminals
 
@@ -108,18 +109,17 @@ def test_explicit_reject_confines_to_internal_ledger(tmp_path: Path) -> None:
     assert entry.result is EvidenceResult.PASSED
 
 
-def test_approve_is_the_only_difference_between_external_and_parked(tmp_path: Path) -> None:
-    """The SAME cycle parks without a decision and publishes externally with approve.
+def test_approve_is_the_only_difference_between_external_and_internal(tmp_path: Path) -> None:
+    """The SAME cycle confines internally without a decision and externally with approve.
 
-    Runs the identical hypothesis twice: the first with no decision (parks, raises,
-    emits nothing external) and the second with a signed approve (external). The only
-    variable is the human signature — proving the gate, not the factory, owns the
-    external-release decision.
+    Runs the identical hypothesis twice: the first with no decision (confined to the
+    internal ledger, no external emission) and the second with a signed approve
+    (external). The only variable is the human approval — proving the gate, not the
+    factory, owns the external-release decision.
     """
-    parked_machine, parked_gap, _l1 = _drive_to_g6(tmp_path, "gate-cmp-park")
-    with pytest.raises(GateRouteUndefined):
-        parked_machine.run_cycle(parked_gap)
-    assert _evidence_entry_count(tmp_path / "gate-cmp-park") == 0
+    internal_machine, internal_gap, _l1 = _drive_to_g6(tmp_path, "gate-cmp-park")
+    internal_entry = internal_machine.run_cycle(internal_gap)
+    assert internal_entry.terminal_state == TerminalState.PUBLISHED_INTERNAL_ONLY.value
 
     approved_machine, approved_gap, _l2 = _drive_to_g6(tmp_path, "gate-cmp-ok")
     write_g6_decision(tmp_path, "gate-cmp-ok", "approve")

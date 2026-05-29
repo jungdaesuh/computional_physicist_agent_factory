@@ -12,8 +12,8 @@ import pytest
 
 from factory.ledger import Ledger
 from factory.literature import PaperStore
-from factory.writer import CitationFabrication, Writer
-from factory.writer.citations import assert_no_fabrication
+from factory.writer import CitationFabrication, Writer, WriterError
+from factory.writer.citations import assert_no_fabrication, extract_cited_keys
 from factory.writer.fixtures import WriterFixture, build_fixture_paper_store
 from factory.writer.mock import FABRICATED_KEY, MockLLMClient
 from factory.writer.retrieval import retrieve_bundle
@@ -134,4 +134,77 @@ def test_persistent_fabrication_escalates() -> None:
             fixture.c4_verdict,
             figure_paths=(),
             cycle_id="escalate",
+        )
+
+
+def test_extract_cited_keys_robust_to_truncated_cite_before_command() -> None:
+    """A truncated `\\cite{` before an appended LaTeX command yields NO bogus key.
+
+    The drafting model can stop mid-citation at the token cap; the document assembler
+    then appends a `\\marginpar{...}` C4-dissent annotation on the next line. With a key
+    group that stopped only at `}`, the dangling `\\cite{` greedily captured the marginpar
+    (across the newline) up to the next `}`, manufacturing a bogus 'fabricated' key from
+    a LEGITIMATELY-grounded report. The key group now also stops at a backslash, so a
+    torn citation matches nothing while well-formed cites extract cleanly (SCI-P1-1).
+    """
+    latex = (
+        "Related work \\citep{smith2024real}.\n"
+        # truncated mid-cite (no close brace), then an appended marginpar on the next line
+        "The method scales, see \\cite{32023wfixstel\n"
+        "\\marginpar{\\footnotesize\\textbf{C4 dissent (pessimist)}}\n"
+    )
+
+    keys = extract_cited_keys(latex)
+
+    # The well-formed grounded cite still extracts...
+    assert "smith2024real" in keys
+    # ...and the torn cite manufactures NO bogus key (nothing swallowed a backslash,
+    # newline, or the following command).
+    assert all("\\" not in key and "\n" not in key and "marginpar" not in key for key in keys)
+
+
+def test_section_truncation_raises_writer_error(passed_fixture: WriterFixture) -> None:
+    """A token-truncated section draft (finish_reason='length') is rejected, not shipped.
+
+    A truncated section produces malformed LaTeX (e.g. a torn `\\cite`); the writer must
+    fail LOUD rather than silently publish it (SCI-P2-2). A stub LLM that reports
+    ``finish_reason="length"`` drives the guard in ``SectionDrafter.draft``.
+    """
+    from collections.abc import Sequence
+
+    from factory.llm_client import OpenRouterMessage, OpenRouterResponse, OpenRouterResponseFormat
+
+    class _Truncates:
+        def invoke(
+            self,
+            messages: Sequence[OpenRouterMessage],
+            *,
+            model: str,
+            max_tokens: int = 4096,
+            response_format: OpenRouterResponseFormat | None = None,
+        ) -> OpenRouterResponse:
+            del messages, max_tokens, response_format
+            return OpenRouterResponse(
+                text="An abstract that was cut off mid-",
+                model_id_actual=model,
+                input_tokens=10,
+                output_tokens=5,
+                cost_usd=0.0001,
+                finish_reason="length",
+            )
+
+    writer = Writer(
+        paper_store=build_fixture_paper_store(),
+        ledger=Ledger(mock_mode=True),
+        llm=_Truncates(),
+        mock_mode=True,
+    )
+    with pytest.raises(WriterError, match="truncated"):
+        writer.write_report(
+            passed_fixture.hypothesis,
+            passed_fixture.evidence,
+            passed_fixture.c3_verdict,
+            passed_fixture.c4_verdict,
+            figure_paths=(),
+            cycle_id="trunc",
         )

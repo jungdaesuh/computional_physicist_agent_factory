@@ -1,5 +1,5 @@
 name: reflection_xz
-transform_fn: factory.validation.symmetries.classical:reflect_plane
+transform_fn: reflect_plane
 expected_invariant: null
 seed: 2003
 notes: Reflection across the x-z plane leaves the scalar energy drift invariant.

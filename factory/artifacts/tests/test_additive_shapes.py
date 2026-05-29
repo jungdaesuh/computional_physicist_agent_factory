@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
 import pytest
@@ -87,23 +88,39 @@ def test_check_outcome_carries_rich_detail() -> None:
     assert rich.provenance is prov
 
 
-def _validation_result(verdict: ValidationVerdict, passed: bool) -> ValidationResult:
-    outcome = CheckOutcome(
-        check_name="convergence",
-        passed=passed,
-        residual=0.0,
-        tolerance=1.0,
-        skipped=False,
-        rationale=None,
-        check_id=CheckId.CONVERGENCE,
+def _check_outcomes(check_ids: Iterable[CheckId], *, passed: bool) -> tuple[CheckOutcome, ...]:
+    """One passing/failing CheckOutcome per given check id."""
+    return tuple(
+        CheckOutcome(
+            check_name=cid.value,
+            passed=passed,
+            residual=0.0,
+            tolerance=1.0,
+            skipped=False,
+            rationale=None,
+            check_id=cid,
+        )
+        for cid in check_ids
     )
+
+
+def _validation_result(
+    verdict: ValidationVerdict,
+    passed: bool,
+    *,
+    check_ids: Iterable[CheckId] | None = None,
+) -> ValidationResult:
+    # A PASS is fail-closed: it requires EVERY one of the nine CheckIds present, so the
+    # default builds the complete portfolio. `check_ids` lets a test build an INCOMPLETE
+    # portfolio to prove the completeness rule; `passed` toggles whether the checks pass.
+    ids = tuple(CheckId) if check_ids is None else tuple(check_ids)
     return ValidationResult(
         artifact_type="ValidationResult",
         created_at=_TS,
         provenance_hash="0" * 64,
         hypothesis_id=HypothesisId("HYP-1"),
         experiment_spec_hash="a" * 64,
-        per_check_outcomes=(outcome,),
+        per_check_outcomes=_check_outcomes(ids, passed=passed),
         residuals={},
         tolerances={},
         cross_simulator_comparison=None,
@@ -115,7 +132,7 @@ def _validation_result(verdict: ValidationVerdict, passed: bool) -> ValidationRe
 
 
 def test_validation_verdict_consistent_pass_accepted() -> None:
-    """PASS verdict with all checks passing constructs cleanly."""
+    """PASS verdict with ALL nine checks present and passing constructs cleanly."""
     result = _validation_result(ValidationVerdict.PASS, passed=True)
     assert result.verdict is ValidationVerdict.PASS
 
@@ -124,6 +141,20 @@ def test_validation_verdict_inconsistent_pass_rejected() -> None:
     """A PASS verdict while a non-skipped check failed is rejected at construction."""
     with pytest.raises(ValidationError, match="inconsistent with per-check outcomes"):
         _validation_result(ValidationVerdict.PASS, passed=False)
+
+
+def test_validation_verdict_incomplete_pass_rejected() -> None:
+    """A PASS over an INCOMPLETE portfolio (a check missing) is rejected (fail-closed).
+
+    Even with every PRESENT check passing, a PASS that omits any of the nine CheckIds is
+    an incomplete portfolio and must be rejected at the artifact layer — the
+    defense-in-depth completeness rule (alongside the portfolio's own aggregate). Drops
+    PROVENANCE so eight of nine checks are present and all pass.
+    """
+    incomplete = [cid for cid in CheckId if cid is not CheckId.PROVENANCE]
+    assert len(incomplete) == len(tuple(CheckId)) - 1
+    with pytest.raises(ValidationError, match="inconsistent with per-check outcomes"):
+        _validation_result(ValidationVerdict.PASS, passed=True, check_ids=incomplete)
 
 
 def test_validation_result_thin_shape_skips_verdict_validator() -> None:

@@ -404,19 +404,27 @@ class ValidationResult(_ArtifactBase):
 
     @model_validator(mode="after")
     def _verdict_consistent_with_checks(self) -> ValidationResult:
-        """PASS only if every non-skipped CheckOutcome.passed is True.
+        """PASS only if ALL nine checks are present AND every non-skipped one passed.
 
-        Enforced only when the rich binary `verdict` is set, so legacy thin
-        results (verdict=None) are unaffected. Tampering surfaces immediately at
-        construction (spec 009 §4 cross-check validator)."""
+        Fail-closed at the artifact layer (defense-in-depth alongside the portfolio's
+        own `_aggregate_verdict`, spec 009 §4): a PASS verdict over an INCOMPLETE
+        portfolio — any of the nine `CheckId`s missing — is the integrity hole an
+        incomplete-but-green result would punch, so it is rejected at construction.
+        A non-PASS (FAIL) verdict may legitimately carry a partial set, so completeness
+        is required only to justify a PASS. Enforced only when the rich binary `verdict`
+        is set, so legacy thin results (verdict=None) are unaffected. Tampering surfaces
+        immediately at construction."""
         if self.verdict is None:
             return self
-        decisive_pass = all(o.passed for o in self.per_check_outcomes if not o.skipped)
+        present = {o.check_id for o in self.per_check_outcomes if o.check_id is not None}
+        complete = present == frozenset(CheckId)
+        decisive_pass = complete and all(o.passed for o in self.per_check_outcomes if not o.skipped)
         expected = ValidationVerdict.PASS if decisive_pass else ValidationVerdict.FAIL
         if self.verdict != expected:
             raise ValueError(
                 f"verdict {self.verdict!r} inconsistent with per-check outcomes "
-                f"(expected {expected!r}: a PASS requires all non-skipped checks to pass)"
+                f"(expected {expected!r}: a PASS requires ALL {len(frozenset(CheckId))} "
+                f"checks present [{len(present)} present] and every non-skipped check to pass)"
             )
         return self
 

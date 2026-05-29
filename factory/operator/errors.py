@@ -1,13 +1,11 @@
 # errors.py — Module-specific errors for operator
 #
-# Defines the exception hierarchy for operator. All exceptions must inherit
-# from FactoryError.
+# Defines the exception hierarchy for operator. All exceptions inherit from the ONE
+# canonical `factory.artifacts.FactoryError` (SSOT) so a system-wide
+# `except FactoryError` dispatch genuinely catches them — a module-local
+# `FactoryError` base would silently escape that dispatch.
 
-
-class FactoryError(Exception):
-    """Base exception class for the factory."""
-
-    pass
+from factory.artifacts import FactoryError
 
 
 class OperatorError(FactoryError):

@@ -286,6 +286,16 @@ class SectionDrafter:
             model=self.config.drafting_model_id,
             max_tokens=self.config.max_section_tokens,
         )
+        if response.finish_reason == "length":
+            # A token-truncated section is malformed (e.g. a torn `\cite{` that would
+            # corrupt the assembled LaTeX / citation audit). Fail loud rather than ship
+            # it — never silently publish a truncated body (spec 011 §5.4).
+            raise WriterError(
+                f"Section {section!r} draft was truncated at the "
+                f"{self.config.max_section_tokens}-token cap (finish_reason='length'). "
+                "Raise WriterConfig.max_section_tokens for this report; a truncated "
+                "section must never be published."
+            )
         if cumulative_cost + response.cost_usd > self.config.safety_cost_cap_usd:
             raise WriterError(
                 f"Drafting cost cap exceeded at section {section!r}: "

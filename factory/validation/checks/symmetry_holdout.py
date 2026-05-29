@@ -101,7 +101,14 @@ def check_symmetry_holdout(
 
 
 class _SymmetryCase:
-    """One deterministic held-out symmetry case parsed from a fixture file."""
+    """One deterministic held-out symmetry case parsed from a fixture file.
+
+    `transform_fn` is the SYMBOLIC NAME of the symmetry the trusted solver applies when
+    it computes ``diagnostics["symmetry_holdout_observable"]`` (e.g. "reflect_x") — it
+    is recorded in the outcome details for audit, NOT an importable callable the
+    validator resolves (the transform lives in the trusted adapter, not here).
+    `expected_invariant` is the value the transform must preserve; None means the
+    candidate's own primary value (an invariance test)."""
 
     __slots__ = ("name", "transform_fn", "expected_invariant")
 

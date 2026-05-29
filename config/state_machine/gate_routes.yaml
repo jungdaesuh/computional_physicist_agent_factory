@@ -13,9 +13,11 @@
 #     set by the implementing module on the GateResult, NOT encoded here.
 #
 # GateOutcome has 7 values, but each gate routes only the subset it can emit.
-# `parked` and `intractable` are not direct route keys: `parked` is realized via
-# metadata/terminal branches, and `intractable` is reached through
-# `terminate_intractable` targets plus the budget/timeout auto-route (spec §6).
+# `intractable` is not a direct route key: it is reached through `terminate_intractable`
+# targets plus the budget/timeout/execution-fault auto-route in run_cycle (spec §6).
+# `parked` is a direct route key ONLY at G6 (an unsigned/absent operator decision ->
+# internally published, external release withheld pending the human gate); elsewhere
+# `parked` is realized via metadata/terminal branches.
 G0:
   pass: G1
   fail: terminate_parked_for_scope_expansion
@@ -50,3 +52,7 @@ G5:
 G6:
   pass: terminate_published_external
   fail: terminate_published_internal_only
+  parked: terminate_published_internal_only  # no signed operator decision yet: the
+                                             # finding stays INTERNALLY published and
+                                             # external release is withheld (P6 — the
+                                             # gate NEVER auto-publishes externally)

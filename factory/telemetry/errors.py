@@ -1,13 +1,11 @@
 # errors.py — Module-specific errors for telemetry
 #
-# Defines the exception hierarchy for telemetry. All exceptions must inherit
-# from FactoryError.
+# Defines the exception hierarchy for telemetry. All exceptions inherit from the ONE
+# canonical `factory.artifacts.FactoryError` (SSOT) so a system-wide
+# `except FactoryError` dispatch genuinely catches them — a module-local
+# `FactoryError` base would silently escape that dispatch.
 
-
-class FactoryError(Exception):
-    """Base exception class for the factory."""
-
-    pass
+from factory.artifacts import FactoryError
 
 
 class TelemetryError(FactoryError):

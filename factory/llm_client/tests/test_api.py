@@ -81,6 +81,7 @@ def test_missing_response_usage_raises_budget_usage_error(
 
     class _Choice:
         message = _Message()
+        finish_reason = "stop"  # the real SDK Choice always reports a stop reason
 
     class _Response:
         usage = None
@@ -203,8 +204,10 @@ class _Message:
 
 
 class _Choice:
-    def __init__(self, content: str) -> None:
+    def __init__(self, content: str, finish_reason: str = "stop") -> None:
         self.message = _Message(content)
+        # The real OpenAI SDK Choice always carries a finish_reason ("stop"/"length"/...).
+        self.finish_reason = finish_reason
 
 
 class _Completion:
