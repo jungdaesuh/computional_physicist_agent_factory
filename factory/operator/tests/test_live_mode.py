@@ -23,6 +23,7 @@ from factory.artifacts import (
     CouncilId,
     CouncilVerdict,
     CycleId,
+    DomainScope,
     EvidenceLedgerEntry,
     HypothesisId,
     PersonaName,
@@ -35,7 +36,12 @@ from factory.catalog.tests._manifest_helpers import make_valid_manifest_dict, wr
 from factory.catalog.tests._smoke_reference import reference_smoke_runtime_factory
 from factory.ledger.api import Ledger
 from factory.operator.http import app
-from factory.operator.live import run_mock_cycle
+from factory.operator.live import (
+    _domain_scope_path,
+    _resolve_cycle_domain_scope,
+    build_c5_scheduler,
+    run_mock_cycle,
+)
 from factory.operator.responses import (
     CatalogDetailResponse,
     CatalogListResponse,
@@ -49,6 +55,7 @@ from factory.operator.responses import (
     SettingsResponse,
     VerdictDetailResponse,
 )
+from factory.state_machine.domain import load_domain_scope, persist_domain_scope
 
 
 @pytest.fixture
@@ -304,3 +311,67 @@ def test_run_mock_cycle_drives_state_machine(tmp_path: Path) -> None:
         ]
         assert events[0] == "gate_enter"
         assert events[-1] == "cycle_complete"
+
+
+def _scope_with_domain(domain: str) -> DomainScope:
+    """A content-addressed DomainScope whose allowed_domains include ``domain``."""
+    scope = DomainScope(
+        artifact_type="DomainScope",
+        created_at=datetime(2026, 5, 29, 12, 0, tzinfo=UTC),
+        provenance_hash="0" * 64,
+        parent_hashes=(),
+        allowed_domains=(domain,),
+        allowed_simulator_ids=(),
+        expansion_criteria=(),
+    )
+    return scope.model_copy(update={"provenance_hash": scope.compute_hash()})
+
+
+def test_persisted_domain_scope_feeds_forward_into_the_next_cycle(tmp_path: Path) -> None:
+    """A scope C5 persisted to domain_scope.json is the scope the NEXT cycle's gates use.
+
+    GE.4 feed-forward: persist a DomainScope carrying an extra allowed domain to the
+    fixed domain_scope.json, then the per-cycle scope resolver — the exact function
+    run_live_cycle and build_c5_scheduler call to obtain the scope handed to the
+    StateMachine/selector gates — returns THAT scope (persisted wins over the seed
+    default). The C5 scheduler built through the real entry point also exposes it,
+    proving the mutation feeds forward rather than being overwritten by a fresh default.
+    """
+    with patch.dict(os.environ, {"FACTORY_RUNS_DIR": str(tmp_path)}):
+        scope_path = _domain_scope_path(mock_mode=True)
+        scope_path.parent.mkdir(parents=True, exist_ok=True)
+        persist_domain_scope(_scope_with_domain("c5_expanded_domain"), scope_path)
+
+        # The resolver the cycle uses reads the persisted scope (persisted wins).
+        resolved = _resolve_cycle_domain_scope(scope_path)
+        assert "c5_expanded_domain" in resolved.allowed_domains
+
+        # The real C5 scheduler entry point starts from that SAME persisted scope, so a
+        # subsequent C5 decision mutates the expanded scope (not a fresh default).
+        scheduler = build_c5_scheduler(mock_mode=True)
+        assert "c5_expanded_domain" in scheduler.domain_scope.allowed_domains
+
+
+def test_first_run_persists_the_seed_scope_for_the_trigger_and_next_cycle(
+    tmp_path: Path,
+) -> None:
+    """On the first run (no domain_scope.json yet) the seed default is persisted.
+
+    The ledger's domain_scope_expanded relitigation trigger and the next cycle both
+    read the persisted file, so the resolver must WRITE the seed default when the file
+    is absent — otherwise the trigger would have no baseline scope to compare against.
+    """
+    with patch.dict(os.environ, {"FACTORY_RUNS_DIR": str(tmp_path)}):
+        scope_path = _domain_scope_path(mock_mode=True)
+        assert not scope_path.exists()  # fresh workspace: no scope persisted yet
+
+        resolved = _resolve_cycle_domain_scope(scope_path)
+
+        # The seed default was persisted so the trigger + next cycle observe it, and the
+        # persisted file round-trips to the resolved scope's content identity (the
+        # provenance hash; created_at is excluded from the content hash).
+        assert scope_path.exists()
+        reloaded = load_domain_scope(scope_path)
+        assert reloaded is not None
+        assert reloaded.provenance_hash == resolved.provenance_hash
+        assert reloaded.allowed_domains == resolved.allowed_domains

@@ -8,6 +8,16 @@
 # 2. Shortlisting high-uncertainty entries with dependent child nodes.
 # 3. Querying surprise-bits × citation composites (top_high_surprise_with_dependents).
 # 4. Evaluating dotted-path trigger conditions.
+# 5. C5 program-direction signals: gap-cluster saturation (retire saturated clusters)
+#    and dissent-heavy entries (preserved-dissent shortlist for the C5 context doc).
+#
+# Calibration note (gap-cluster saturation, GC.3): the saturation thresholds
+# (min_attempts, negative_fraction_threshold, max_mean_surprise_bits) are
+# CALIBRATION-PENDING per docs/specs/003-state-machine.md §9 ("C5 expansion criteria
+# semantics ... Needs calibration in PRD-001 acceptance"). The spec defers the exact
+# retire-saturated metric, so the thresholds are caller-supplied (config-driven) here
+# rather than hardcoded into the query — `run_saturated_hypothesis_clusters` is pure
+# SQL aggregation over the existing `entries` columns and decides nothing on its own.
 
 from __future__ import annotations
 
@@ -111,6 +121,90 @@ def run_top_high_surprise_with_dependents(conn: sqlite3.Connection, k: int) -> l
          GROUP BY e.entry_hash
          ORDER BY (e.surprise_bits IS NULL) ASC,
                   composite_score DESC
+         LIMIT ?
+        """,
+        (k,),
+    )
+    return cursor.fetchall()
+
+
+def run_saturated_hypothesis_clusters(
+    conn: sqlite3.Connection,
+    *,
+    min_attempts: int,
+    negative_fraction_threshold: float,
+    max_mean_surprise_bits: float,
+) -> list[Any]:
+    """Runs the C5 gap-cluster saturation query (GC.3 — "retire saturated gap-clusters").
+
+    Groups NON-stale entries by ``hypothesis_id`` and returns one row per cluster that is
+    SATURATED, where saturated means ALL of:
+      - ``attempt_count`` (= COUNT of non-stale entries for the hypothesis) >= min_attempts;
+      - ``negative_fraction`` (fraction whose ``result`` IN ('falsified','inconclusive'))
+        >= negative_fraction_threshold;
+      - ``mean_surprise_bits`` <= max_mean_surprise_bits.
+
+    NULL-surprise handling: a NULL ``surprise_bits`` (the strategy archive never scored
+    that entry) is treated as 0.0 in the mean (``COALESCE(surprise_bits, 0.0)``). This is
+    the conservative reading for "retire": an unscored attempt contributes no surprise, so
+    a cluster of repeatedly-negative unscored attempts reads as low-mean-surprise
+    (saturated), while a single high-surprise scored attempt still raises the mean and can
+    rescue the cluster. (Excluding NULLs would instead let one scored entry dominate the
+    mean of an otherwise-dead cluster.)
+
+    Rows are ``(hypothesis_id, attempt_count, negative_fraction, mean_surprise_bits)``
+    ordered by ``attempt_count`` DESC. Pure SQL aggregation over the existing ``entries``
+    columns — no schema migration; the thresholds are caller-supplied (calibration-pending,
+    see module docstring), so this function classifies but hardcodes no policy.
+    """
+    logger.info(
+        "run_saturated_hypothesis_clusters(min_attempts=%d, negative_fraction_threshold=%f, "
+        "max_mean_surprise_bits=%f)",
+        min_attempts,
+        negative_fraction_threshold,
+        max_mean_surprise_bits,
+    )
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT e.hypothesis_id,
+               COUNT(*) AS attempt_count,
+               SUM(CASE WHEN e.result IN ('falsified','inconclusive') THEN 1 ELSE 0 END)
+                   * 1.0 / COUNT(*) AS negative_fraction,
+               AVG(COALESCE(e.surprise_bits, 0.0)) AS mean_surprise_bits
+          FROM entries AS e
+         WHERE e.is_stale = 0
+         GROUP BY e.hypothesis_id
+        HAVING attempt_count >= ?
+           AND negative_fraction >= ?
+           AND mean_surprise_bits <= ?
+         ORDER BY attempt_count DESC
+        """,
+        (min_attempts, negative_fraction_threshold, max_mean_surprise_bits),
+    )
+    return cursor.fetchall()
+
+
+def run_dissent_heavy_entries(conn: sqlite3.Connection, k: int) -> list[Any]:
+    """Runs the C5 dissent-heavy entries query (GC.6 — preserved-dissent shortlist).
+
+    Returns the top-k NON-stale entries with ``has_dissent_flag = 1`` (a referenced
+    CouncilVerdict preserved a dissent), as ``(entry_hash, hypothesis_id,
+    primary_uncertainty)`` ordered by ``primary_uncertainty`` DESC. Feeds the
+    "dissent-heavy verdicts" line of the C5 program-direction context document
+    (spec 003 §5.5 step 3).
+    """
+    logger.info("run_dissent_heavy_entries(k=%d)", k)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT e.entry_hash,
+               e.hypothesis_id,
+               e.primary_uncertainty
+          FROM entries AS e
+         WHERE e.is_stale = 0
+           AND e.has_dissent_flag = 1
+         ORDER BY e.primary_uncertainty DESC
          LIMIT ?
         """,
         (k,),

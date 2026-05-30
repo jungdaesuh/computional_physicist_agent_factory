@@ -42,7 +42,9 @@ from factory.artifacts.api import (
 from factory.artifacts.persist import load_artifact_verified
 from factory.ledger.queries import (
     evaluate_trigger_state,
+    run_dissent_heavy_entries,
     run_high_uncertainty_with_dependents,
+    run_saturated_hypothesis_clusters,
     run_top_cited_entries,
     run_top_high_surprise_with_dependents,
 )
@@ -216,6 +218,39 @@ class AuditHighSurprise:
     downstream_citation_count: int
     composite_score: float
     is_stale: bool
+
+
+@dataclass(frozen=True)
+class SaturatedCluster:
+    """C5 gap-cluster saturation row (GC.3 — "retire saturated gap-clusters").
+
+    One per hypothesis whose non-stale entries are SATURATED: at least
+    ``min_attempts`` attempts, a ``negative_fraction`` (results in
+    {falsified, inconclusive}) at or above the threshold, and a
+    ``mean_surprise_bits`` (NULL surprise counted as 0.0) at or below the cap.
+    The thresholds are caller-supplied — calibration-pending per
+    docs/specs/003-state-machine.md §9; this row reports the measured cluster
+    state, it does not itself decide to retire.
+    """
+
+    hypothesis_id: HypothesisId
+    attempt_count: int
+    negative_fraction: float
+    mean_surprise_bits: float
+
+
+@dataclass(frozen=True)
+class DissentHeavyEntry:
+    """C5 dissent-heavy entry row (GC.6 — preserved-dissent shortlist).
+
+    A non-stale entry whose ``has_dissent_flag`` is set (a referenced
+    CouncilVerdict preserved a dissent). Feeds the "dissent-heavy verdicts" line
+    of the C5 program-direction context document (spec 003 §5.5 step 3).
+    """
+
+    entry_hash: ArtifactHash
+    hypothesis_id: HypothesisId
+    primary_uncertainty: float
 
 
 @dataclass(frozen=True)
@@ -882,6 +917,26 @@ class Ledger:
         ]
 
     @_serialized
+    def count_active_by_result(self, result: EvidenceResult) -> int:
+        """Count non-stale entries with ``result`` (a pure aggregate — NO artifact load).
+
+        ``SELECT COUNT(*)`` over the ``entries`` projection, filtered to
+        ``is_stale = 0`` (active supply only, matching ``query``'s default) and the given
+        ``result``. Unlike ``query`` this never reads or verify-on-reads any artifact
+        JSON, so it is O(1) in artifact I/O and cannot raise on a corrupt sidecar — the
+        right shape for a per-tick C5 supply signal that must not load (or crash on) every
+        passed finding. Returns the row count.
+        """
+        logger.info("count_active_by_result(result=%s)", result.value)
+        cursor = self._conn.cursor()
+        cursor.execute(
+            "SELECT COUNT(*) FROM entries WHERE is_stale = 0 AND result = ?",
+            (result.value,),
+        )
+        row = cursor.fetchone()
+        return int(row[0])
+
+    @_serialized
     def update_relitigate_status(
         self,
         entry_hash: ArtifactHash,
@@ -998,6 +1053,66 @@ class Ledger:
             )
             for r in rows
         ]
+
+    @_serialized
+    def saturated_hypothesis_clusters(
+        self,
+        *,
+        min_attempts: int,
+        negative_fraction_threshold: float,
+        max_mean_surprise_bits: float,
+    ) -> tuple[SaturatedCluster, ...]:
+        """C5 gap-cluster saturation signal (GC.3 — "retire saturated gap-clusters").
+
+        Groups non-stale entries by ``hypothesis_id`` and returns each cluster that is
+        saturated under the caller-supplied thresholds: ``attempt_count`` >=
+        ``min_attempts``, ``negative_fraction`` (results in {falsified, inconclusive})
+        >= ``negative_fraction_threshold``, and ``mean_surprise_bits`` (NULL surprise
+        counted as 0.0) <= ``max_mean_surprise_bits``. Ordered by ``attempt_count``
+        descending. The thresholds are calibration-pending (docs/specs/003-state-
+        machine.md §9); this method classifies but hardcodes no retire policy.
+        """
+        logger.info(
+            "saturated_hypothesis_clusters(min_attempts=%d, negative_fraction_threshold=%f, "
+            "max_mean_surprise_bits=%f)",
+            min_attempts,
+            negative_fraction_threshold,
+            max_mean_surprise_bits,
+        )
+        rows = run_saturated_hypothesis_clusters(
+            self._conn,
+            min_attempts=min_attempts,
+            negative_fraction_threshold=negative_fraction_threshold,
+            max_mean_surprise_bits=max_mean_surprise_bits,
+        )
+        return tuple(
+            SaturatedCluster(
+                hypothesis_id=HypothesisId(r[0]),
+                attempt_count=r[1],
+                negative_fraction=r[2],
+                mean_surprise_bits=r[3],
+            )
+            for r in rows
+        )
+
+    @_serialized
+    def dissent_heavy_entries(self, k: int) -> tuple[DissentHeavyEntry, ...]:
+        """C5 dissent-heavy entries signal (GC.6 — preserved-dissent shortlist).
+
+        Returns the top-``k`` non-stale entries whose ``has_dissent_flag`` is set,
+        ordered by ``primary_uncertainty`` descending. Feeds the "dissent-heavy
+        verdicts" line of the C5 program-direction context document (spec 003 §5.5).
+        """
+        logger.info("dissent_heavy_entries(k=%d)", k)
+        rows = run_dissent_heavy_entries(self._conn, k)
+        return tuple(
+            DissentHeavyEntry(
+                entry_hash=ArtifactHash(r[0]),
+                hypothesis_id=HypothesisId(r[1]),
+                primary_uncertainty=r[2],
+            )
+            for r in rows
+        )
 
     @_serialized
     def flagged_stale_entries(self) -> list[EvidenceLedgerEntry]:

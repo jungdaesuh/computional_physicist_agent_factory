@@ -43,6 +43,7 @@ import yaml
 from factory.adapter.errors import AdapterContractViolation, AdapterError
 from factory.artifacts import (
     ArtifactHash,
+    ArtifactProvenanceMismatch,
     Budget,
     CycleId,
     DomainScope,
@@ -66,7 +67,14 @@ from factory.budget import AggregateCapTriggered, BudgetExhausted, ReservationEx
 from factory.council import CouncilError
 from factory.fidelity.errors import FidelityError, LadderEmpty, TierOutOfOrder
 from factory.genver import GenVerError
-from factory.ledger import Ledger
+from factory.ledger import (
+    AuditHighSurprise,
+    AuditTopCited,
+    DissentHeavyEntry,
+    Ledger,
+    LedgerCorruption,
+    SaturatedCluster,
+)
 from factory.literature.config.policy import PolicyConfigError
 from factory.literature.errors import (
     GraphStoreCorruption,
@@ -100,7 +108,10 @@ from factory.state_machine.concurrency import (
     run_cycle,
     run_cycles_concurrently,
 )
-from factory.state_machine.domain import update_domain_scope
+from factory.state_machine.domain import (
+    persist_domain_scope,
+    update_domain_scope,
+)
 from factory.state_machine.errors import (
     ArtifactNotFound,
     GateError,
@@ -110,6 +121,12 @@ from factory.state_machine.errors import (
     RouteCycleDetected,
 )
 from factory.state_machine.events import NAMESPACE
+from factory.state_machine.expansion_criteria import (
+    CriterionEvaluation,
+    ExpansionSignals,
+    evaluate_expansion_criteria,
+    parse_expansion_criteria,
+)
 from factory.state_machine.literature import (
     LiteratureDiscoveryRequest,
     LiteratureDiscoveryResult,
@@ -1210,18 +1227,45 @@ class StateMachine:
 # --------------------------------------------------------------------------
 
 
+# The marker stamped onto a DomainScope's expansion_criteria when C5 applies a
+# `qualified` decision (spec §5.5: a qualified scope mutation flags the downstream cycles
+# to apply intensified validation). It is an UNSTRUCTURED note (parse_expansion_criteria
+# classifies it kind="note" -> it never gates), kept in the existing tuple[str,...] field
+# so the qualified track is durable + observable WITHOUT a DomainScope schema migration.
+QUALIFIED_TRACK_CRITERION: str = "qualified_track"
+
+
 @dataclass(frozen=True, slots=True)
 class C5Context:
     """The context document handed to the C5 council runner (spec §5.5 step 3).
 
-    Carries the ledger high-surprise audit rows, the parsed strategy-archive cadence
-    result (empty/no_consensus when the archive is unavailable, spec §6), and the
-    current scope the council deliberates over.
+    The ledger-derived audit signals the council deliberates over, the parsed
+    strategy-archive cadence result (no_consensus when the archive is unavailable,
+    spec §6), and the current scope:
+
+      - ``high_surprise``: ``Ledger.top_high_surprise_with_dependents`` rows (surprise ×
+        downstream-citation composite — the highest-leverage re-audit candidates).
+      - ``top_cited``: ``Ledger.top_cited_entries`` rows (most-referenced findings).
+      - ``dissent_heavy``: ``Ledger.dissent_heavy_entries`` rows (verdicts that preserved
+        a dissent — the "dissent-heavy verdicts" line of the §5.5 context document).
+      - ``saturated_clusters``: ``Ledger.saturated_hypothesis_clusters`` rows (gap-clusters
+        measured saturated under the scheduler's calibration-pending thresholds — the
+        "retire saturated gap-clusters" signal, SPEC.md §3.3 C5).
+      - ``criteria_evaluations``: the informational evaluation of the scope's
+        ``expansion_criteria`` against the current ledger signals (met / not-met / None).
+        Per SPEC.md §1.1 this is a SIGNAL for the council, never an auto-decision.
+
+    All tuples; the council judges over them (the Council is never overruled by these
+    mechanical signals, SPEC.md §1.1).
     """
 
-    high_surprise: tuple[object, ...]
+    high_surprise: tuple[AuditHighSurprise, ...]
     cadence_result: C5CadenceResult
     domain_scope: DomainScope
+    top_cited: tuple[AuditTopCited, ...]
+    dissent_heavy: tuple[DissentHeavyEntry, ...]
+    saturated_clusters: tuple[SaturatedCluster, ...]
+    criteria_evaluations: tuple[CriterionEvaluation, ...]
 
 
 class _StrategyLike(Protocol):
@@ -1281,12 +1325,21 @@ class C5Scheduler:
         archive_top_k: int = 5,
         strategy_summaries: tuple[StrategyArchiveSummary, ...] = (),
         clock: Callable[[], datetime] | None = None,
+        scope_path: Path | None = None,
+        audit_top_k: int = 10,
+        dissent_heavy_k: int = 10,
+        saturation_min_attempts: int = 3,
+        saturation_negative_fraction_threshold: float = 0.75,
+        saturation_max_mean_surprise_bits: float = 0.5,
     ) -> None:
         """Wire the scheduler.
 
         Args:
-            cadence: Minimum wall time between runs (spec §3 default: weekly).
-            ledger: Evidence Ledger for the audit queries (top_high_surprise...).
+            cadence: Minimum wall time between runs (spec §3 default: weekly;
+                fortnightly in Phase B Lap 2 — the cadence VALUE is operator-owned and
+                injected, this class only honors it).
+            ledger: Evidence Ledger for the audit queries (top_high_surprise,
+                top_cited, dissent_heavy, saturated_hypothesis_clusters).
             domain_scope: The scope this scheduler mutates on approve/qualified.
             council_runner: Optional injected C5 council call. Absent -> tick is a
                 no-op that still honors cadence (the live runner is wired by the
@@ -1304,8 +1357,24 @@ class C5Scheduler:
             clock: Optional zero-arg callable returning the current datetime
                 (defaults to ``datetime.now(UTC)``); injected for deterministic
                 cadence tests.
+            scope_path: Optional fixed ``domain_scope.json`` path. When set, a scope
+                mutation (approve/qualified) is persisted there via
+                ``domain.persist_domain_scope`` so the ledger's ``domain_scope_expanded``
+                relitigation trigger reads the new scope. None -> no persistence (a unit
+                cycle), mirroring the council_runner-None seam.
+
+        Saturation/audit knobs (EXTERNALLY-OWNED, calibration-pending — spec 003 §9
+        "C5 expansion criteria semantics ... Needs calibration"). The decision owner is
+        the operator/PRD acceptance run, not this module, so they are typed + documented
+        + tested config with conservative defaults, never hardcoded magic:
+            audit_top_k: K for the high-surprise + top-cited audit rows in the context.
+            dissent_heavy_k: K for the dissent-heavy audit rows.
+            saturation_min_attempts / saturation_negative_fraction_threshold /
+            saturation_max_mean_surprise_bits: the thresholds passed verbatim to
+                ``Ledger.saturated_hypothesis_clusters`` (the GC.3 "retire saturated
+                gap-clusters" signal). The ledger classifies; the council decides.
         """
-        logger.info("C5Scheduler.__init__(cadence=%s)", cadence)
+        logger.info("C5Scheduler.__init__(cadence=%s, scope_path=%s)", cadence, scope_path)
         self._cadence = cadence
         self._ledger = ledger
         self._domain_scope = domain_scope
@@ -1314,6 +1383,12 @@ class C5Scheduler:
         self._archive_top_k = archive_top_k
         self._strategy_summaries = strategy_summaries
         self._clock = clock if clock is not None else _utc_now
+        self._scope_path = scope_path
+        self._audit_top_k = audit_top_k
+        self._dissent_heavy_k = dissent_heavy_k
+        self._saturation_min_attempts = saturation_min_attempts
+        self._saturation_negative_fraction_threshold = saturation_negative_fraction_threshold
+        self._saturation_max_mean_surprise_bits = saturation_max_mean_surprise_bits
         self._last_run_at: datetime | None = None
 
     @property
@@ -1324,31 +1399,125 @@ class C5Scheduler:
     def tick(self) -> object | None:
         """Run C5 if the cadence has elapsed; else no-op (returns None).
 
-        On a due tick: build the C5 context (ledger high-surprise audit + parsed
-        strategy summaries), call the injected council runner, and apply the
-        chairman decision. ``no_consensus`` emits the
-        ``factory.state_machine.c5_no_consensus`` telemetry event and makes no scope
-        change (spec §5.5). Returns the CouncilVerdict on a due tick with a runner,
-        else None.
+        On a due tick: spot-check the highest-leverage findings' integrity (GC.4 —
+        re-verify + quarantine corrupt entries), build the enriched C5 context (the
+        ledger audit signals + the informational expansion-criteria evaluation + parsed
+        strategy summaries), call the injected council runner, and apply the chairman
+        decision. ``no_consensus`` emits the ``factory.state_machine.c5_no_consensus``
+        telemetry event and makes no scope change (spec §5.5). Returns the CouncilVerdict
+        on a due tick with a runner, else None.
+
+        The cadence is honored (and the spot-check runs) even with no runner, so the
+        integrity audit is not skipped just because deliberation is not wired; only the
+        deliberate + apply step is gated on the runner (mirroring the dispatch seam).
         """
         now = self._clock()
         if not self._cadence_elapsed(now):
             return None
         self._last_run_at = now
 
+        high_surprise = tuple(self._ledger.top_high_surprise_with_dependents(self._audit_top_k))
+        top_cited = tuple(self._ledger.top_cited_entries(self._audit_top_k))
+        # GC.4 integrity spot-check BEFORE deliberation: re-verify the shortlisted
+        # high-leverage entries and quarantine any that fail (so the council never
+        # deliberates over a corrupt finding).
+        self._spot_check_integrity(high_surprise, top_cited)
+
         cadence_result = parse_c5_cadence(self._resolve_strategy_summaries())
         if self._council_runner is None:
             logger.info("C5Scheduler.tick: cadence elapsed but no council_runner; no-op")
             return None
 
+        saturated_clusters = self._ledger.saturated_hypothesis_clusters(
+            min_attempts=self._saturation_min_attempts,
+            negative_fraction_threshold=self._saturation_negative_fraction_threshold,
+            max_mean_surprise_bits=self._saturation_max_mean_surprise_bits,
+        )
+        signals = ExpansionSignals(
+            saturated_cluster_count=len(saturated_clusters),
+            feasible_finding_count=self._feasible_finding_count(),
+        )
         context = C5Context(
-            high_surprise=tuple(self._ledger.top_high_surprise_with_dependents(10)),
+            high_surprise=high_surprise,
             cadence_result=cadence_result,
             domain_scope=self._domain_scope,
+            top_cited=top_cited,
+            dissent_heavy=tuple(self._ledger.dissent_heavy_entries(self._dissent_heavy_k)),
+            saturated_clusters=saturated_clusters,
+            criteria_evaluations=evaluate_expansion_criteria(
+                parse_expansion_criteria(self._domain_scope.expansion_criteria), signals
+            ),
         )
         verdict = self._council_runner(context)
         self._apply_decision(verdict, cadence_result)
         return verdict
+
+    def _feasible_finding_count(self) -> int:
+        """Count non-stale PASSED ledger entries (the supply of usable findings in scope).
+
+        A feasible finding is one that reached the PASSED terminal (published
+        internal/external) — the GC-relevant supply the ``min_feasible_findings``
+        expansion criterion gates on. Stale entries (quarantined by the spot-check or a
+        relitigation) are excluded so a contracted supply is observable. This is an
+        informational signal for the council, not a decision.
+
+        Reads the count via ``Ledger.count_active_by_result`` (a pure ``SELECT COUNT(*)``)
+        rather than loading every PASSED artifact: the per-fortnight C5 tick must stay
+        O(1) in artifact I/O and must NOT crash if a single passed sidecar is corrupt
+        (the spot-check, not this signal, is the integrity boundary).
+        """
+        return self._ledger.count_active_by_result(EvidenceResult.PASSED)
+
+    def _spot_check_integrity(
+        self,
+        high_surprise: tuple[AuditHighSurprise, ...],
+        top_cited: tuple[AuditTopCited, ...],
+    ) -> None:
+        """Re-verify the shortlisted high-leverage findings; quarantine any that fail (GC.4).
+
+        SPEC.md §3.3 C5 "spot-check internal findings": an INTEGRITY re-read, NOT a re-run.
+        For each unique non-stale shortlisted entry (high-surprise ∪ top-cited), the entry
+        is re-read through the ledger's own verifying read (``Ledger.get_by_hash`` recomputes
+        the artifact hash against the stored ``provenance_hash`` over the ledger's SSOT
+        ``json_path``). An entry whose artifact has been TAMPERED or corrupted is
+        ``mark_stale``'d — quarantined out of default queries (and thus out of the council's
+        context) — and the audit CONTINUES to the next entry.
+        """
+        seen: set[ArtifactHash] = set()
+        for entry_hash in (
+            *(row.entry_hash for row in high_surprise if not row.is_stale),
+            *(row.entry_hash for row in top_cited if not row.is_stale),
+        ):
+            if entry_hash in seen:
+                continue
+            seen.add(entry_hash)
+            self._spot_check_one(entry_hash)
+
+    def _spot_check_one(self, entry_hash: ArtifactHash) -> None:
+        """Re-verify one shortlisted entry; ``mark_stale`` it iff its artifact fails (GC.4).
+
+        Delegates the integrity re-read to ``Ledger.get_by_hash`` (the ledger's SSOT
+        verifying read — it locates the artifact by its recorded ``json_path`` and runs
+        ``verify_self``). A clean re-verify is a no-op.
+
+        This is the one place a narrow integrity catch is justified: the spot-check's
+        PURPOSE is to FIND and quarantine corrupt findings, so a corruption signal is the
+        expected POSITIVE result, not an error to propagate — the entry is ``mark_stale``'d
+        and the audit continues. The catch is restricted to exactly the two integrity
+        signals ``get_by_hash`` raises on a corrupt artifact: ``ArtifactProvenanceMismatch``
+        (content tamper — ``verify_self`` recomputes a different hash) and ``LedgerCorruption``
+        (an unparseable / torn artifact JSON). ``EntryNotFound`` and every other fault stay
+        loud. It is NOT broadened.
+        """
+        try:
+            self._ledger.get_by_hash(entry_hash)
+        except (ArtifactProvenanceMismatch, LedgerCorruption) as exc:
+            logger.warning("C5 spot-check: entry %s failed re-verification: %s", entry_hash, exc)
+            self._ledger.mark_stale(
+                entry_hash,
+                reason=f"c5_spot_check_integrity_failure: {exc}",
+                marked_by="c5_scheduler",
+            )
 
     def _resolve_strategy_summaries(self) -> tuple[StrategyArchiveSummary, ...]:
         """The StrategyArchive summaries C5 parses for domain-shift directives (§5.5 step 2).
@@ -1373,16 +1542,43 @@ class C5Scheduler:
         )
 
     def _apply_decision(self, verdict: object, cadence_result: C5CadenceResult) -> None:
-        """Apply a chairman decision to the DomainScope (spec §5.5 step 5)."""
+        """Apply a chairman decision to the DomainScope (spec §5.5 step 5).
+
+        ``approve`` / ``qualified`` fold BOTH the add and the remove DomainShifts into
+        the scope (expand AND contract — GC.5/GE.5) and persist the mutated scope when a
+        ``scope_path`` is wired (GE.4). ``qualified`` additionally stamps a
+        ``qualified_track`` marker onto the mutated scope's ``expansion_criteria`` (a note,
+        no schema change — the observable, durable record that downstream cycles apply
+        intensified validation, spec §5.5). ``no_consensus`` emits ``c5_no_consensus`` and
+        makes no change; ``reject`` records only (the verdict is persisted by the
+        operator/caller). The Council's decision is applied verbatim — never overridden
+        (SPEC.md §1.1).
+        """
         decision = getattr(verdict, "chairman_decision", "no_consensus")
         if decision in {"approve", "qualified"}:
             self._domain_scope = _apply_domain_shifts(
-                self._domain_scope, cadence_result.allowed_domain_shifts
+                self._domain_scope,
+                cadence_result.allowed_domain_shifts,
+                qualified=decision == "qualified",
+                clock=self._clock,
             )
+            self._persist_scope_if_configured()
         elif decision == "no_consensus":
             self._emit_no_consensus(str(getattr(verdict, "session_id", "")))
         # reject -> record only; no scope change. The verdict is persisted by the
         # operator/caller, not by this skeleton.
+
+    def _persist_scope_if_configured(self) -> None:
+        """Persist the mutated DomainScope to ``scope_path`` if one was injected (GE.4).
+
+        Writes ``domain_scope.json`` (the fixed path the ledger's ``domain_scope_expanded``
+        relitigation trigger reads) so a scope EXPANSION actually revives the hypotheses
+        parked for it. None ``scope_path`` (a unit cycle) is a no-op, mirroring the
+        council_runner-None seam so the scheduler is testable offline.
+        """
+        if self._scope_path is None:
+            return
+        persist_domain_scope(self._domain_scope, self._scope_path)
 
     def _emit_no_consensus(self, session_id: str) -> None:
         """Emit the c5_no_consensus telemetry event (spec §5.5 no_consensus branch)."""
@@ -1399,15 +1595,41 @@ class C5Scheduler:
         return (now - self._last_run_at) >= self._cadence
 
 
-def _apply_domain_shifts(scope: DomainScope, shifts: tuple[DomainShift, ...]) -> DomainScope:
-    """Fold approved DomainShift directives into a DomainScope (reuses domain.py).
+def _apply_domain_shifts(
+    scope: DomainScope,
+    shifts: tuple[DomainShift, ...],
+    *,
+    qualified: bool = False,
+    clock: Callable[[], datetime] | None = None,
+) -> DomainScope:
+    """Fold approved DomainShift directives into a DomainScope (expand AND contract).
 
-    Keeps the C5 scope-mutation path DRY with the existing additive helper rather
-    than re-deriving it.
+    Partitions the shifts by ``action`` and applies them through the single
+    ``domain.update_domain_scope`` mutation (DRY + one provenance-lineage link for the
+    whole decision): ``add`` directives widen ``allowed_domains``, ``remove`` directives
+    (Retire-/Contract-domain) narrow it. When ``qualified`` is set, the
+    ``QUALIFIED_TRACK_CRITERION`` marker is stamped onto ``expansion_criteria`` (a note, no
+    schema change) so the qualified track is durable + observable on the persisted scope
+    (spec §5.5 "qualified ... flag on the downstream DomainScope mutation"). An
+    approve/qualified with no directives still produces a (possibly note-only) mutation so
+    the decision is recorded. ``clock`` (the scheduler's own clock) supplies the mutated
+    scope's write-time ``created_at`` — the watermark the ``domain_scope_expanded`` trigger
+    compares a scope-parked entry against, so a real C5 expansion revives it.
     """
-    if not shifts:
+    add_criteria = (QUALIFIED_TRACK_CRITERION,) if qualified else ()
+    if not shifts and not add_criteria:
         return scope
-    return update_domain_scope(scope, {"add_domains": tuple(shift.domain for shift in shifts)})
+    add_domains = tuple(shift.domain for shift in shifts if shift.action == "add")
+    remove_domains = tuple(shift.domain for shift in shifts if shift.action == "remove")
+    return update_domain_scope(
+        scope,
+        {
+            "add_domains": add_domains,
+            "remove_domains": remove_domains,
+            "add_expansion_criteria": add_criteria,
+        },
+        clock=clock,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1604,6 +1826,7 @@ __all__ = [
     "GateTimeoutError",
     "ImplementingModuleMissing",
     "MODULE_CONTRACT",
+    "QUALIFIED_TRACK_CRITERION",
     "RouteCycleDetected",
     "RouteTable",
     "StateMachine",

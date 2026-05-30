@@ -105,6 +105,7 @@ from factory.state_machine.api import (
     StateMachine,
     gap_hypothesis_fingerprint,
 )
+from factory.state_machine.domain import load_domain_scope, persist_domain_scope
 from factory.state_machine.gates import LiveGateDeps, build_live_dispatchers
 from factory.state_machine.strategy_feedback import CycleStrategyFeedback
 from factory.state_machine.types import GateContext
@@ -389,9 +390,9 @@ _DEFAULT_CYCLE_ITERATION_CAP: int = 50
 # A live cycle's G1.5/G2.5 selector dispatchers read this to bound simulator choice.
 _DEFAULT_ALLOWED_DOMAINS: tuple[str, ...] = ("plasma_physics", "stellarator_optimization")
 
-# The C5 program-direction cadence (spec §5.5 default: weekly). The operator ticks
-# the scheduler between cycles; a tick is a no-op until the cadence elapses.
-_C5_CADENCE: timedelta = timedelta(days=7)
+# The C5 program-direction cadence (Phase B §11: fortnightly). The operator ticks the
+# scheduler between cycles; a tick is a no-op until the cadence elapses.
+_C5_CADENCE: timedelta = timedelta(days=14)
 
 # The program-wide spec-016 Strategy Archive identity. One archive (one experiment,
 # one problem) accumulates every live cycle's strategy node + reward/surprise EMAs
@@ -479,6 +480,35 @@ def _cycle_domain_scope() -> DomainScope:
         expansion_criteria=(),
     )
     return scope.model_copy(update={"provenance_hash": scope.compute_hash()})
+
+
+def _domain_scope_path(*, mock_mode: bool) -> Path:
+    """The fixed ``domain_scope.json`` path C5 persists to and the cycle reads (GE.4 SSOT).
+
+    Single source of truth for the persisted-scope location: under the mutation runs
+    root (isolated ``runs/_mock`` in mock mode) so live and mock state never mix. C5's
+    ``C5Scheduler(scope_path=...)`` writes the mutated scope here, the per-cycle
+    resolver below reads it, and the ledger's ``domain_scope_expanded`` relitigation
+    trigger reads the SAME file via ``FACTORY_DOMAIN_SCOPE`` — one file, three readers.
+    """
+    return mutation_runs_dir(mock_mode=mock_mode) / "domain_scope.json"
+
+
+def _resolve_cycle_domain_scope(scope_path: Path) -> DomainScope:
+    """The DomainScope a cycle's gates USE: the persisted scope, else the seed default.
+
+    C5's mutation feeds forward because the persisted ``domain_scope.json`` WINS: once
+    C5 has expanded/contracted the scope, every subsequent cycle's selector gates read
+    that mutated scope (GE.4 feed-forward). On the first run the file is absent, so the
+    seed default (``_cycle_domain_scope`` — the seed SSOT) is used AND persisted, so the
+    ledger relitigation trigger and the next cycle both observe the same seed baseline.
+    """
+    persisted = load_domain_scope(scope_path)
+    if persisted is not None:
+        return persisted
+    seed = _cycle_domain_scope()
+    persist_domain_scope(seed, scope_path)
+    return seed
 
 
 @dataclass(frozen=True, slots=True)
@@ -662,15 +692,34 @@ def _build_c5_council_runner(
             session_dir=runs_root() / "_c5" / "councils",
             mock_mode=False,
         )
-        question = (
-            "Program direction: given the high-surprise ledger entries "
-            f"({len(context.high_surprise)} audited) and current domain scope "
-            f"{context.domain_scope.allowed_domains}, should the scope expand?"
+        saturated = (
+            "; ".join(
+                f"{row.hypothesis_id}(attempts={row.attempt_count}, "
+                f"neg_frac={row.negative_fraction:.2f})"
+                for row in context.saturated_clusters
+            )
+            or "none"
         )
+        criteria = "; ".join(ev.detail for ev in context.criteria_evaluations) or "none"
+        question = (
+            "Program direction (C5): from the EvidenceLedger audit signals in context, "
+            "decide whether to EXPAND or CONTRACT the DomainScope and whether to RETIRE "
+            "saturated gap-clusters; preserve dissent. Current allowed domains: "
+            f"{context.domain_scope.allowed_domains}."
+        )
+        # Forward ALL the §5.5 context-document signals the scheduler assembled (not just
+        # the high-surprise count) so the council deliberates over the saturation-retire,
+        # dissent, top-cited, and expansion-criteria evaluations rather than dropping them.
         return council.deliberate(
             council_id=CouncilId.C5_PROGRAM_DIRECTION,
             question=question,
-            context={"high_surprise_count": str(len(context.high_surprise))},
+            context={
+                "high_surprise_count": str(len(context.high_surprise)),
+                "top_cited_count": str(len(context.top_cited)),
+                "dissent_heavy_count": str(len(context.dissent_heavy)),
+                "saturated_gap_clusters": saturated,
+                "expansion_criteria_evaluations": criteria,
+            },
             budget_tracker=budget_tracker,
             cost_cap_usd=_council_cost_cap_usd(),
         )
@@ -705,7 +754,14 @@ def run_live_cycle(
     gap = _seed_gap_candidate(seed_query)
     hypothesis_id = gap_hypothesis_fingerprint(gap)
     budget = _cycle_budget(hypothesis_id)
-    domain_scope = _cycle_domain_scope()
+
+    # GE.4 feed-forward: the gates USE the scope C5 persisted (persisted wins; seed
+    # default on the first run, persisted so the trigger + next cycle observe it). The
+    # SAME file backs the ledger's domain_scope_expanded relitigation trigger, so
+    # FACTORY_DOMAIN_SCOPE points the trigger at it (one file — the GE.4 SSOT).
+    scope_path = _domain_scope_path(mock_mode=False)
+    os.environ["FACTORY_DOMAIN_SCOPE"] = str(scope_path)
+    domain_scope = _resolve_cycle_domain_scope(scope_path)
 
     # One shared BudgetTracker per cycle, rooted at the configured runs/ workspace
     # (same state file the operator's budget readers/mutations use — one SSOT). It
@@ -763,14 +819,41 @@ def run_mock_cycle(cycle_id: CycleId, *, seed_query: str = "mock seed") -> Evide
     return machine.run_cycle(gap)
 
 
+def _build_c5_strategy_archive() -> StrategyArchive:
+    """A READ-ONLY StrategyArchive handle over the program's ``runs/strategy.db`` for C5.
+
+    C5 only calls ``archive.top_k(k)`` — a ranked SQL read — so this archive is built
+    WITHOUT a ``GuideLLM`` (top_k needs none; the elicitor is only for the per-cycle
+    surprise attribution wired in ``_build_strategy_feedback``). Shares the program's
+    single strategy store + identity (``runs/strategy.db``, the
+    ``(experiment_id, problem_id)`` pair) so C5 reads the SAME accumulated strategies the
+    live cycles wrote. Live path only (mock mode degrades to ledger-only signals).
+    """
+    archive_db = runs_root() / "strategy.db"
+    archive_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(archive_db), check_same_thread=False)
+    return StrategyArchive(
+        config=StrategyArchiveConfig(),
+        conn=conn,
+        guide_llm=None,
+        experiment_id=_STRATEGY_EXPERIMENT_ID,
+        problem_id=_STRATEGY_PROBLEM_ID,
+    )
+
+
 def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
     """Build the C5 program-direction scheduler the operator ticks between cycles.
 
-    In live mode the scheduler gets a council runner that calls Council.deliberate(C5);
-    in mock mode the runner is omitted so ``tick()`` is a cadence-advancing no-op (the
-    same seam the StateMachine uses — no live LLM call originates in mock/test). Reads
-    the live ledger + a fresh default DomainScope; archive unavailability degrades to
+    In live mode the scheduler gets a council runner that calls Council.deliberate(C5)
+    and a READ-ONLY StrategyArchive (``top_k`` is a ranked read — no GuideLLM); in mock
+    mode both are omitted so ``tick()`` is a cadence-advancing no-op (the same seam the
+    StateMachine uses — no live LLM call originates in mock/test) and C5 degrades to
     ledger-only signals (spec §6).
+
+    The scheduler starts from the SAME persisted ``domain_scope.json`` the live cycles
+    read and mutates it through ``scope_path`` (GE.4): an approve/qualified decision is
+    written back to that file, so the next cycle's gates + the ledger's
+    ``domain_scope_expanded`` trigger observe the expansion (the feed-forward loop).
     """
     runs_dir = mutation_runs_dir(mock_mode=mock_mode)
     ledger = Ledger(
@@ -778,13 +861,26 @@ def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
         artifact_root=runs_dir,
         mock_mode=mock_mode,
     )
+    # GE.4: C5 mutates the SAME persisted scope the cycles read, and the ledger trigger
+    # reads the SAME file via FACTORY_DOMAIN_SCOPE (one file — the SSOT).
+    scope_path = _domain_scope_path(mock_mode=mock_mode)
+    os.environ["FACTORY_DOMAIN_SCOPE"] = str(scope_path)
+    domain_scope = _resolve_cycle_domain_scope(scope_path)
+
     runner: C5CouncilRunner | None = None
+    strategy_archive: StrategyArchive | None = None
     if not mock_mode:
         runner = _build_c5_council_runner(
             _council_lineup_path(), operator_budget_tracker(mock_mode=False)
         )
+        strategy_archive = _build_c5_strategy_archive()
     return C5Scheduler(
-        _C5_CADENCE, ledger, _cycle_domain_scope(), council_runner=runner
+        _C5_CADENCE,
+        ledger,
+        domain_scope,
+        council_runner=runner,
+        strategy_archive=strategy_archive,
+        scope_path=scope_path,
     )
 
 

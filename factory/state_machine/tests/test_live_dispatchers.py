@@ -699,6 +699,95 @@ def test_g1_5_fails_when_no_suitable_simulator(tmp_path: Path) -> None:
     assert result.outcome is GateOutcome.FAIL
 
 
+class _ScopeAwareSelector:
+    """A Selector stand-in that returns different results scoped vs unscoped (GE.1).
+
+    The REAL ``Selector`` DROPS catalog entries the DomainScope excludes, so a hypothesis
+    whose simulator is out of scope yields ``no_suitable_simulator`` SCOPED but a real
+    candidate UNSCOPED. This fake reproduces exactly that observable behavior so the G1.5
+    scope-vs-tooling disambiguation is testable offline: ``scoped`` is returned when
+    ``domain_scope`` is not None, ``unscoped`` when it is None.
+    """
+
+    def __init__(self, *, scoped: SelectionResult, unscoped: SelectionResult) -> None:
+        self._scoped = scoped
+        self._unscoped = unscoped
+
+    def select(
+        self,
+        hypothesis_spec: HypothesisSpec,
+        budget_dollar_cap: float | None = None,
+        domain_scope: DomainScope | None = None,
+    ) -> SelectionResult:
+        del hypothesis_spec, budget_dollar_cap
+        return self._unscoped if domain_scope is None else self._scoped
+
+
+def _scope_aware_selector_factory(
+    *, scoped: SelectionResult, unscoped: SelectionResult
+) -> SelectorFactory:
+    fake = _ScopeAwareSelector(scoped=scoped, unscoped=unscoped)
+
+    def _factory() -> Selector:
+        return cast(Selector, fake)
+
+    return _factory
+
+
+def test_g1_5_parks_for_scope_expansion_when_simulable_but_out_of_scope(
+    tmp_path: Path,
+) -> None:
+    """GE.1 regression: a hypothesis with NO simulator in scope but one OUT of scope ->
+    PARKED (routes to terminate_parked_for_scope_expansion), NOT FAIL.
+
+    G1.5 is the DomainScope-membership enforcement point: the scoped selection finds
+    nothing (the simulator is excluded by scope), but the unscoped probe finds a
+    candidate, so the metric is simulable and only the scope excludes it — a
+    scope-expansion candidate the C5 council can revive by widening DomainScope.
+    """
+    ledger = _ledger()
+    spec_hash = _write(tmp_path, _hypothesis_spec(HypothesisId("hyp-oos")))
+    ctx = _context(
+        Gate.G1_5_SIMULABILITY, tmp_path, ledger, inputs={"HypothesisSpec": spec_hash}
+    )
+    deps = _deps(
+        selector_factory=_scope_aware_selector_factory(
+            scoped=_selection("no_suitable_simulator", tmp=tmp_path),
+            unscoped=_selection("ok", tmp=tmp_path),
+        )
+    )
+
+    result = build_live_dispatchers(deps)[Gate.G1_5_SIMULABILITY](ctx)
+
+    assert result.outcome is GateOutcome.PARKED
+    assert "out of DomainScope" in result.notes
+
+
+def test_g1_5_fails_for_lack_of_tooling_when_no_simulator_in_or_out_of_scope(
+    tmp_path: Path,
+) -> None:
+    """GE.1 regression: NO simulator in OR out of scope -> FAIL (lack_of_tooling), NOT parked.
+
+    The unscoped probe is also empty, so this is a genuine tooling gap (revived by a NEW
+    catalog simulator), distinct from the scope-expansion case above."""
+    ledger = _ledger()
+    spec_hash = _write(tmp_path, _hypothesis_spec(HypothesisId("hyp-no-tool")))
+    ctx = _context(
+        Gate.G1_5_SIMULABILITY, tmp_path, ledger, inputs={"HypothesisSpec": spec_hash}
+    )
+    deps = _deps(
+        selector_factory=_scope_aware_selector_factory(
+            scoped=_selection("no_suitable_simulator", tmp=tmp_path),
+            unscoped=_selection("no_suitable_simulator", tmp=tmp_path),
+        )
+    )
+
+    result = build_live_dispatchers(deps)[Gate.G1_5_SIMULABILITY](ctx)
+
+    assert result.outcome is GateOutcome.FAIL
+    assert "lack of tooling" in result.notes
+
+
 # ==========================================================================
 # G2 — worthiness: qualified sets qualified_track on metadata + the artifact
 # ==========================================================================

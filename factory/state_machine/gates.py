@@ -128,12 +128,13 @@ _COUNCIL_DECISION_TO_OUTCOME: dict[str, GateOutcome] = {
 }
 
 # selector failure_mode -> GateOutcome at G1.5 (simulability: does ANY simulator
-# family in scope cover the metric?). Only `no_suitable_simulator` is a tooling gap
-# (-> FAIL -> terminate_parked_for_lack_of_tooling); every other mode means a simulator
-# exists, so G1.5 PASSes (budget/cross-sim concerns are deferred to G2.5).
+# family in scope cover the metric?). This map covers ONLY the non-`no_suitable_simulator`
+# modes: each means a simulator exists in scope, so G1.5 PASSes (budget/cross-sim concerns
+# are deferred to G2.5). The `no_suitable_simulator` mode is handled BEFORE this lookup by
+# `_run_g1_5`'s scope-vs-tooling branch (it re-runs the selector unscoped to split a
+# scope-expansion PARK from a lack-of-tooling FAIL), so it never reaches this map.
 _SELECTOR_G1_5_FAILURE_TO_OUTCOME: dict[str, GateOutcome] = {
     "ok": GateOutcome.PASS,
-    "no_suitable_simulator": GateOutcome.FAIL,
     "cross_simulator_map_empty": GateOutcome.PASS,
     "all_over_budget": GateOutcome.PASS,
 }
@@ -561,24 +562,67 @@ def _run_g1(ctx: GateContext, deps: LiveGateDeps) -> GateResult:
 
 
 def _run_g1_5(ctx: GateContext, deps: LiveGateDeps) -> GateResult:
-    """G1.5 simulability gate: relaxed-budget selector run keyed on tooling existence.
+    """G1.5 simulability gate: the DomainScope-membership enforcement point (GE.1).
 
-    A selector run with NO budget cap (relaxed) answers "does any simulator family in
-    the DomainScope cover the metric?". ``failure_mode == no_suitable_simulator`` ->
-    FAIL (-> terminate_parked_for_lack_of_tooling, RISK-4); any other mode means a
-    simulator exists -> PASS (budget/tractability is G2.5's job). A pure check gate:
-    no artifact emitted.
+    A relaxed-budget selector run answers "does any simulator family IN THE CURRENT
+    DomainScope cover the metric?". The selector DROPS catalog entries excluded by
+    ``ctx.domain_scope`` (``factory.selector.domain_scope_allows_entry``), so this gate
+    is where DomainScope membership is actually enforced — NOT G0. The spec §4 G0 "domain
+    check" is intentionally shallow: G0's pre-hypothesis ``GapCandidate`` carries no
+    domain field (it is a literature gap, not yet bound to a simulator/regime), so the
+    real domain-membership decision can only be made here, once G1 has minted a
+    HypothesisSpec whose metric a simulator can be matched against.
+
+    Outcome (GE.1 disambiguation of the two "parked" terminals):
+      - a simulator exists in scope -> PASS (budget/tractability is G2.5's job);
+      - NO simulator in scope, but one exists OUT of scope -> PARKED
+        (-> terminate_parked_for_scope_expansion): the metric is simulable, it is only
+        the DomainScope that excludes it, so the world-change that revives it is a SCOPE
+        EXPANSION (the ``domain_scope_expanded`` relitigation trigger), which C5 owns;
+      - NO simulator in OR out of scope -> FAIL
+        (-> terminate_parked_for_lack_of_tooling, RISK-4): a genuine tooling gap whose
+        revival is a NEW catalog simulator (the ``catalog_simulator_added`` trigger).
+
+    The scope-vs-tooling split re-runs the SAME selector instance UNSCOPED (one shared
+    catalog snapshot, so a mid-gate catalog change cannot misclassify the cause) and only
+    when the scoped run returned ``no_suitable_simulator`` (the precise "after filtering +
+    matching, none remained" signal — execution/metadata/config faults raise SelectorError
+    and stay loud, never reaching this branch). A pure check gate: no artifact emitted.
     """
     spec = _load_input(ctx, "HypothesisSpec", HypothesisSpec)
     selector = deps.selector_factory()
-    result = selector.select(spec, budget_dollar_cap=None, domain_scope=ctx.domain_scope)
-    outcome = _SELECTOR_G1_5_FAILURE_TO_OUTCOME[result.failure_mode]
+    scoped = selector.select(spec, budget_dollar_cap=None, domain_scope=ctx.domain_scope)
+    if scoped.failure_mode != "no_suitable_simulator":
+        # A simulator family covers the metric in scope (or a non-tooling mode the table
+        # PASSes); G1.5's question is answered without an unscoped probe.
+        return _terminate_result(
+            ctx,
+            _SELECTOR_G1_5_FAILURE_TO_OUTCOME[scoped.failure_mode],
+            output_artifact_hash=None,
+            cost_usd=0.0,
+            notes=_selector_notes("G1.5 simulability", scoped),
+        )
+
+    # Nothing usable in scope: re-run the SAME selector unscoped to learn whether the
+    # catalog could cover the metric AT ALL. If it could, this is a scope-expansion
+    # candidate (PARKED); if not, a genuine tooling gap (FAIL). The unscoped probe is a
+    # diagnostic over the same catalog handle — its trace/telemetry side effects are the
+    # selector's own (we do not own the Selector), acceptable because this fires only on
+    # the no_suitable_simulator path.
+    unscoped = selector.select(spec, budget_dollar_cap=None, domain_scope=None)
+    simulable_out_of_scope = unscoped.failure_mode != "no_suitable_simulator"
+    outcome = GateOutcome.PARKED if simulable_out_of_scope else GateOutcome.FAIL
+    parked_note = (
+        "simulable but out of DomainScope -> parked for scope expansion"
+        if simulable_out_of_scope
+        else "no simulator in or out of scope -> parked for lack of tooling"
+    )
     return _terminate_result(
         ctx,
         outcome,
         output_artifact_hash=None,
         cost_usd=0.0,
-        notes=_selector_notes("G1.5 simulability", result),
+        notes=f"{_selector_notes('G1.5 simulability', scoped)}; {parked_note}",
     )
 
 

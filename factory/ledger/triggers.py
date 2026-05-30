@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from datetime import datetime
 from pathlib import Path
 
 from factory.artifacts import EvidenceLedgerEntry, ProvenanceBlock
@@ -52,8 +53,8 @@ def _resolve(env_key: str, artifact_root: Path, *default_parts: str) -> Path:
     return artifact_root.joinpath(*default_parts)
 
 
-def _load_entry_provenance(entry_hash: str, artifact_root: Path) -> ProvenanceBlock | None:
-    """Read the committed entry's ProvenanceBlock from its canonical artifact JSON.
+def _load_entry(entry_hash: str, artifact_root: Path) -> EvidenceLedgerEntry | None:
+    """Read the committed entry from its canonical artifact JSON.
 
     The ledger writes each entry to ``<artifact_root>/<cycle-id>/artifacts/<hash>.json``;
     the cycle segment is not derivable from the check's arguments, so the file is
@@ -66,11 +67,16 @@ def _load_entry_provenance(entry_hash: str, artifact_root: Path) -> ProvenanceBl
         logger.debug("trigger: no artifact JSON for entry %s under %s", entry_hash, artifact_root)
         return None
     try:
-        entry = EvidenceLedgerEntry.from_json(matches[0].read_bytes())
+        return EvidenceLedgerEntry.from_json(matches[0].read_bytes())
     except Exception as exc:  # noqa: BLE001 — any parse failure ⇒ unobservable signal
         logger.debug("trigger: entry %s artifact unreadable: %s", entry_hash, exc)
         return None
-    return entry.provenance
+
+
+def _load_entry_provenance(entry_hash: str, artifact_root: Path) -> ProvenanceBlock | None:
+    """Read the committed entry's ProvenanceBlock (None when the entry is unreadable)."""
+    entry = _load_entry(entry_hash, artifact_root)
+    return entry.provenance if entry is not None else None
 
 
 def _current_manifest_field(
@@ -187,12 +193,8 @@ def surrogate_retrained_after(entry_hash: str, _cycle_id: str, artifact_root: Pa
     (the metric the finding reports). False when the surrogate store, an observable
     card, or a comparable timestamp is absent.
     """
-    matches = sorted(artifact_root.glob(f"*/artifacts/{entry_hash}.json"))
-    if not matches:
-        return False
-    try:
-        entry = EvidenceLedgerEntry.from_json(matches[0].read_bytes())
-    except Exception:  # noqa: BLE001 — unreadable entry ⇒ unobservable signal
+    entry = _load_entry(entry_hash, artifact_root)
+    if entry is None:
         return False
     store_root = _resolve(_ENV_SURROGATE_STORE, artifact_root, "surrogates")
     latest = _latest_surrogate_trained_at(entry.uncertainty.metric_name, store_root)
@@ -202,17 +204,30 @@ def surrogate_retrained_after(entry_hash: str, _cycle_id: str, artifact_root: Pa
 
 
 def domain_scope_expanded(entry_hash: str, _cycle_id: str, artifact_root: Path) -> bool:
-    """True iff the active DomainScope now admits a simulator absent when entry was set.
+    """True iff the active DomainScope expanded relative to this entry's baseline.
 
-    A scope that newly allows a simulator capable of cross-validating this entry's
-    observable enables a re-attempt that was previously out of scope. The entry's
-    recorded simulator is the baseline; if the current scope's
-    ``allowed_simulator_ids`` contains an id the entry did not use, the scope has
-    expanded relative to this finding. False when no scope file is configured or the
-    entry pinned no simulator.
+    Two kinds of entry record this trigger, with two distinct baselines:
+
+      - A G1.5 SCOPE-PARKED entry (terminate_parked_for_scope_expansion) ran NO simulator
+        (``provenance.simulator_id is None``), so it has no simulator baseline — its metric
+        was simulable, only OUT of the DomainScope. Its baseline is its own
+        ``created_at``: the trigger fires iff the persisted scope was MUTATED after the
+        entry parked (the scope's hash-excluded ``created_at`` watermark, advanced on every
+        ``update_domain_scope`` mutation, is strictly later than the entry's). Any post-park
+        scope mutation re-triggers; the G1.5 membership re-check on G0 re-entry re-parks
+        anything still out of scope, so this is sound and bounded.
+      - A SIMULATOR-PINNED entry (e.g. a cross-validation finding that DID run a simulator)
+        keeps the simulator-membership baseline: the trigger fires iff the current scope's
+        ``allowed_simulator_ids`` contains an id the entry did not use, enabling a
+        previously-out-of-scope cross-validation re-attempt.
+
+    False when no persisted scope exists, the scope is unreadable/malformed, or — for a
+    scope-parked entry — the scope's ``created_at`` does not post-date the entry's (the
+    scope has not moved since it parked). A trigger fires only on POSITIVE evidence the
+    world moved.
     """
-    provenance = _load_entry_provenance(entry_hash, artifact_root)
-    if provenance is None or provenance.simulator_id is None:
+    entry = _load_entry(entry_hash, artifact_root)
+    if entry is None:
         return False
     scope_path = _resolve(_ENV_DOMAIN_SCOPE, artifact_root, "domain_scope.json")
     if not scope_path.exists():
@@ -222,11 +237,36 @@ def domain_scope_expanded(entry_hash: str, _cycle_id: str, artifact_root: Path) 
     except (OSError, ValueError) as exc:
         logger.debug("trigger: domain scope %s unreadable: %s", scope_path, exc)
         return False
+    if not isinstance(scope, dict):
+        return False
+
+    simulator_id = entry.provenance.simulator_id
+    if simulator_id is None:
+        # Scope-parked: fire iff the persisted scope was mutated AFTER this entry parked.
+        scope_created_at = _parse_scope_created_at(scope.get("created_at"))
+        return scope_created_at is not None and scope_created_at > entry.created_at
+
+    # Simulator-pinned: fire iff the scope now admits a simulator this entry did not use.
     allowed = scope.get("allowed_simulator_ids")
     if not isinstance(allowed, list):
         return False
     allowed_ids = {str(sim) for sim in allowed}
-    return bool(allowed_ids - {provenance.simulator_id})
+    return bool(allowed_ids - {simulator_id})
+
+
+def _parse_scope_created_at(value: object) -> datetime | None:
+    """Parse a persisted DomainScope ``created_at`` ISO8601 string to a datetime.
+
+    None when absent or unparseable — the scope-parked branch then reports "scope has
+    not observably moved" rather than fabricating an expansion signal.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        logger.debug("trigger: domain scope created_at unparseable: %r", value)
+        return None
 
 
 def catalog_simulator_added(entry_hash: str, _cycle_id: str, artifact_root: Path) -> bool:
@@ -238,12 +278,8 @@ def catalog_simulator_added(entry_hash: str, _cycle_id: str, artifact_root: Path
     a re-litigation signal. False when the catalog registry is absent or computes no
     such observable.
     """
-    matches = sorted(artifact_root.glob(f"*/artifacts/{entry_hash}.json"))
-    if not matches:
-        return False
-    try:
-        entry = EvidenceLedgerEntry.from_json(matches[0].read_bytes())
-    except Exception:  # noqa: BLE001 — unreadable entry ⇒ unobservable signal
+    entry = _load_entry(entry_hash, artifact_root)
+    if entry is None:
         return False
     registry = _resolve(_ENV_CATALOG_REGISTRY, artifact_root, "catalog", "registry.sqlite")
     if not registry.exists():

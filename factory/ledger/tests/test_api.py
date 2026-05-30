@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from factory.artifacts.api import EvidenceLedgerEntry
+from factory.artifacts.api import EvidenceLedgerEntry, EvidenceResult
 from factory.ledger import (
     DowngradedDueToStaleness,
     EntryNotFound,
@@ -133,6 +133,39 @@ def test_citation_edge_recorded_when_child_inserted_before_parent(tmp_path: Path
         assert [(r["cited_hash"], r["citing_hash"]) for r in edges] == [
             (missing_parent, child_hash)
         ]
+
+
+def test_count_active_by_result_excludes_stale_and_other_results(tmp_path: Path) -> None:
+    """count_active_by_result counts only non-stale entries of the requested result.
+
+    Builds three PASSED entries (one later marked stale) and one FALSIFIED entry, then
+    asserts ``count_active_by_result(PASSED)`` returns 3, then 2 after a stale mark —
+    proving it both filters by result (the FALSIFIED entry is excluded) AND honors
+    staleness (the stale PASSED
+    entry is excluded). The count is a pure aggregate, so it never loads an artifact:
+    deleting one entry's JSON sidecar leaves the count unchanged.
+    """
+    base = EvidenceLedgerEntry.from_fixture("typical")  # result == passed
+    with Ledger(db_path=tmp_path / "count.db", artifact_root=tmp_path) as ledger:
+        passed_a = ledger.insert_entry(_rehashed(base, hypothesis_id="HYP-PASS-A"))
+        ledger.insert_entry(_rehashed(base, hypothesis_id="HYP-PASS-B"))
+        stale_pass = ledger.insert_entry(_rehashed(base, hypothesis_id="HYP-PASS-STALE"))
+        ledger.insert_entry(
+            _rehashed(base, hypothesis_id="HYP-FALSIFIED", result=EvidenceResult.FALSIFIED)
+        )
+
+        # Three PASSED entries before any staleness; filters out the FALSIFIED entry.
+        assert ledger.count_active_by_result(EvidenceResult.PASSED) == 3
+        assert ledger.count_active_by_result(EvidenceResult.FALSIFIED) == 1
+
+        # Marking one PASSED entry stale drops it from the active PASSED count.
+        ledger.mark_stale(stale_pass, "obsoleted", "operator")
+        assert ledger.count_active_by_result(EvidenceResult.PASSED) == 2
+
+        # Pure aggregate: removing an entry's JSON sidecar does NOT affect the count
+        # (no artifact is loaded), so a corrupt/absent sidecar can never crash it.
+        (tmp_path / str(ledger._cycle_id) / "artifacts" / f"{passed_a}.json").unlink()
+        assert ledger.count_active_by_result(EvidenceResult.PASSED) == 2
 
 
 def test_evaluate_triggers_failure_preserves_state_and_continues(tmp_path: Path) -> None:

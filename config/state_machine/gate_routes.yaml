@@ -15,9 +15,13 @@
 # GateOutcome has 7 values, but each gate routes only the subset it can emit.
 # `intractable` is not a direct route key: it is reached through `terminate_intractable`
 # targets plus the budget/timeout/execution-fault auto-route in run_cycle (spec §6).
-# `parked` is a direct route key ONLY at G6 (an unsigned/absent operator decision ->
-# internally published, external release withheld pending the human gate); elsewhere
-# `parked` is realized via metadata/terminal branches.
+# `parked` is a direct route key at G6 AND G1.5 — at G6 an unsigned/absent operator
+# decision keeps the finding internally published with external release withheld
+# pending the human gate; at G1.5 it means the metric IS simulable but only OUT of the
+# current DomainScope, so the hypothesis parks for scope expansion (revivable when C5
+# widens the DomainScope). That is DISTINCT from G1.5 `fail` -> parked_for_lack_of_tooling
+# (a genuine no-simulator tooling gap). Elsewhere `parked` is realized via
+# metadata/terminal branches.
 G0:
   pass: G1
   fail: terminate_parked_for_scope_expansion
@@ -26,6 +30,9 @@ G1:
   fail: terminate_discarded
 G1.5:
   pass: G2
+  parked: terminate_parked_for_scope_expansion  # simulable but only OUT of current
+                                                # DomainScope -> park for scope expansion
+                                                # (revivable when C5 widens the scope)
   fail: terminate_parked_for_lack_of_tooling
 G2:
   pass: G2.5

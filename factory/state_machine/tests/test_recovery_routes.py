@@ -10,7 +10,7 @@ successor resolution agree with the YAML, across all seven GateOutcome values th
 actually appear (pass / fail / qualified / ood_escalation / inconclusive).
 
 The pairs and their expected successors are enumerated here verbatim from
-``config/state_machine/gate_routes.yaml`` (23 pairs). Asserting against an
+``config/state_machine/gate_routes.yaml`` (24 pairs). Asserting against an
 independent transcription — rather than re-reading the same YAML the machine loads —
 makes this a genuine pin: if someone edits the YAML, this test must be updated too,
 surfacing the change. Each pair is its own parametrization so a failure names the
@@ -48,6 +48,9 @@ _ROUTE_CASES: tuple[tuple[str, Gate, Gate | TerminalState], ...] = (
     ("fail_at_g0", Gate.G0_DOMAIN, TerminalState.PARKED_FOR_SCOPE_EXPANSION),
     ("fail_at_g1", Gate.G1_FALSIFIABILITY, TerminalState.DISCARDED),
     ("fail_at_g1_5", Gate.G1_5_SIMULABILITY, TerminalState.PARKED_FOR_LACK_OF_TOOLING),
+    # G1.5 parked (simulable but only OUT of the current DomainScope) -> park for scope
+    # expansion (revivable when C5 widens the scope), DISTINCT from G1.5 fail.
+    ("parked_at_g1_5", Gate.G1_5_SIMULABILITY, TerminalState.PARKED_FOR_SCOPE_EXPANSION),
     ("fail_at_g2", Gate.G2_WORTHINESS, TerminalState.DISCARDED),
     ("fail_at_g2_5", Gate.G2_5_TRACTABILITY, TerminalState.INTRACTABLE),
     ("fail_at_g3", Gate.G3_SURROGATE, TerminalState.FALSIFIED),
@@ -136,14 +139,14 @@ def test_route_cases_cover_every_pair_in_the_table() -> None:
     """The parametrization exercises one case per (gate, outcome) pair the loaded
     route table defines — no edge is left untested.
 
-    The route table has 23 (gate, outcome) pairs; ``_ROUTE_CASES`` has one row per
+    The route table has 24 (gate, outcome) pairs; ``_ROUTE_CASES`` has one row per
     pair. Each tested (gate, expected-target) must be a target the table actually
     contains for that gate, and the row count must equal the pair count — together
     these guarantee full, exact coverage (a new route added to the YAML without a
     case here trips the count assertion)."""
     table = load_routes()
     defined_pairs = [(gate, outcome) for gate, outcomes in table.items() for outcome in outcomes]
-    assert len(_ROUTE_CASES) == len(defined_pairs) == 23
+    assert len(_ROUTE_CASES) == len(defined_pairs) == 24
 
     valid_targets_by_gate = {gate: set(outcomes.values()) for gate, outcomes in table.items()}
     for _scenario, gate, expected in _ROUTE_CASES:

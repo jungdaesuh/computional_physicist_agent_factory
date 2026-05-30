@@ -73,8 +73,9 @@ scenarios:
   # which now routes through G5 — the Negative-Result Writer gate — before the falsified
   # terminal). Together with `published_external` (every pass route), `qualified_track`
   # (G2 qualified), `ood_escalation` (G3 ood_escalation), `inconclusive` (G4
-  # inconclusive), `reject_at_g5` (G5 inconclusive), and `park_at_g6` (G6 parked),
-  # these cover all 23 (gate, outcome) pairs in gate_routes.yaml.
+  # inconclusive), `parked_at_g1_5` (G1.5 parked -> scope expansion), `reject_at_g5`
+  # (G5 inconclusive), and `park_at_g6` (G6 parked), these cover all 24 (gate, outcome)
+  # pairs in gate_routes.yaml.
   # ----------------------------------------------------------------------
 
   # G0 fail -> terminate_parked_for_scope_expansion.
@@ -91,6 +92,16 @@ scenarios:
     G0: {outcome: pass}
     G1: {outcome: pass}
     G1.5: {outcome: fail, notes: "mock G1.5 no simulator"}
+
+  # G1.5 parked -> terminate_parked_for_scope_expansion: the metric IS simulable, but
+  # only by a simulator OUT of the current DomainScope. The hypothesis parks for scope
+  # expansion (revivable when C5 widens the scope), DISTINCT from `fail` (a genuine
+  # no-simulator tooling gap). The live G1.5 derives `parked` from an out-of-scope
+  # simulator match; the mock scripts that outcome directly.
+  parked_at_g1_5:
+    G0: {outcome: pass}
+    G1: {outcome: pass}
+    G1.5: {outcome: parked, notes: "mock G1.5 simulable but only out of current scope"}
 
   # G2 fail -> terminate_discarded.
   fail_at_g2:
