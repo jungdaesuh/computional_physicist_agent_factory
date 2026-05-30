@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from factory.catalog.errors import (
     CatalogLicenseViolation,
@@ -34,6 +34,7 @@ from factory.catalog.errors import (
     EntryQuarantined,
     ManifestRegistryDrift,
     ManifestValidationError,
+    OnboardingNotApproved,
     SmokeTestFailed,
     StaleMaintenanceSignal,
 )
@@ -55,6 +56,7 @@ SimulatorId = str
 ManifestHash = str
 ImageSha = str
 ObservableName = str
+DomainName = str
 CatalogVersionHash = str
 
 
@@ -193,11 +195,27 @@ class DependencyNode(BaseModel):
     name: str
     version: str
     license: str
+    # The verbatim upstream LICENSE text. MUST be non-empty: the §5.2 redistributability
+    # audit scans this text for non-redistributable phrases, and an empty string passes
+    # that scan vacuously ("".lower() matches no phrase) — a soundness hole that would let
+    # a dependency carrying a "non-commercial" rider slip through with no license proof at
+    # all. An empty/whitespace-only license_text is rejected at manifest LOAD (integrity
+    # boundary), forcing the author to supply the real text the auditor can inspect.
     license_text: str
     source_url: str
     is_data_file: bool = False
     redistributable_in_container: bool = True
     notes: str | None = None
+
+    @field_validator("license_text")
+    @classmethod
+    def _license_text_non_empty(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError(
+                "license_text must be non-empty: the §5.2 redistributability phrase scan "
+                "is vacuous on empty text. Supply the verbatim upstream LICENSE text."
+            )
+        return value
 
 
 class DependencyGraph(BaseModel):
@@ -443,6 +461,7 @@ class Catalog:
         mock_mode: bool = False,
         container_runtime: ContainerRuntime | None = None,
         smoke_runtime_factory: SmokeRuntimeFactory | None = None,
+        require_human_approval: bool = False,
     ) -> None:
         """Initializes the Catalog manager.
 
@@ -450,6 +469,14 @@ class Catalog:
         the smoke test. It defaults to the adapter-seam runtime
         (`factory.adapter.load(simulator_id).run(...)`); tests inject a runtime
         that exercises the real solver directly.
+
+        `require_human_approval` arms the §5.4/§5.9 human onboarding gate. When True,
+        ``onboard`` refuses to persist an entry ACTIVE unless a standing ``approve``
+        decision for the candidate's exact ``manifest_hash`` is present in the
+        onboarding-decision ledger (``OnboardingNotApproved`` otherwise). Default False
+        preserves the Phase-A shared-path behavior (the audit ledger is read only to
+        enrich the emitted event). The live Phase-B/C operator constructs the catalog
+        with this True; mock/test catalogs leave it False.
         """
         logger.info("Catalog.__init__(registry_path=%s, mock_mode=%s)", registry_path, mock_mode)
         self.registry_path = Path(registry_path)
@@ -459,6 +486,7 @@ class Catalog:
         self.mock_mode = mock_mode
         self.container_runtime = container_runtime
         self.smoke_runtime_factory = smoke_runtime_factory
+        self.require_human_approval = require_human_approval
 
         # check_same_thread=False: the spec-003 §5.2 orchestrator runs each gate body
         # inside a per-gate-timeout WORKER THREAD, and the live G0/G1.5/G2.5 catalog
@@ -516,10 +544,23 @@ class Catalog:
                     onboarded_at          TEXT NOT NULL,
                     last_reverified_at    TEXT,
                     last_smoke_test_json  TEXT NOT NULL,
-                    license_audit_path    TEXT NOT NULL
+                    license_audit_path    TEXT NOT NULL,
+                    domain                TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
+            # Idempotent migration for registries created before the `domain` column
+            # (the cross-simulator-coverage SSOT join keys on it). A pre-existing
+            # file-backed DB has no `domain` column; add it once. The DEFAULT '' keeps
+            # any legacy row valid until its next onboard() re-stamps the real domain.
+            existing_columns = {
+                str(col["name"])
+                for col in cursor.execute("PRAGMA table_info(catalog_entries);").fetchall()
+            }
+            if "domain" not in existing_columns:
+                cursor.execute(
+                    "ALTER TABLE catalog_entries ADD COLUMN domain TEXT NOT NULL DEFAULT '';"
+                )
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS catalog_observables (
@@ -552,6 +593,9 @@ class Catalog:
             )
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_entries_status ON catalog_entries(status);"
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_entries_domain ON catalog_entries(domain);"
             )
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_observables_obs "
@@ -606,12 +650,19 @@ class Catalog:
     ) -> CatalogEntry:
         """Runs the onboarding validation pipeline for a new manifest.
 
-        ``control_root`` is the catalog-local location whose append-only
-        onboarding-decision ledger is consulted only to enrich the emitted
-        ``entry_onboarded`` event with the human approver (§5.9: this is an audit
-        read, never a flow gate). Defaults to the same ``runs/catalog`` root the
-        license-audit and smoke artifacts use; the operator points it at its
-        mutation runs dir.
+        ``control_root`` is the catalog-local location holding the append-only
+        onboarding-decision ledger. Defaults to the same ``runs/catalog`` root the
+        license-audit and smoke artifacts use; the operator points it at its mutation
+        runs dir.
+
+        How that ledger is used depends on ``require_human_approval`` (ctor):
+        - False (Phase-A shared path, the default): the ledger is consulted only to
+          enrich the emitted ``entry_onboarded`` event with the human approver — an
+          audit read, never a flow gate.
+        - True (live Phase-B/C path): the §5.4/§5.9 human gate. Before any audit/build/
+          smoke work, ``onboard`` requires a standing ``approve`` decision for this
+          manifest's exact ``manifest_hash``; an absent or ``reject`` latest decision
+          raises ``OnboardingNotApproved`` and the entry is never persisted.
         """
         logger.info("onboard(manifest_path=%s, attempt_id=%s) called", manifest_path, attempt_id)
         manifest_path = Path(manifest_path)
@@ -635,6 +686,23 @@ class Catalog:
                 "confined to mock_mode / injected-smoke-seam test catalogs. The live substrate "
                 "carries only the real shipped manifests (see onboard_shipped_manifests)."
             )
+
+        # 1c. Human onboarding gate (integrity boundary; §5.4/§5.9). When armed
+        # (require_human_approval=True, the live Phase-B/C path), an entry may reach
+        # ACTIVE only if a human persisted a standing ``approve`` for THIS manifest_hash.
+        # The check precedes the costly license/build/smoke work: an un-approved or
+        # rejected manifest is refused loudly before any image is built. Default-off
+        # catalogs (Phase-A shared path) skip this and treat the ledger as audit-only.
+        if self.require_human_approval:
+            gate_decision = onboarding_decision(manifest.manifest_hash, control_root)
+            if gate_decision is None or gate_decision.decision == "reject":
+                latest = "absent" if gate_decision is None else "reject"
+                raise OnboardingNotApproved(
+                    f"Refusing to onboard {manifest.simulator_id!r}: the latest human "
+                    f"onboarding decision for manifest_hash {manifest.manifest_hash} is "
+                    f"{latest}. A standing 'approve' for the exact manifest content is "
+                    "required before activation (record one via record_onboarding_decision)."
+                )
 
         # 2. License audit (writes the JSON report; the entry points at the file,
         # not its parent directory — fixes the buggy directory pointer).
@@ -681,8 +749,8 @@ class Catalog:
                     INSERT INTO catalog_entries (
                         simulator_id, manifest_hash, manifest_path, image_sha,
                         status, onboarded_at, last_reverified_at, last_smoke_test_json,
-                        license_audit_path
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        license_audit_path, domain
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(simulator_id) DO UPDATE SET
                         manifest_hash=excluded.manifest_hash,
                         manifest_path=excluded.manifest_path,
@@ -690,7 +758,8 @@ class Catalog:
                         status=excluded.status,
                         last_reverified_at=excluded.last_reverified_at,
                         last_smoke_test_json=excluded.last_smoke_test_json,
-                        license_audit_path=excluded.license_audit_path
+                        license_audit_path=excluded.license_audit_path,
+                        domain=excluded.domain
                     """,
                     (
                         entry.simulator_id,
@@ -702,6 +771,7 @@ class Catalog:
                         None,
                         entry.last_smoke_test.model_dump_json(),
                         entry.license_audit_report_path,
+                        manifest.domain,
                     ),
                 )
 
@@ -778,11 +848,13 @@ class Catalog:
         # 7. Atomic-activate point reached (the entry is persisted ACTIVE): emit the
         # durable factory.catalog.entry_onboarded event (spec 004 §5.5 step 7). The
         # approver, if a human persisted an onboarding decision for THIS manifest_hash
-        # (gate_ledger), is attached for audit. This is a read-only enrichment — onboard()
-        # never branches on whether a decision exists (§5.9: Phase A/B share one code
-        # path; the difference is only who clicked merge), so a decision is the operator's
-        # out-of-band audit substrate, not an in-code gate. emit_event is a no-op when no
-        # telemetry sink is bound (onboarding usually runs outside a cycle).
+        # (gate_ledger), is attached for audit. On the Phase-A shared path
+        # (require_human_approval=False) this is a pure read-only enrichment and a
+        # decision is the operator's out-of-band audit substrate; on the live path the
+        # standing approval was already enforced as a flow gate in step 1c above. Either
+        # way the recorded approver is the human who signed off on this manifest_hash.
+        # emit_event is a no-op when no telemetry sink is bound (onboarding usually runs
+        # outside a cycle).
         decision = onboarding_decision(entry.manifest_hash, control_root)
         emit_event(
             EVENT_ENTRY_ONBOARDED,
@@ -901,6 +973,54 @@ class Catalog:
                 )
             )
         return pairs
+
+    def cross_simulator_coverage(self) -> dict[DomainName, tuple[ObservableName, ...]]:
+        """Map each active domain to the observables it can cross-validate (SPEC §11 SSOT).
+
+        Returns ``{domain -> observables}`` where each observable is *cross-validatable*
+        in that domain: at least two ACTIVE entries that (a) share the same ``domain``,
+        (b) both list the observable in ``catalog_observables``, and (c) are bound by a
+        BIDIRECTIONAL ``EquivalencePair`` on that observable (both directed rows present
+        in ``catalog_equivalence``). A domain with no such observable is OMITTED, so
+        ``domain in result`` is exactly "this active domain has cross-simulator
+        validation enabled for ≥1 observable" — the SPEC §11 acceptance predicate the
+        validation/state-machine layers consume. Observables are sorted; the value tuple
+        is the sorted set of cross-validatable observables for that domain.
+
+        Read-only: it reflects current registry state (quarantined entries drop out,
+        since their rows are not ``status='active'``).
+        """
+        with self._locked_cursor() as cursor:
+            # A directed equivalence row (O, a, b) is promoted to a cross-validatable
+            # finding only when its REVERSE (O, b, a) also exists, both endpoints are
+            # active and same-domain, and both list O. a<b deduplicates the symmetric pair.
+            cursor.execute(
+                """
+                SELECT DISTINCT ea.domain AS domain, eq.observable AS observable
+                FROM catalog_equivalence eq
+                JOIN catalog_equivalence rev
+                    ON rev.observable = eq.observable
+                    AND rev.simulator_id_a = eq.simulator_id_b
+                    AND rev.simulator_id_b = eq.simulator_id_a
+                JOIN catalog_entries ea ON ea.simulator_id = eq.simulator_id_a
+                JOIN catalog_entries eb ON eb.simulator_id = eq.simulator_id_b
+                JOIN catalog_observables oa
+                    ON oa.simulator_id = eq.simulator_id_a AND oa.observable = eq.observable
+                JOIN catalog_observables ob
+                    ON ob.simulator_id = eq.simulator_id_b AND ob.observable = eq.observable
+                WHERE eq.simulator_id_a < eq.simulator_id_b
+                    AND ea.status = 'active'
+                    AND eb.status = 'active'
+                    AND ea.domain = eb.domain
+                    AND ea.domain != ''
+                ORDER BY domain, observable
+                """
+            )
+            rows = cursor.fetchall()
+        coverage: dict[DomainName, list[ObservableName]] = {}
+        for row in rows:
+            coverage.setdefault(row["domain"], []).append(row["observable"])
+        return {domain: tuple(observables) for domain, observables in coverage.items()}
 
     def version_hash(self) -> CatalogVersionHash:
         """Stable SHA-256 state signature of the current catalog registry entries."""
@@ -1049,35 +1169,124 @@ class Catalog:
         return self.build(manifest_path, attempt_id)
 
     def reverify_all(self, max_age_days: int = 30) -> ReverificationReport:
-        """Performs reverification of all active entries in the catalog."""
+        """Re-verify every active entry against drift (spec 004 §5.8 steps 1-4).
+
+        For each active entry, in order: (1) re-resolve the pinned base image by digest
+        and quarantine on mismatch (live runtimes only — gated on a non-mock runtime,
+        since a mock registry serves exactly the pin); (2) re-run the smoke test and
+        quarantine on regression; (3) if the OSI snapshot hash changed since the entry's
+        stored audit report, re-run the license audit and quarantine on any NEW deny.
+        The first failing check quarantines the entry with its specific reason; remaining
+        checks are skipped for that entry. (4) ``last_reverified_at`` is updated for every
+        entry that was reverified, passed or quarantined — it is the recency anchor for
+        ``max_age_days``. ``max_age_days`` bounds which entries are due; this build
+        re-verifies all active entries each call (the bound is documented, not yet a
+        scheduling filter). Quarantine never raises here (unlike onboarding).
+        """
         logger.info("reverify_all(max_age_days=%d) called", max_age_days)
+        ran_at = datetime.datetime.now(datetime.UTC)
         active = self.list_entries(EntryStatus.ACTIVE)
-        passed = []
-        quarantined = []
-        notes = []
+        passed: list[SimulatorId] = []
+        quarantined: list[SimulatorId] = []
+        notes: list[str] = []
 
         for entry in active:
-            try:
-                # Reverification quarantines (does not raise) on smoke regression.
-                smoke_rec = self.smoke(entry.simulator_id, raise_on_failure=False)
-                if not smoke_rec.passed:
-                    self.quarantine(entry.simulator_id, "smoke regression")
-                    quarantined.append(entry.simulator_id)
-                    notes.append(f"Quarantined {entry.simulator_id} due to smoke test regression")
-                else:
-                    passed.append(entry.simulator_id)
-            except Exception as e:
-                self.quarantine(entry.simulator_id, f"reverification exception: {e}")
+            reason = self._reverify_entry(entry)
+            if reason is None:
+                passed.append(entry.simulator_id)
+            else:
+                self.quarantine(entry.simulator_id, reason)
                 quarantined.append(entry.simulator_id)
-                notes.append(f"Quarantined {entry.simulator_id} due to reverification error: {e}")
+                notes.append(f"Quarantined {entry.simulator_id}: {reason}")
+            # §5.8 step 4: record the reverification instant regardless of verdict.
+            self._update_last_reverified_at(entry.simulator_id, ran_at)
 
         return ReverificationReport(
-            ran_at=datetime.datetime.now(datetime.UTC),
+            ran_at=ran_at,
             entries_checked=len(active),
             entries_passed=tuple(passed),
             entries_quarantined=tuple(quarantined),
             notes=tuple(notes),
         )
+
+    def _reverify_entry(self, entry: CatalogEntry) -> str | None:
+        """Run the §5.8 drift checks for one entry; return a quarantine reason or None.
+
+        Returns None when every applicable check passes. The first failing check short-
+        circuits and returns its reason string (the value passed to ``quarantine``). Any
+        unexpected exception during reverification is itself a quarantine reason — a probe
+        that cannot complete is treated as drift, never silently passed.
+        """
+        try:
+            base_image_reason = self._reverify_base_image(entry)
+            if base_image_reason is not None:
+                return base_image_reason
+
+            smoke_rec = self.smoke(entry.simulator_id, raise_on_failure=False)
+            if not smoke_rec.passed:
+                return "smoke regression"
+
+            return self._reverify_license_drift(entry)
+        except Exception as e:
+            return f"reverification exception: {e}"
+
+    def _reverify_base_image(self, entry: CatalogEntry) -> str | None:
+        """§5.8 step 1: re-resolve the pinned base image by digest (live runtimes only).
+
+        Skipped when no live container runtime is configured (mock onboarding has no
+        registry to probe; mirrors the live-vs-mock gate in ``build``). When a live
+        runtime is present, the manifest's ``container_recipe.base_image_sha`` is
+        re-resolved; a served digest that differs from the pin means the upstream tag was
+        rewritten — return the quarantine reason. Returns None when the pin still holds or
+        the check does not apply on this posture.
+        """
+        if self.container_runtime is None:
+            return None
+        manifest_path = self.manifest_root / entry.simulator_id / "manifest.yaml"
+        manifest = _load_and_verify_manifest(manifest_path)
+        pinned = manifest.container_recipe.base_image_sha
+        resolved = self.container_runtime.resolve_base_image(pinned)
+        if resolved != pinned:
+            return f"base-image SHA drift: pinned {pinned}, registry served {resolved}"
+        return None
+
+    def _reverify_license_drift(self, entry: CatalogEntry) -> str | None:
+        """§5.8 step 3: re-audit licenses iff the OSI snapshot changed since onboarding.
+
+        Compares the live ``_osi_snapshot_hash`` to the ``osi_db_snapshot_hash`` recorded
+        in the entry's stored audit report. When they match, the audit basis is unchanged
+        and nothing is re-run (None). When they differ, the OSI list moved under the
+        entry, so the license audit is re-run against the manifest; a re-audit that now
+        denies returns the quarantine reason (``audit_license`` raises
+        ``CatalogLicenseViolation`` on a deny verdict, which the caller maps to a reason).
+        Returns None when the re-audit still allows.
+        """
+        report_path = Path(entry.license_audit_report_path)
+        if not report_path.exists():
+            # The recorded audit basis is gone; we cannot prove the snapshot is unchanged.
+            return f"license audit report missing at {report_path}"
+        recorded = LicenseAuditReport.model_validate_json(
+            report_path.read_text(encoding="utf-8")
+        )
+        if recorded.osi_db_snapshot_hash == self._osi_snapshot_hash:
+            return None
+        manifest_path = self.manifest_root / entry.simulator_id / "manifest.yaml"
+        try:
+            self.audit_license(manifest_path)
+        except CatalogLicenseViolation as e:
+            return f"license drift: {e}"
+        return None
+
+    def _update_last_reverified_at(
+        self, simulator_id: SimulatorId, when: datetime.datetime
+    ) -> None:
+        """Persist the reverification instant on the entry (§5.8 step 4)."""
+        with self._db_lock, self._db_conn:
+            cursor = self._db_conn.cursor()
+            cursor.execute(
+                "UPDATE catalog_entries SET last_reverified_at = ? WHERE simulator_id = ?",
+                (when.isoformat(), simulator_id),
+            )
 
     def quarantine(self, simulator_id: SimulatorId, reason: str) -> None:
         """Moves an entry to quarantined status."""

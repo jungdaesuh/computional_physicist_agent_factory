@@ -187,6 +187,8 @@ def mine_gap_candidates(
             _promoted_sources(finding, promoted_ids, promoted_set),
             finding.confidence,
             seed_query,
+            finding.source_domain,
+            finding.target_domain,
         )
         for finding in findings
     )
@@ -292,7 +294,13 @@ def _gap_candidate(
     source_papers: tuple[str, ...],
     confidence: float,
     seed_query: str,
+    source_domain: str | None,
+    target_domain: str | None,
 ) -> GapCandidate:
+    # source_domain/target_domain pass through from the finding; the analysis layer
+    # keeps them None (it owns no domain labels), so the cross-domain pair is resolved
+    # later at the G1 spec-minting seam. At None they are hash-transparent additive
+    # defaults — a same-domain gap hashes exactly as it did before these fields existed.
     candidate = GapCandidate(
         artifact_type="GapCandidate",
         created_at=datetime.now(),
@@ -303,5 +311,7 @@ def _gap_candidate(
         source_papers=source_papers,
         confidence=confidence,
         seed_query=seed_query,
+        source_domain=source_domain,
+        target_domain=target_domain,
     )
     return candidate.model_copy(update={"provenance_hash": candidate.compute_hash()})

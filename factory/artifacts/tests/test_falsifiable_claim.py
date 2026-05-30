@@ -171,15 +171,13 @@ def test_additive_defaults_are_hash_transparent() -> None:
     equals the live compute_hash() (which keeps them at their defaults but drops them in
     the canonical serializer via core._strip_additive_defaults)."""
     spec = _hypothesis()
+    # Strip the envelope plus EVERY declared additive field at its default (derived from
+    # the live _ADDITIVE_FIELDS so a future additive field — e.g. source_domain/
+    # target_domain — cannot silently re-break this invariant). At their defaults the live
+    # canonical serializer drops them too, so the recomputed hash must still match.
     payload = spec.model_dump(
-        exclude={
-            "provenance_hash",
-            "created_at",
-            "schema_version",
-            "surprise_bits",
-            "falsifiable_claim",
-            "control_parameters",
-        },
+        exclude={"provenance_hash", "created_at", "schema_version", "surprise_bits"}
+        | set(type(spec)._ADDITIVE_FIELDS),
         mode="json",
     )
     canonical = json.dumps(

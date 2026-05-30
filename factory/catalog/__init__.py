@@ -52,6 +52,7 @@ from factory.catalog.errors import (
     ManifestRegistryDrift,
     ManifestValidationError,
     OnboardingDecisionLedgerCorrupted,
+    OnboardingNotApproved,
     SmokeTestFailed,
     StaleMaintenanceSignal,
 )
@@ -74,8 +75,11 @@ from factory.catalog.license import (
     audit_manifest_path,
 )
 from factory.catalog.onboard import (
+    DRAFT_SENTINEL,
     DependencyProposal,
     ManifestProposal,
+    draft_manifest_yaml_from_proposal,
+    propose_manifest_from_documentation,
     propose_manifest_from_repo,
 )
 from factory.catalog.smoke import (
@@ -94,6 +98,7 @@ __all__ = [
     "ManifestValidationError",
     "StaleMaintenanceSignal",
     "OnboardingDecisionLedgerCorrupted",
+    "OnboardingNotApproved",
     "CatalogLicenseViolation",
     "ContainerBuildFailed",
     "SmokeTestFailed",
@@ -140,6 +145,9 @@ __all__ = [
     "DependencyProposal",
     "ManifestProposal",
     "propose_manifest_from_repo",
+    "draft_manifest_yaml_from_proposal",
+    "propose_manifest_from_documentation",
+    "DRAFT_SENTINEL",
     "SmokeBaseline",
     "SmokeComparison",
     "StaticSmokeRuntime",

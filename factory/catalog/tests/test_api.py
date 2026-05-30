@@ -164,3 +164,195 @@ def test_lookup_and_quarantine_error(setup_catalog: tuple[Catalog, Path, Path]) 
 
     with pytest.raises(EntryQuarantined):
         catalog.get("solver-quarantine")
+
+
+# --------------------------------------------------------------------------- G3
+
+
+def test_empty_license_text_rejected_at_load(
+    setup_catalog: tuple[Catalog, Path, Path],
+) -> None:
+    """A dependency with empty license_text is rejected at manifest LOAD (G3).
+
+    Against the old schema (no min-length) an empty license_text passed the §5.2 phrase
+    scan vacuously and onboarded; the validator now rejects it loudly. The manifest YAML
+    is hand-written with a placeholder hash so onboard() reaches the load-time validator.
+    """
+    catalog, tmp_path, _ = setup_catalog
+    manifest_dict = make_valid_manifest_dict("solver-empty-license")
+    manifest_dict["dependency_graph"]["nodes"][0]["license_text"] = "   "  # whitespace only
+    manifest_dir = tmp_path / "solver-empty-license"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({**manifest_dict, "manifest_hash": "0" * 64}), encoding="utf-8"
+    )
+
+    with pytest.raises(ManifestValidationError) as exc:
+        catalog.onboard(manifest_dir / "manifest.yaml")
+    assert "license_text" in str(exc.value)
+
+
+# --------------------------------------------------------------------------- G4
+
+
+def _file_catalog(registry_root: Path, license_db: Path) -> Catalog:
+    """A file-backed (mock_mode=False) catalog sharing one registry/manifest tree.
+
+    A deterministic MockContainerRuntime is injected so onboarding can build an image and
+    reverify's base-image probe (step 1) can run: the mock registry echoes the pinned
+    digest, so a non-tampered entry passes that step. The reference smoke runtime is
+    injected so reverify's smoke step (step 2) runs without physics.
+    """
+    from factory.catalog.build import MockContainerRuntime
+
+    return Catalog(
+        registry_path=registry_root / "registry.sqlite",
+        manifest_root=registry_root / "manifests",
+        license_db_path=license_db,
+        builder_backend="mock",
+        mock_mode=False,
+        container_runtime=MockContainerRuntime(),
+        smoke_runtime_factory=reference_smoke_runtime_factory,
+    )
+
+
+def _write_license_db(path: Path, *, licenses: list[str], snapshot_hash: str) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "licenses-osi.json").write_text(
+        json.dumps({"licenses": licenses, "snapshot_hash": snapshot_hash}), encoding="utf-8"
+    )
+    (path / "redistributable-carveouts.json").write_text(
+        json.dumps({"carve_outs": []}), encoding="utf-8"
+    )
+    return path
+
+
+def test_reverify_quarantines_on_license_drift(tmp_path: Path) -> None:
+    """A moved OSI snapshot that newly DENIES a dependency quarantines on reverify (G4).
+
+    Onboard under an OSI list that approves MIT (snapshot snap-1). Re-open the same
+    registry under a DIFFERENT snapshot (snap-2) whose OSI list no longer contains MIT.
+    reverify_all sees the stored audit's snapshot (snap-1) != current (snap-2), re-runs
+    the license audit, finds the now-unapproved MIT dependency, and quarantines — none of
+    which the old smoke-only reverify did.
+    """
+    registry_root = tmp_path / "registry_root"
+    onboard_db = _write_license_db(
+        tmp_path / "osi_v1", licenses=["MIT", "Apache-2.0"], snapshot_hash="snap-1"
+    )
+    catalog = _file_catalog(registry_root, onboard_db)
+    manifest_path = write_manifest_tree(
+        tmp_path / "src" / "solver-drift", make_valid_manifest_dict("solver-drift")
+    )
+    catalog.onboard(manifest_path)
+    assert {e.simulator_id for e in catalog.list_entries()} == {"solver-drift"}
+
+    # The OSI list moved under the entry: MIT is no longer approved, new snapshot hash.
+    drifted_db = _write_license_db(
+        tmp_path / "osi_v2", licenses=["Apache-2.0"], snapshot_hash="snap-2"
+    )
+    drifted_catalog = _file_catalog(registry_root, drifted_db)
+
+    report = drifted_catalog.reverify_all()
+
+    assert "solver-drift" in report.entries_quarantined
+    assert "solver-drift" not in report.entries_passed
+    with pytest.raises(EntryQuarantined):
+        drifted_catalog.get("solver-drift")
+
+
+def test_reverify_no_quarantine_when_snapshot_unchanged(tmp_path: Path) -> None:
+    """An unchanged OSI snapshot does NOT trigger a re-audit; the entry passes (G4).
+
+    Guards the drift gate: reverify must re-audit ONLY when the snapshot moved, so an
+    entry whose smoke + snapshot are stable stays active across reverify.
+    """
+    registry_root = tmp_path / "registry_root"
+    license_db = _write_license_db(
+        tmp_path / "osi", licenses=["MIT", "Apache-2.0"], snapshot_hash="snap-stable"
+    )
+    catalog = _file_catalog(registry_root, license_db)
+    manifest_path = write_manifest_tree(
+        tmp_path / "src" / "solver-stable", make_valid_manifest_dict("solver-stable")
+    )
+    catalog.onboard(manifest_path)
+
+    report = catalog.reverify_all()
+
+    assert "solver-stable" in report.entries_passed
+    assert "solver-stable" not in report.entries_quarantined
+
+
+def test_reverify_quarantines_on_base_image_sha_drift(tmp_path: Path) -> None:
+    """A live runtime that resolves the base image to a DIFFERENT digest quarantines (G4).
+
+    Simulates an upstream tag rewrite: onboarding records the pinned digest; at reverify a
+    live runtime resolves that pin to a different served digest (§5.8 step 1), so the
+    entry is quarantined before smoke even runs. The runtime builds normally (mock digest)
+    but its resolve_base_image returns a deliberately-wrong SHA.
+    """
+    from factory.catalog.build import (
+        BuildRequest,
+        BuildResult,
+        MockContainerRuntime,
+        RuntimeKind,
+    )
+
+    class _DriftingRuntime:
+        """Builds like the mock runtime but reports a rewritten base-image digest."""
+
+        kind: RuntimeKind = "mock"
+
+        def __init__(self) -> None:
+            self._mock = MockContainerRuntime()
+
+        def build_image(self, request: BuildRequest) -> BuildResult:
+            return self._mock.build_image(request)
+
+        def resolve_base_image(self, base_image_sha: str) -> str:
+            del base_image_sha  # upstream tag was rewritten: serve a different digest
+            return "sha256:" + "9" * 64
+
+    registry_root = tmp_path / "registry_root"
+    license_db = _write_license_db(
+        tmp_path / "osi", licenses=["MIT", "Apache-2.0"], snapshot_hash="snap-1"
+    )
+    catalog = Catalog(
+        registry_path=registry_root / "registry.sqlite",
+        manifest_root=registry_root / "manifests",
+        license_db_path=license_db,
+        builder_backend="mock",
+        mock_mode=False,
+        container_runtime=_DriftingRuntime(),
+        smoke_runtime_factory=reference_smoke_runtime_factory,
+    )
+    manifest_path = write_manifest_tree(
+        tmp_path / "src" / "solver-img-drift", make_valid_manifest_dict("solver-img-drift")
+    )
+    catalog.onboard(manifest_path)
+
+    report = catalog.reverify_all()
+
+    assert "solver-img-drift" in report.entries_quarantined
+    assert any("base-image SHA drift" in note for note in report.notes)
+
+
+def test_reverify_updates_last_reverified_at(tmp_path: Path) -> None:
+    """reverify_all stamps last_reverified_at on a passing entry (was NULL before) (G4)."""
+    registry_root = tmp_path / "registry_root"
+    license_db = _write_license_db(
+        tmp_path / "osi", licenses=["MIT", "Apache-2.0"], snapshot_hash="snap-1"
+    )
+    catalog = _file_catalog(registry_root, license_db)
+    manifest_path = write_manifest_tree(
+        tmp_path / "src" / "solver-ts", make_valid_manifest_dict("solver-ts")
+    )
+    entry = catalog.onboard(manifest_path)
+    assert entry.last_reverified_at is None  # §5.8 step 4 had never run
+
+    report = catalog.reverify_all()
+    assert "solver-ts" in report.entries_passed
+
+    refreshed = catalog.get("solver-ts")
+    assert refreshed.last_reverified_at is not None
+    assert refreshed.last_reverified_at == report.ran_at

@@ -10,11 +10,15 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+import pytest
 
 from factory.artifacts.api import (
     ArtifactHash,
+    ArtifactProvenanceMismatch,
     CouncilId,
     CouncilVerdict,
     DissentEntry,
@@ -29,6 +33,7 @@ from factory.artifacts.api import (
 )
 from factory.artifacts.persist import write_artifact_atomic
 from factory.ledger import Ledger
+from factory.state_machine.c5_decision import C5DecisionRecord, C5SaturatedClusterDecision
 
 _TS = datetime(2026, 5, 29, 12, 0, 0, tzinfo=UTC)
 _OBS = "force_balance_residual"
@@ -392,3 +397,89 @@ def test_dissent_heavy_excludes_stale_and_honors_k(tmp_path: Path) -> None:
         rows = ledger.dissent_heavy_entries(k=10)
         assert hashes[2] not in {r.entry_hash for r in rows}
         assert {r.entry_hash for r in rows} == {hashes[0], hashes[1]}
+
+
+# --------------------------------------------------------------------------
+# B3-G1: list_c5_decisions — the human spot-check audit surface for C5 decision records
+# --------------------------------------------------------------------------
+
+
+def _decision_record(*, created_at: datetime, retired_id: str) -> C5DecisionRecord:
+    """A minimal content-addressed C5DecisionRecord carrying one (retired) saturated cluster."""
+    record = C5DecisionRecord(
+        artifact_type="C5DecisionRecord",
+        created_at=created_at,
+        provenance_hash="0" * 64,
+        parent_hashes=(),
+        chairman_decision="approve",
+        session_id="sess-audit",
+        verdict_hash="",
+        qualified_track=False,
+        domain_shifts=(),
+        simulator_shifts=(),
+        saturated_clusters=(
+            C5SaturatedClusterDecision(
+                hypothesis_id=HypothesisId(retired_id),
+                attempt_count=3,
+                negative_fraction=1.0,
+                mean_surprise_bits=0.0,
+                retired=True,
+            ),
+        ),
+        criteria_evaluations=(),
+        budget_directives=(),
+    )
+    return _hashed(record)
+
+
+def test_list_c5_decisions_returns_persisted_records_newest_first(tmp_path: Path) -> None:
+    """list_c5_decisions surfaces every persisted C5 decision record, ordered newest-first,
+    honoring the limit (the slow-cadence human spot-check audit surface, B3-G1)."""
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        decisions_dir = ledger.c5_decisions_dir()
+        base = datetime(2026, 5, 29, 12, 0, 0, tzinfo=UTC)
+        older = _decision_record(created_at=base, retired_id="HYP-OLD")
+        newer = _decision_record(created_at=base + timedelta(days=14), retired_id="HYP-NEW")
+        write_artifact_atomic(decisions_dir, older)
+        write_artifact_atomic(decisions_dir, newer)
+
+        records = ledger.list_c5_decisions()
+
+        # Newest-first.
+        assert [r.provenance_hash for r in records] == [
+            newer.provenance_hash,
+            older.provenance_hash,
+        ]
+        # The measurable retire signal round-trips on the audited record.
+        assert records[0].saturated_clusters[0].hypothesis_id == HypothesisId("HYP-NEW")
+        assert records[0].saturated_clusters[0].retired is True
+        # limit caps the result to the newest.
+        assert [r.provenance_hash for r in ledger.list_c5_decisions(limit=1)] == [
+            newer.provenance_hash
+        ]
+
+
+def test_list_c5_decisions_is_empty_when_none_persisted(tmp_path: Path) -> None:
+    """With no decision records written, the audit surface returns an empty list (no crash)."""
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        assert ledger.list_c5_decisions() == []
+
+
+def test_list_c5_decisions_raises_loud_on_a_tampered_record(tmp_path: Path) -> None:
+    """A tampered decision record is caught LOUDLY on the audit read (verify-on-read), never
+    served as authentic (integrity boundary)."""
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        decisions_dir = ledger.c5_decisions_dir()
+        record = _decision_record(
+            created_at=datetime(2026, 5, 29, tzinfo=UTC), retired_id="HYP-X"
+        )
+        write_artifact_atomic(decisions_dir, record)
+
+        # Tamper the on-disk content so the recomputed hash no longer matches.
+        path = decisions_dir / f"{record.provenance_hash}.json"
+        corrupted = json.loads(path.read_text(encoding="utf-8"))
+        corrupted["session_id"] = "tampered-session"
+        path.write_text(json.dumps(corrupted, indent=2), encoding="utf-8")
+
+        with pytest.raises(ArtifactProvenanceMismatch):
+            ledger.list_c5_decisions()

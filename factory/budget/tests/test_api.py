@@ -13,6 +13,7 @@ import pytest
 from factory.artifacts import HypothesisId
 from factory.budget import (
     AggregateCapTriggered,
+    BudgetConfigError,
     BudgetExhausted,
     BudgetLedgerCorrupted,
     BudgetTracker,
@@ -119,6 +120,87 @@ def test_aggregate_kill_switch(tmp_path: Path) -> None:
     tracker.set_cap(aggregate_usd=5.0, clear_halt=True)
     assert not tracker._halt_sentinel.exists()
     tracker.check_and_deduct(h_id, "test", estimated_cost_usd=0.1)
+
+
+def test_per_hypothesis_cap_above_aggregate_is_rejected(tmp_path: Path) -> None:
+    """set_cap refuses to raise per-hyp above the aggregate cap (spec 013 §4.1).
+
+    A $1500 per-hypothesis cap under a $500 aggregate is silently meaningless —
+    the aggregate tier trips first — so the operator "may not silently raise it
+    above the aggregate cap". The guard raises BudgetConfigError naming both
+    values and leaves the per-hyp default UNCHANGED (fail-closed: no partial
+    mutation on the integrity boundary). Against the old behavior this set_cap
+    silently accepted the value, so this test would have failed (no raise).
+    """
+    tracker = BudgetTracker(
+        config_path=tmp_path / "budget.yaml",
+        state_path=tmp_path / "state.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    tracker._aggregate_dollar_cap = 500.0
+    before = tracker._default_hyp_dollars
+
+    with pytest.raises(BudgetConfigError) as excinfo:
+        tracker.set_cap(per_hypothesis_usd=1500.0)
+
+    # The message must name both load-bearing values so the operator sees the
+    # conflict, not just that "something" was rejected.
+    msg = str(excinfo.value)
+    assert "1500" in msg
+    assert "500" in msg
+    # Fail-closed: the rejected value was not applied.
+    assert tracker._default_hyp_dollars == before
+
+    # Setting per-hyp to exactly the aggregate is allowed (not strictly above).
+    tracker.set_cap(per_hypothesis_usd=500.0)
+    assert tracker._default_hyp_dollars == 500.0
+
+
+def test_aggregate_then_per_hypothesis_above_1k_is_routine_and_spendable(tmp_path: Path) -> None:
+    """Raising the aggregate first unlocks a routine >$1k per-hypothesis spend.
+
+    This is the Phase C ">$1k per-hypothesis routine" proof and the converse of
+    the rejection guard: once the aggregate is raised to $2000, a $1500 per-hyp
+    cap is accepted, and a hypothesis opened against that default can actually
+    spend past $1000 in one deduction with no spurious cap firing (neither
+    per-hyp, nor aggregate). Both orderings are covered: setting both in a single
+    set_cap call (aggregate applied before the per-hyp guard runs) also succeeds.
+    """
+    tracker = BudgetTracker(
+        config_path=tmp_path / "budget.yaml",
+        state_path=tmp_path / "state.json",
+        ledger_path=tmp_path / "ledger.jsonl",
+    )
+    tracker._control_dir = tmp_path / "_control"
+    tracker._halt_sentinel = tracker._control_dir / "HALT_AGGREGATE_CAP"
+    # Day cap must not be the limiting tier for this >$1k proof.
+    tracker._day_cap_dollars = 100_000.0
+
+    # Ordering A: aggregate first, then per-hyp above $1k — accepted.
+    tracker.set_cap(aggregate_usd=2000.0)
+    tracker.set_cap(per_hypothesis_usd=1500.0)
+    assert tracker._default_hyp_dollars == 1500.0
+
+    # A hypothesis opened with no explicit caps inherits the $1500 default.
+    h_id = HypothesisId("H-1k")
+    budget = tracker.open_hypothesis(h_id)
+    assert budget.dollar_cap == 1500.0
+
+    # Spend $1200 in one shot: past $1000, under both the $1500 per-hyp cap and
+    # the $2000 aggregate. No cap may fire.
+    res = tracker.check_and_deduct(h_id, "council", estimated_cost_usd=1200.0)
+    res.commit(actual_cost_usd=1200.0, actual_tokens=1, wall_clock_seconds=1.0)
+
+    remaining = tracker.remaining(h_id)
+    assert remaining.hypothesis.dollars == pytest.approx(300.0)  # 1500 - 1200
+    assert remaining.aggregate.dollars == pytest.approx(800.0)  # 2000 - 1200
+    assert not tracker._halt_sentinel.exists()
+
+    # Ordering B: aggregate + per-hyp in a SINGLE call, both above $1k — accepted
+    # because the aggregate is applied before the per-hyp guard evaluates.
+    tracker.set_cap(aggregate_usd=5000.0, per_hypothesis_usd=4000.0)
+    assert tracker._default_hyp_dollars == 4000.0
+    assert tracker._aggregate_dollar_cap == 5000.0
 
 
 def test_daily_reset(tmp_path: Path) -> None:

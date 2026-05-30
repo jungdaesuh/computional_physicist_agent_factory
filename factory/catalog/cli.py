@@ -14,6 +14,10 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from factory.catalog.api import Catalog, EntryStatus
+from factory.catalog.onboard import (
+    draft_manifest_yaml_from_proposal,
+    propose_manifest_from_repo,
+)
 
 logger = logging.getLogger("factory.catalog.cli")
 
@@ -43,6 +47,31 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
     onboard_parser = subparsers.add_parser("onboard", help="Onboard a new simulator manifest")
     onboard_parser.add_argument("manifest", help="Path to manifest YAML file")
     onboard_parser.add_argument("--attempt-id", help="Optional attempt identifier")
+
+    # propose subcommand — draft a NON-onboardable manifest skeleton from a repo (Phase B).
+    propose_parser = subparsers.add_parser(
+        "propose",
+        help="Draft a manifest skeleton from a repository (does NOT onboard)",
+    )
+    propose_parser.add_argument(
+        "--repo-root", required=True, help="Path to the upstream simulator repository"
+    )
+    propose_parser.add_argument(
+        "--simulator-id", required=True, help="Simulator ID for the drafted manifest"
+    )
+    propose_parser.add_argument(
+        "--domain", required=True, help="Physics domain for the drafted manifest"
+    )
+    propose_parser.add_argument(
+        "--observable",
+        action="append",
+        default=[],
+        help="A computed observable (repeat for several)",
+    )
+    propose_parser.add_argument(
+        "--out",
+        help="Where to write the draft YAML (default: <repo-root>/manifest.draft.yaml)",
+    )
 
     # audit-license subcommand
     audit_parser = subparsers.add_parser("audit-license", help="Run license audit on a manifest")
@@ -83,6 +112,29 @@ def main(argv: Sequence[str] = sys.argv[1:]) -> None:
     quarantine_parser.add_argument("reason", help="Reason for quarantine")
 
     args = parser.parse_args(argv)
+
+    # `propose` is a pure drafting action — it never touches the registry/catalog and
+    # never onboards. Handle it before constructing the Catalog so no spurious registry
+    # DB is created for a draft-only run.
+    if args.command == "propose":
+        proposal = propose_manifest_from_repo(
+            Path(args.repo_root),
+            simulator_id=args.simulator_id,
+            domain=args.domain,
+            computed_observables=tuple(args.observable),
+        )
+        draft_yaml = draft_manifest_yaml_from_proposal(proposal)
+        out_path = (
+            Path(args.out) if args.out else Path(args.repo_root) / "manifest.draft.yaml"
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(draft_yaml, encoding="utf-8")
+        print(f"Wrote NON-onboardable manifest draft: {out_path}")
+        print(
+            "Fill every TODO-HUMAN-VERIFY field, finalize manifest_hash, and record an "
+            "onboarding approval before running `catalog onboard`."
+        )
+        return
 
     # Initialize Catalog
     catalog = Catalog(

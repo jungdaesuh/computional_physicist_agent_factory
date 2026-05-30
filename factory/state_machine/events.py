@@ -10,6 +10,10 @@
 # 2. Terminal cycle event (cycle_complete).
 # 3. Operator control mutation recorded against a cycle (control_event).
 # 4. C5 program-direction no-consensus signal (spec §5.5).
+# 5. C5 measurable-decision telemetry (spec §5.5 / spec 012:677): the decision record was
+#    persisted (c5_decision), a saturated gap-cluster was retired (c5_retire), and the
+#    DomainScope changed on either axis or the per-hypothesis budget was reset
+#    (c5_scope_change).
 
 from __future__ import annotations
 
@@ -21,6 +25,9 @@ REGISTERED_EVENTS: tuple[str, ...] = (
     "cycle_complete",
     "control_event",
     "c5_no_consensus",
+    "c5_decision",
+    "c5_retire",
+    "c5_scope_change",
 )
 
 PAYLOAD_SCHEMAS: dict[str, type] = {}

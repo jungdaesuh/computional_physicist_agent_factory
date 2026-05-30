@@ -373,6 +373,49 @@ def read_budget_snapshot() -> BudgetSnapshot:
     )
 
 
+# Program-wide aggregate-cap kill switch (spec 013 §5.5 / SPEC §10 #7). When the
+# BudgetTracker trips the aggregate dollar cap it writes this sentinel under the runs
+# workspace's ``_control`` dir AND every subsequent reservation re-raises
+# ``AggregateCapTriggered`` off it. The path mirrors ``BudgetTracker._halt_sentinel``
+# (``state_path.parent.parent / "_control" / "HALT_AGGREGATE_CAP"``) — the operator's
+# tracker is rooted at ``<runs>/_budget/state.json`` so the sentinel resolves to
+# ``<runs>/_control/HALT_AGGREGATE_CAP``. The operator owns the multi-cycle loop and the
+# state machine cannot import it, so the loop reads this FILE-based control contract
+# directly (the same pattern the state machine uses for ``_control/events`` clearance).
+_CONTROL_DIRNAME: str = "_control"
+_AGGREGATE_HALT_SENTINEL_NAME: str = "HALT_AGGREGATE_CAP"
+
+
+def _aggregate_halt_sentinel_path(*, mock_mode: bool) -> Path:
+    """The aggregate-cap halt sentinel path for this run (SSOT with BudgetTracker).
+
+    Resolved under the SAME mutation runs root the operator's BudgetTracker is rooted
+    at (isolated ``runs/_mock`` in mock mode), so the operator loop probes exactly the
+    file the tracker writes on a program halt — one path, one owner.
+    """
+    return mutation_runs_dir(mock_mode=mock_mode) / _CONTROL_DIRNAME / _AGGREGATE_HALT_SENTINEL_NAME
+
+
+def aggregate_halt_active(*, mock_mode: bool) -> bool:
+    """Whether the program-wide aggregate-cap kill switch has tripped (loop must STOP).
+
+    The single safety probe the operator's multi-cycle loop consults BEFORE starting
+    each next cycle. Returns True once the BudgetTracker has halted the program on the
+    aggregate dollar cap — detected by the presence of the ``HALT_AGGREGATE_CAP``
+    sentinel (spec 013 §5.5), the durable program-global signal that outlives any one
+    cycle's tracker instance.
+
+    This is the defense against the cost-escalation failure (SPEC §10 #7): the state
+    machine routes a single cycle that trips the aggregate cap to INTRACTABLE (one
+    cycle's terminal), but it has no authority over the loop above it. Without this
+    probe the loop would start the NEXT cycle, which re-raises the sentinel-backed cap
+    and burns as intractable too — every remaining cycle wasted. The loop reads the
+    file directly because it owns the loop and the state machine cannot import the
+    operator layer (the same cross-module file contract as ``_control/events``).
+    """
+    return _aggregate_halt_sentinel_path(mock_mode=mock_mode).exists()
+
+
 # --------------------------------------------------------------------------
 # Live cycle driver — build the per-cycle collaborators and drive the StateMachine
 # --------------------------------------------------------------------------
@@ -553,6 +596,15 @@ def _build_catalog() -> Catalog:
     runtime), and ``mock_mode=False`` so it reads the real SQLite registry. A fresh
     handle is built per call because a SQLite connection is thread-bound and the gate
     bodies run in the orchestrator's per-gate-timeout worker thread.
+
+    ``require_human_approval=True`` arms the spec-004 §5.4/§5.9 human onboarding gate on
+    the AUTONOMOUS live path: any ``onboard`` through this catalog activates an entry
+    only when an ``approve`` onboarding-decision is recorded against the manifest's
+    content hash (else ``OnboardingNotApproved``), so a rejected/undecided manifest can
+    never self-activate while the factory runs unattended. The human-driven
+    ``factory catalog onboard`` CLI constructs its own catalog AFTER persisting that
+    approval, so it stays green; mock/test catalogs are NOT armed (Phase-A shared-path
+    tests keep the default-off behavior).
     """
     runs_dir = runs_root()
     return Catalog(
@@ -560,6 +612,7 @@ def _build_catalog() -> Catalog:
         manifest_root=runs_dir / "catalog" / "manifests",
         license_db_path=_CATALOG_LICENSE_DB_PATH,
         mock_mode=False,
+        require_human_approval=True,
     )
 
 
@@ -854,6 +907,14 @@ def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
     read and mutates it through ``scope_path`` (GE.4): an approve/qualified decision is
     written back to that file, so the next cycle's gates + the ledger's
     ``domain_scope_expanded`` trigger observe the expansion (the feed-forward loop).
+
+    The scheduler is also handed the operator's BudgetTracker (the SAME SSOT tracker the
+    rest of the operator drives — ``operator_budget_tracker``, one tracker per run), so a
+    C5 ``Set-hypothesis-budget`` directive on an approve/qualified verdict actually
+    raises the per-hypothesis cap via ``set_cap`` (SPEC §11 Phase C). An over-aggregate
+    directive the tracker REJECTS (``BudgetConfigError``) is recorded as rejected by the
+    scheduler, never silently dropped. In mock mode the tracker is the isolated no-op
+    persister (same mock boundary as the runner/archive), so a mock tick sets nothing.
     """
     runs_dir = mutation_runs_dir(mock_mode=mock_mode)
     ledger = Ledger(
@@ -867,12 +928,16 @@ def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
     os.environ["FACTORY_DOMAIN_SCOPE"] = str(scope_path)
     domain_scope = _resolve_cycle_domain_scope(scope_path)
 
+    # One operator BudgetTracker SSOT for this run: the SAME tracker handed to the C5
+    # council runner (its deliberation spend) AND to the scheduler (its budget
+    # directives), so C5 reads/writes the same caps the cycles and `budget set` use —
+    # never a second parallel tracker.
+    budget_tracker = operator_budget_tracker(mock_mode=mock_mode)
+
     runner: C5CouncilRunner | None = None
     strategy_archive: StrategyArchive | None = None
     if not mock_mode:
-        runner = _build_c5_council_runner(
-            _council_lineup_path(), operator_budget_tracker(mock_mode=False)
-        )
+        runner = _build_c5_council_runner(_council_lineup_path(), budget_tracker)
         strategy_archive = _build_c5_strategy_archive()
     return C5Scheduler(
         _C5_CADENCE,
@@ -881,6 +946,7 @@ def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
         council_runner=runner,
         strategy_archive=strategy_archive,
         scope_path=scope_path,
+        budget_tracker=budget_tracker,
     )
 
 

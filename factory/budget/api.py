@@ -939,11 +939,38 @@ class BudgetTracker:
         hypothesis_id: HypothesisId | None = None,
         clear_halt: bool = False,
     ) -> None:
-        """Modifies caps and handles program resumption."""
+        """Modifies caps and handles program resumption.
+
+        Integrity guard (spec 013 §4.1): an operator "may not silently raise"
+        the per-hypothesis dollar cap above the aggregate dollar cap. A per-hyp
+        cap above the aggregate is meaningless — the aggregate tier always trips
+        first — so it almost always signals a mistake (e.g. raising per-hyp to
+        ``$1500`` while the aggregate is still ``$500``). It is rejected LOUDLY
+        with ``BudgetConfigError`` naming both values. The comparison is made
+        against the *effective post-call* aggregate: an ``aggregate_usd`` set in
+        this same call is applied first, so ``set_cap(aggregate_usd=2000,
+        per_hypothesis_usd=1500)`` is accepted in a single call. This is the
+        guard that makes a ">$1k per-hypothesis" run coherent: to raise per-hyp
+        to ``$1000+`` an operator must first raise the aggregate to at least that.
+        """
         logger.info("set_cap")
         with self._lock:
+            # Apply the aggregate first so the per-hyp guard below validates
+            # against the post-call aggregate, then reject an out-of-bounds
+            # per-hyp cap BEFORE mutating any per-hyp state (fail-closed: no
+            # partial application on the integrity boundary).
             if aggregate_usd is not None:
                 self._aggregate_dollar_cap = aggregate_usd
+            if per_hypothesis_usd is not None and per_hypothesis_usd > self._aggregate_dollar_cap:
+                raise BudgetConfigError(
+                    "Refusing to set per-hypothesis dollar cap "
+                    f"${per_hypothesis_usd:g} above the aggregate dollar cap "
+                    f"${self._aggregate_dollar_cap:g}: the aggregate tier would "
+                    "trip first, making the per-hypothesis cap silently "
+                    "meaningless. Raise the aggregate cap to at least "
+                    f"${per_hypothesis_usd:g} first (set both in one set_cap call "
+                    "via aggregate_usd= if intentional)."
+                )
             if daily_usd is not None:
                 self._day_cap_dollars = daily_usd
             if per_hypothesis_usd is not None:

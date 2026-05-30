@@ -154,7 +154,7 @@ python -m factory.budget reset-day --confirm
 
 ### 2.5 Set the aggregate kill switch
 
-The aggregate cap is the **single largest defense** against the cost-escalation failure mode (SPEC.md §10.7). Spec 013 §5.5: when breached it sets `_program_halted = True`, writes `runs/_control/HALT_AGGREGATE_CAP`, the state machine polls between cycles, and all in-flight cycles complete their current operation and abort.
+The aggregate cap is the **single largest defense** against the cost-escalation failure mode (SPEC.md §10.7). Spec 013 §5.5: when breached it sets `_program_halted = True` and writes `runs/_control/HALT_AGGREGATE_CAP`. The in-flight cycle routes to `intractable` (its `check_and_deduct` re-raises `AggregateCapTriggered`), and the operator run-loop checks the sentinel via `aggregate_halt_active(...)` **before starting each next cycle** — on a trip it emits a `factory_halt` record and stops the loop rather than burning the remaining cycles. Clearing the halt (Step 2.8) is the only way to resume.
 
 To set:
 
@@ -166,7 +166,7 @@ This writes the new value into `config/budget.yaml: program.aggregate_dollar_cap
 
 Guidance:
 
-- **Default $1000.** Sized for the Phase A 90-day MVP (PRD-001) with substantial slack. A single 90-day cycle of nominal operation costs ≈$500 by the budgeting model; the default doubles that ceiling.
+- **Default $500.** The SSOT is `config/budget.yaml: program.aggregate_dollar_cap` (spec 013 §4.1), which loads to `$500.00` (see the `factory budget show` snapshot above). A single 90-day Phase A cycle of nominal operation costs ≈$500 by the budgeting model, so the default matches that ceiling: a deliberate raise (Step 2.5) is required before a longer or multi-cycle run.
 - **Phase B target $5000–$10000.** Once Catalog grows to ~30 entries and cross-sim becomes routine, the per-cycle floor rises. Confirm with a 30-day breakdown before raising.
 - **Never disable the kill switch unattended.** Setting `aggregate_kill_switch_enabled: false` is a foot-gun. The only legitimate use is short-window debugging on a fresh checkout with no live cost paths active. Re-enable in the same session.
 

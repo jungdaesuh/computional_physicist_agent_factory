@@ -93,12 +93,25 @@ class GapFinding:
     of the promoted set); the miner intersects them with the promoted set before
     constructing the GapCandidate, so ``GapCandidate.source_papers`` is always
     promoted-only.
+
+    ``source_domain`` / ``target_domain`` carry the cross-domain pair for a
+    ``methodology_transfer`` gap (SPEC §11 Phase C "method transferred from MD into
+    plasma"). DESIGN DECISION (SSOT): this analysis layer is deliberately kept
+    domain-label-FREE — a citation cluster is a graph connected-component with NO
+    physical-domain label (OpenAlexWork has no domain field), so labelling it here
+    would be fabrication. They therefore stay ``None`` at detection time; the real
+    physical domain pair is resolved DOWNSTREAM, against the simulator-catalog
+    manifest (the SSOT for a simulator's domain), at the G1 spec-minting seam
+    (state_machine.gates). The fields exist on the finding so the contract is
+    explicit and a future evidence-derived domain signal has a typed home.
     """
 
     gap_type_value: str
     confidence: float
     rationale: str
     source_work_ids: tuple[str, ...]
+    source_domain: str | None = None
+    target_domain: str | None = None
 
 
 @dataclass(frozen=True)

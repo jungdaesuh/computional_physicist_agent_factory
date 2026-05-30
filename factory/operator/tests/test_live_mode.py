@@ -313,6 +313,106 @@ def test_run_mock_cycle_drives_state_machine(tmp_path: Path) -> None:
         assert events[-1] == "cycle_complete"
 
 
+def test_c5_scheduler_uses_fortnightly_cadence(tmp_path: Path) -> None:
+    """The operator wires the 14-day fortnightly C5 cadence (lock vs. a silent weekly revert).
+
+    Phase B Lap 2 set the C5 program-direction cadence to fortnightly (spec §11). This
+    asserts BOTH the operator's cadence SSOT constant AND the cadence actually handed to
+    the C5Scheduler the operator builds, so a regression back to weekly (or any other
+    value) fails here rather than silently halving the human-spot-check interval.
+    """
+    from datetime import timedelta
+
+    from factory.operator.live import _C5_CADENCE, build_c5_scheduler
+
+    # The operator's cadence SSOT is fortnightly.
+    assert timedelta(days=14) == _C5_CADENCE
+
+    with patch.dict(os.environ, {"FACTORY_RUNS_DIR": str(tmp_path)}):
+        scheduler = build_c5_scheduler(mock_mode=True)
+    # The scheduler the operator built honors that fortnightly cadence (the value passed
+    # as its first positional arg — the cadence it gates ticks on).
+    assert scheduler._cadence == timedelta(days=14)
+
+
+def test_c5_scheduler_is_wired_with_the_operator_budget_tracker(tmp_path: Path) -> None:
+    """C3-G3: the operator hands its BudgetTracker to the C5Scheduler (budget directives apply).
+
+    Without a wired tracker a C5 ``Set-hypothesis-budget`` directive is a silent no-op
+    (recorded but never applied). This asserts the scheduler the operator builds carries
+    a tracker rooted at the operator's runs workspace (the SAME state file ``budget set``
+    and the cycles use — one SSOT tracker per run), so an approve/qualified budget
+    directive actually calls ``set_cap``.
+    """
+    from factory.operator.live import build_c5_scheduler
+
+    with patch.dict(os.environ, {"FACTORY_RUNS_DIR": str(tmp_path)}):
+        scheduler = build_c5_scheduler(mock_mode=True)
+        assert scheduler._budget_tracker is not None
+        # The tracker is rooted at the operator's mock workspace budget state (SSOT), not
+        # a CWD-relative default — proving it is the operator's tracker, not a fresh one.
+        assert scheduler._budget_tracker._state_path == (
+            tmp_path / "_mock" / "_budget" / "state.json"
+        )
+
+
+def test_record_g6_decision_targets_owning_cycle_not_report_hash(tmp_path: Path) -> None:
+    """A G6 decision's event ``target_id`` is the OWNING CYCLE id, not the report hash.
+
+    The G6 dispatcher matches ``FactoryControlEvent.target_id == cycle_id``; if the
+    decision recorded the report HASH there, the gate would stay forever PARKED. This
+    pins the seam: lay down a RunReport under a known cycle, record a real approve via
+    the operator, and assert the persisted control event's target_id equals the cycle id
+    (NOT the report hash). Fails if the seam regresses to writing the hash.
+    """
+    cycle_id = "g6-seam-cycle"
+    with patch.dict(os.environ, {"FACTORY_RUNS_DIR": str(tmp_path)}):
+        from factory.operator.live import record_g6_decision
+
+        art_dir = tmp_path / cycle_id / "artifacts"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        report = RunReport(
+            artifact_type="RunReport",
+            created_at=datetime(2026, 5, 23, 17, 10, tzinfo=UTC),
+            provenance_hash="0" * 64,
+            parent_hashes=(),
+            hypothesis_id=HypothesisId("H-G6-SEAM"),
+            title="G6 Seam Study",
+            abstract="Pin the approve target_id seam...",
+            latex_source="\\documentclass{article}",
+            figure_paths=(),
+            bibtex="@article{seam2026}",
+            embedded_council_verdict_hashes=(),
+            g6_approved=False,
+            g6_approver=None,
+            g6_approved_at=None,
+        )
+        report_hash = write_artifact_atomic(
+            art_dir, report.model_copy(update={"provenance_hash": report.compute_hash()})
+        )
+
+        response = record_g6_decision(
+            decision="approve",
+            report_hash=report_hash,
+            operator="dr-operator",
+            reason="signed-off",
+            mock_mode=False,
+        )
+
+        # Read back the persisted control event and assert its discoverable key.
+        events_dir = tmp_path / "_control" / "events"
+        event_files = sorted(events_dir.glob("*.json"))
+        assert len(event_files) == 1
+        event = json.loads(event_files[0].read_text(encoding="utf-8"))
+        assert event["event_type"] == "approve"
+        # The seam: target_id is the OWNING CYCLE id, never the report hash.
+        assert event["target_id"] == cycle_id
+        assert event["target_id"] != report_hash
+        # The report hash is preserved in the audit reason (traceability) + the response.
+        assert report_hash in event["reason"]
+        assert response.target_id == report_hash
+
+
 def _scope_with_domain(domain: str) -> DomainScope:
     """A content-addressed DomainScope whose allowed_domains include ``domain``."""
     scope = DomainScope(

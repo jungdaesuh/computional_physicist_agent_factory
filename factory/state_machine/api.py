@@ -27,13 +27,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
@@ -56,6 +57,7 @@ from factory.artifacts import (
     HypothesisSpec,
     ProvenanceBlock,
     RelitigationTrigger,
+    SimulatorId,
     UncertaintyBlock,
     ValidationResult,
     _ArtifactBase,
@@ -63,7 +65,13 @@ from factory.artifacts import (
     write_artifact_atomic,
     write_json_atomic,
 )
-from factory.budget import AggregateCapTriggered, BudgetExhausted, ReservationExpired
+from factory.budget import (
+    AggregateCapTriggered,
+    BudgetConfigError,
+    BudgetExhausted,
+    BudgetTracker,
+    ReservationExpired,
+)
 from factory.council import CouncilError
 from factory.fidelity.errors import FidelityError, LadderEmpty, TierOutOfOrder
 from factory.genver import GenVerError
@@ -87,10 +95,22 @@ from factory.module_contracts import ModuleContract
 from factory.paths import config_file
 from factory.selector.errors import SelectorConfigError, SelectorError
 from factory.state_machine.c5 import (
+    BudgetDirective,
     C5CadenceResult,
+    ClusterRetirement,
     DomainShift,
+    SimulatorShift,
     StrategyArchiveSummary,
     parse_c5_cadence,
+)
+from factory.state_machine.c5_decision import (
+    C5BudgetDirectiveRecord,
+    C5ChairmanDecision,
+    C5CriterionEvaluationRecord,
+    C5DecisionRecord,
+    C5DomainShiftRecord,
+    C5SaturatedClusterDecision,
+    C5SimulatorShiftRecord,
 )
 from factory.state_machine.checkpoint import (
     CheckpointSnapshot,
@@ -1234,6 +1254,22 @@ class StateMachine:
 # so the qualified track is durable + observable WITHOUT a DomainScope schema migration.
 QUALIFIED_TRACK_CRITERION: str = "qualified_track"
 
+# The closed set of chairman decisions a C5 verdict may carry (mirrors
+# CouncilVerdict.chairman_decision / C5ChairmanDecision), as a TYPED tuple so iterating it
+# narrows a raw decision string to the exact C5ChairmanDecision literal member (no str->Any
+# cast / no type: ignore — same pattern as expansion_criteria._STRUCTURED_KINDS).
+_C5_CHAIRMAN_DECISIONS: tuple[C5ChairmanDecision, ...] = (
+    "approve",
+    "reject",
+    "qualified",
+    "no_consensus",
+)
+
+# 64-hex content-hash shape, to recognise a real content-addressed verdict's provenance
+# hash (vs a duck-typed offline stand-in with no valid hash) when linking the decision
+# record to its deliberation.
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
 
 @dataclass(frozen=True, slots=True)
 class C5Context:
@@ -1326,6 +1362,7 @@ class C5Scheduler:
         strategy_summaries: tuple[StrategyArchiveSummary, ...] = (),
         clock: Callable[[], datetime] | None = None,
         scope_path: Path | None = None,
+        budget_tracker: BudgetTracker | None = None,
         audit_top_k: int = 10,
         dissent_heavy_k: int = 10,
         saturation_min_attempts: int = 3,
@@ -1362,6 +1399,15 @@ class C5Scheduler:
                 ``domain.persist_domain_scope`` so the ledger's ``domain_scope_expanded``
                 relitigation trigger reads the new scope. None -> no persistence (a unit
                 cycle), mirroring the council_runner-None seam.
+            budget_tracker: Optional injected ``BudgetTracker`` (SPEC §11 Phase C). When a
+                tick's verdict carries a ``Set-hypothesis-budget`` directive AND a tracker
+                is wired, the scheduler calls ``budget_tracker.set_cap(per_hypothesis_usd=
+                ...)`` so C5 can routinely raise the per-hypothesis cap. None -> the budget
+                directive is a no-op (still recorded), mirroring the council_runner-None
+                offline seam (the operator wires the live tracker). A directive the tracker
+                REJECTS (an over-aggregate per-hyp cap -> ``BudgetConfigError``) is recorded
+                as rejected on the decision record, never silently dropped and never crashing
+                the tick.
 
         Saturation/audit knobs (EXTERNALLY-OWNED, calibration-pending — spec 003 §9
         "C5 expansion criteria semantics ... Needs calibration"). The decision owner is
@@ -1384,6 +1430,7 @@ class C5Scheduler:
         self._strategy_summaries = strategy_summaries
         self._clock = clock if clock is not None else _utc_now
         self._scope_path = scope_path
+        self._budget_tracker = budget_tracker
         self._audit_top_k = audit_top_k
         self._dissent_heavy_k = dissent_heavy_k
         self._saturation_min_attempts = saturation_min_attempts
@@ -1396,20 +1443,24 @@ class C5Scheduler:
         """The current (possibly mutated) domain scope."""
         return self._domain_scope
 
-    def tick(self) -> object | None:
+    def tick(self) -> C5CadenceResult | None:
         """Run C5 if the cadence has elapsed; else no-op (returns None).
 
         On a due tick: spot-check the highest-leverage findings' integrity (GC.4 —
         re-verify + quarantine corrupt entries), build the enriched C5 context (the
         ledger audit signals + the informational expansion-criteria evaluation + parsed
-        strategy summaries), call the injected council runner, and apply the chairman
-        decision. ``no_consensus`` emits the ``factory.state_machine.c5_no_consensus``
-        telemetry event and makes no scope change (spec §5.5). Returns the CouncilVerdict
-        on a due tick with a runner, else None.
+        strategy summaries), call the injected council runner, apply the chairman decision
+        to BOTH scope axes (domains + simulator ids, SPEC §2) and the per-hypothesis budget
+        (SPEC §11), and PERSIST a measurable :class:`C5DecisionRecord` (the audit surface;
+        spec §5.5 / spec 012:677). ``no_consensus`` emits ``factory.state_machine.
+        c5_no_consensus`` and makes no scope/budget change (spec §5.5).
 
-        The cadence is honored (and the spot-check runs) even with no runner, so the
-        integrity audit is not skipped just because deliberation is not wired; only the
-        deliberate + apply step is gated on the runner (mirroring the dispatch seam).
+        Returns the parsed :class:`C5CadenceResult` with its ``decision_record`` /
+        ``decision_record_hash`` populated (the handle the operator hub sinks) on a due tick
+        WITH a runner, else None (cadence not elapsed, or no runner wired). The cadence is
+        honored (and the spot-check runs) even with no runner, so the integrity audit is not
+        skipped just because deliberation is not wired; only the deliberate + apply + persist
+        step is gated on the runner (mirroring the dispatch seam).
         """
         now = self._clock()
         if not self._cadence_elapsed(now):
@@ -1437,6 +1488,9 @@ class C5Scheduler:
             saturated_cluster_count=len(saturated_clusters),
             feasible_finding_count=self._feasible_finding_count(),
         )
+        criteria_evaluations = evaluate_expansion_criteria(
+            parse_expansion_criteria(self._domain_scope.expansion_criteria), signals
+        )
         context = C5Context(
             high_surprise=high_surprise,
             cadence_result=cadence_result,
@@ -1444,13 +1498,19 @@ class C5Scheduler:
             top_cited=top_cited,
             dissent_heavy=tuple(self._ledger.dissent_heavy_entries(self._dissent_heavy_k)),
             saturated_clusters=saturated_clusters,
-            criteria_evaluations=evaluate_expansion_criteria(
-                parse_expansion_criteria(self._domain_scope.expansion_criteria), signals
-            ),
+            criteria_evaluations=criteria_evaluations,
         )
         verdict = self._council_runner(context)
-        self._apply_decision(verdict, cadence_result)
-        return verdict
+        record = self._apply_decision(
+            verdict, cadence_result, saturated_clusters, criteria_evaluations
+        )
+        # Return the parsed cadence result carrying the persisted decision record + hash
+        # (the operator hub sinks it); the parser left those fields None.
+        return replace(
+            cadence_result,
+            decision_record=record,
+            decision_record_hash=record.provenance_hash,
+        )
 
     def _feasible_finding_count(self) -> int:
         """Count non-stale PASSED ledger entries (the supply of usable findings in scope).
@@ -1541,32 +1601,282 @@ class C5Scheduler:
             for s in strategies
         )
 
-    def _apply_decision(self, verdict: object, cadence_result: C5CadenceResult) -> None:
-        """Apply a chairman decision to the DomainScope (spec §5.5 step 5).
+    def _apply_decision(
+        self,
+        verdict: object,
+        cadence_result: C5CadenceResult,
+        saturated_clusters: tuple[SaturatedCluster, ...],
+        criteria_evaluations: tuple[CriterionEvaluation, ...],
+    ) -> C5DecisionRecord:
+        """Apply a chairman decision and persist its measurable record (spec §5.5 step 5).
 
-        ``approve`` / ``qualified`` fold BOTH the add and the remove DomainShifts into
-        the scope (expand AND contract — GC.5/GE.5) and persist the mutated scope when a
-        ``scope_path`` is wired (GE.4). ``qualified`` additionally stamps a
-        ``qualified_track`` marker onto the mutated scope's ``expansion_criteria`` (a note,
-        no schema change — the observable, durable record that downstream cycles apply
-        intensified validation, spec §5.5). ``no_consensus`` emits ``c5_no_consensus`` and
-        makes no change; ``reject`` records only (the verdict is persisted by the
-        operator/caller). The Council's decision is applied verbatim — never overridden
-        (SPEC.md §1.1).
+        ``approve`` / ``qualified`` fold BOTH scope axes through ONE
+        ``domain.update_domain_scope`` mutation — add/remove ``allowed_domains`` (GC.5/GE.5)
+        AND add/remove ``allowed_simulator_ids`` (SPEC §2) — persist the mutated scope when a
+        ``scope_path`` is wired (GE.4), and apply any ``Set-hypothesis-budget`` directive via
+        an injected ``BudgetTracker`` (SPEC §11). ``qualified`` additionally stamps the
+        ``qualified_track`` marker onto the mutated scope's ``expansion_criteria`` (a note, no
+        schema change — spec §5.5). ``no_consensus`` emits ``c5_no_consensus`` and changes
+        nothing; ``reject`` records only. The Council's decision is applied verbatim — never
+        overridden (SPEC.md §1.1).
+
+        Returns the persisted :class:`C5DecisionRecord` — the measurable, content-addressed
+        account of what was shown (the saturated-cluster retire signal, the criteria
+        evaluations) and what was applied (the per-axis shifts, the budget directive
+        outcome). The record is persisted EVERY tick (all four decisions) so the slow-cadence
+        human audit sees the full program-direction history, not only the mutations.
         """
-        decision = getattr(verdict, "chairman_decision", "no_consensus")
-        if decision in {"approve", "qualified"}:
-            self._domain_scope = _apply_domain_shifts(
+        decision = str(getattr(verdict, "chairman_decision", "no_consensus"))
+        applies_mutation = decision in {"approve", "qualified"}
+
+        applied_domain_shifts = (
+            cadence_result.allowed_domain_shifts if applies_mutation else ()
+        )
+        applied_simulator_shifts = (
+            cadence_result.allowed_simulator_shifts if applies_mutation else ()
+        )
+        applied_cluster_retirements = (
+            cadence_result.cluster_retirements if applies_mutation else ()
+        )
+        if applies_mutation:
+            self._domain_scope = _apply_scope_shifts(
                 self._domain_scope,
-                cadence_result.allowed_domain_shifts,
+                applied_domain_shifts,
+                applied_simulator_shifts,
                 qualified=decision == "qualified",
                 clock=self._clock,
             )
             self._persist_scope_if_configured()
-        elif decision == "no_consensus":
+
+        budget_records = self._apply_budget_directives(
+            cadence_result.budget_directives, decision
+        )
+
+        record = self._build_decision_record(
+            verdict=verdict,
+            decision=decision,
+            applied_domain_shifts=applied_domain_shifts,
+            applied_simulator_shifts=applied_simulator_shifts,
+            applied_cluster_retirements=applied_cluster_retirements,
+            saturated_clusters=saturated_clusters,
+            criteria_evaluations=criteria_evaluations,
+            budget_records=budget_records,
+        )
+        self._persist_decision_record(record)
+        self._emit_decision_telemetry(record)
+        if decision == "no_consensus":
             self._emit_no_consensus(str(getattr(verdict, "session_id", "")))
-        # reject -> record only; no scope change. The verdict is persisted by the
-        # operator/caller, not by this skeleton.
+        return record
+
+    def _apply_budget_directives(
+        self, directives: tuple[BudgetDirective, ...], decision: str
+    ) -> tuple[C5BudgetDirectiveRecord, ...]:
+        """Apply each ``Set-hypothesis-budget`` directive via the injected tracker (SPEC §11).
+
+        A directive is applied (``budget_tracker.set_cap(per_hypothesis_usd=...)``) only on an
+        approve/qualified decision AND only when a tracker is wired (None tracker = offline
+        no-op, mirroring the council_runner seam). A directive the tracker REJECTS — an
+        over-aggregate per-hypothesis cap, which ``set_cap`` refuses with
+        ``BudgetConfigError`` (spec 013 §4.1) — is recorded as ``applied=False`` with the loud
+        rejection message, NOT suppressed and NOT allowed to crash the whole tick: only
+        ``BudgetConfigError`` is caught here (narrowly), so a genuine budget integrity fault
+        (ledger/state corruption) still propagates loudly. On a reject/no_consensus decision,
+        a parsed directive is recorded un-applied so the audit still sees what the council saw.
+        """
+        records: list[C5BudgetDirectiveRecord] = []
+        for directive in directives:
+            if decision not in {"approve", "qualified"}:
+                records.append(
+                    self._budget_record(
+                        directive,
+                        applied=False,
+                        rejection_reason=(
+                            f"chairman decision was {decision!r}; budget directive not applied"
+                        ),
+                    )
+                )
+                continue
+            if self._budget_tracker is None:
+                # Offline no-op: the directive is recorded but no cap is set (the live tracker
+                # is wired by the operator). applied=False, no rejection (not a rejection).
+                records.append(self._budget_record(directive, applied=False))
+                continue
+            try:
+                self._budget_tracker.set_cap(per_hypothesis_usd=directive.per_hypothesis_usd)
+            except BudgetConfigError as exc:
+                # An over-aggregate per-hypothesis cap: record the rejection (loud message)
+                # and continue — never crash the tick, never suppress the signal.
+                logger.warning(
+                    "C5 budget directive rejected (per-hyp $%g): %s",
+                    directive.per_hypothesis_usd,
+                    exc,
+                )
+                records.append(
+                    self._budget_record(directive, applied=False, rejection_reason=str(exc))
+                )
+            else:
+                records.append(self._budget_record(directive, applied=True))
+        return tuple(records)
+
+    @staticmethod
+    def _budget_record(
+        directive: BudgetDirective, *, applied: bool, rejection_reason: str | None = None
+    ) -> C5BudgetDirectiveRecord:
+        """Build one C5BudgetDirectiveRecord from a parsed directive + its set_cap outcome."""
+        return C5BudgetDirectiveRecord(
+            per_hypothesis_usd=directive.per_hypothesis_usd,
+            rationale=directive.rationale,
+            strategy_sha=directive.strategy_sha,
+            applied=applied,
+            rejection_reason=rejection_reason,
+        )
+
+    def _build_decision_record(
+        self,
+        *,
+        verdict: object,
+        decision: str,
+        applied_domain_shifts: tuple[DomainShift, ...],
+        applied_simulator_shifts: tuple[SimulatorShift, ...],
+        applied_cluster_retirements: tuple[ClusterRetirement, ...],
+        saturated_clusters: tuple[SaturatedCluster, ...],
+        criteria_evaluations: tuple[CriterionEvaluation, ...],
+        budget_records: tuple[C5BudgetDirectiveRecord, ...],
+    ) -> C5DecisionRecord:
+        """Assemble the content-addressed C5DecisionRecord for this decision (spec §5.5).
+
+        Tags each MEASURED saturated cluster ``retired`` iff this decision retired it — i.e.
+        the council named that cluster's ``hypothesis_id`` in a ``Retire-cluster`` directive
+        (SPEC §3.3 "retire saturated gap-clusters"). The match is on the hypothesis_id axis
+        (cluster id == cluster id), the SAME identifier the saturation query keys on, so the
+        retire-saturated tie is genuine end-to-end — NOT a domain-name match (a gap-cluster id
+        and a physics-domain name are disjoint, so a ``Retire-domain`` directive never tags a
+        cluster). ``verdict_hash`` is the verdict's own provenance hash when it is a
+        content-addressed CouncilVerdict (so the record links to its deliberation), else "" for
+        a duck-typed stand-in. The record hash is computed over its content (base artifact
+        machinery).
+        """
+        decision_literal = _as_chairman_decision(decision)
+        retired_cluster_ids = frozenset(
+            retirement.hypothesis_id for retirement in applied_cluster_retirements
+        )
+        cluster_rows = tuple(
+            C5SaturatedClusterDecision(
+                hypothesis_id=cluster.hypothesis_id,
+                attempt_count=cluster.attempt_count,
+                negative_fraction=cluster.negative_fraction,
+                mean_surprise_bits=cluster.mean_surprise_bits,
+                retired=str(cluster.hypothesis_id) in retired_cluster_ids,
+            )
+            for cluster in saturated_clusters
+        )
+        record = C5DecisionRecord(
+            artifact_type="C5DecisionRecord",
+            created_at=self._clock(),
+            provenance_hash="0" * 64,
+            parent_hashes=(self._domain_scope.provenance_hash,),
+            chairman_decision=decision_literal,
+            session_id=str(getattr(verdict, "session_id", "")),
+            verdict_hash=_artifact_hash_or_empty(verdict),
+            qualified_track=decision == "qualified",
+            domain_shifts=tuple(
+                C5DomainShiftRecord(
+                    domain=shift.domain,
+                    action=shift.action,
+                    rationale=shift.rationale,
+                    strategy_sha=shift.strategy_sha,
+                )
+                for shift in applied_domain_shifts
+            ),
+            simulator_shifts=tuple(
+                C5SimulatorShiftRecord(
+                    simulator_id=SimulatorId(shift.simulator_id),
+                    action=shift.action,
+                    rationale=shift.rationale,
+                    strategy_sha=shift.strategy_sha,
+                )
+                for shift in applied_simulator_shifts
+            ),
+            saturated_clusters=cluster_rows,
+            criteria_evaluations=tuple(
+                C5CriterionEvaluationRecord(
+                    kind=evaluation.criterion.kind,
+                    raw=evaluation.criterion.raw,
+                    met=evaluation.met,
+                    observed=evaluation.observed,
+                    detail=evaluation.detail,
+                )
+                for evaluation in criteria_evaluations
+            ),
+            budget_directives=budget_records,
+        )
+        return record.model_copy(update={"provenance_hash": record.compute_hash()})
+
+    def _persist_decision_record(self, record: C5DecisionRecord) -> None:
+        """Persist the C5DecisionRecord as a content-addressed artifact (spec 012:677).
+
+        Writes ``<artifact_root>/_c5/decisions/<hash>.json`` through the SSOT
+        ``write_artifact_atomic`` helper (verify-before-write, atomic + durable), the SAME
+        directory ``Ledger.list_c5_decisions`` reads for the human spot-check audit. The
+        ledger owns the path (``c5_decisions_dir``) so writer and reader share one SSOT.
+        """
+        write_artifact_atomic(self._ledger.c5_decisions_dir(), record)
+
+    def _emit_decision_telemetry(self, record: C5DecisionRecord) -> None:
+        """Emit the C5 measurable-decision telemetry for one persisted record (spec §5.5).
+
+        One ``c5_decision`` event per tick (carrying the decision, record hash, and applied
+        shift/retire counts); one ``c5_retire`` per saturated cluster this decision retired
+        (so a retire is independently observable); and one ``c5_scope_change`` when the
+        decision actually changed scope (either axis) or set a budget cap. All to the C5
+        scheduler's ``runs/_c5`` log, alongside ``c5_no_consensus``.
+        """
+        retired = tuple(c for c in record.saturated_clusters if c.retired)
+        applied_budget = tuple(b for b in record.budget_directives if b.applied)
+        emitter = self._c5_emitter()
+        emitter.emit(
+            f"{NAMESPACE}.c5_decision",
+            {
+                "decision": record.chairman_decision,
+                "session_id": record.session_id,
+                "decision_record_hash": record.provenance_hash,
+                "domain_shift_count": len(record.domain_shifts),
+                "simulator_shift_count": len(record.simulator_shifts),
+                "retired_cluster_count": len(retired),
+                "applied_budget_count": len(applied_budget),
+            },
+        )
+        for cluster in retired:
+            emitter.emit(
+                f"{NAMESPACE}.c5_retire",
+                {
+                    "hypothesis_id": str(cluster.hypothesis_id),
+                    "attempt_count": cluster.attempt_count,
+                    "negative_fraction": cluster.negative_fraction,
+                    "decision_record_hash": record.provenance_hash,
+                },
+            )
+        if record.domain_shifts or record.simulator_shifts or applied_budget:
+            emitter.emit(
+                f"{NAMESPACE}.c5_scope_change",
+                {
+                    "decision": record.chairman_decision,
+                    "added_domains": [s.domain for s in record.domain_shifts if s.action == "add"],
+                    "removed_domains": [
+                        s.domain for s in record.domain_shifts if s.action == "remove"
+                    ],
+                    "added_simulator_ids": [
+                        str(s.simulator_id) for s in record.simulator_shifts if s.action == "add"
+                    ],
+                    "removed_simulator_ids": [
+                        str(s.simulator_id)
+                        for s in record.simulator_shifts
+                        if s.action == "remove"
+                    ],
+                    "set_per_hypothesis_usd": [b.per_hypothesis_usd for b in applied_budget],
+                    "decision_record_hash": record.provenance_hash,
+                },
+            )
 
     def _persist_scope_if_configured(self) -> None:
         """Persist the mutated DomainScope to ``scope_path`` if one was injected (GE.4).
@@ -1580,13 +1890,21 @@ class C5Scheduler:
             return
         persist_domain_scope(self._domain_scope, self._scope_path)
 
+    def _c5_emitter(self) -> TelemetryEmitter:
+        """A TelemetryEmitter writing the C5 scheduler's ``runs/_c5/cycle.jsonl`` log.
+
+        One log for every C5 telemetry suffix (``c5_decision`` / ``c5_retire`` /
+        ``c5_scope_change`` / ``c5_no_consensus``), so the slow-cadence program-direction
+        history is one append-only file (cwd-relative ``runs/_c5``, matching the operator's
+        mutation workspace and the prior no-consensus emitter location).
+        """
+        return TelemetryEmitter(
+            Path("runs") / "_c5", EventRegistry.build(), mock_mode=False, cycle_id="c5"
+        )
+
     def _emit_no_consensus(self, session_id: str) -> None:
         """Emit the c5_no_consensus telemetry event (spec §5.5 no_consensus branch)."""
-        registry = EventRegistry.build()
-        emitter = TelemetryEmitter(
-            Path("runs") / "_c5", registry, mock_mode=False, cycle_id="c5"
-        )
-        emitter.emit(f"{NAMESPACE}.c5_no_consensus", {"session_id": session_id})
+        self._c5_emitter().emit(f"{NAMESPACE}.c5_no_consensus", {"session_id": session_id})
 
     def _cadence_elapsed(self, now: datetime) -> bool:
         """True if at least ``cadence`` has passed since the last run (or first run)."""
@@ -1595,41 +1913,76 @@ class C5Scheduler:
         return (now - self._last_run_at) >= self._cadence
 
 
-def _apply_domain_shifts(
+def _apply_scope_shifts(
     scope: DomainScope,
-    shifts: tuple[DomainShift, ...],
+    domain_shifts: tuple[DomainShift, ...],
+    simulator_shifts: tuple[SimulatorShift, ...],
     *,
     qualified: bool = False,
     clock: Callable[[], datetime] | None = None,
 ) -> DomainScope:
-    """Fold approved DomainShift directives into a DomainScope (expand AND contract).
+    """Fold approved C5 shifts into a DomainScope on BOTH axes (expand AND contract).
 
-    Partitions the shifts by ``action`` and applies them through the single
-    ``domain.update_domain_scope`` mutation (DRY + one provenance-lineage link for the
-    whole decision): ``add`` directives widen ``allowed_domains``, ``remove`` directives
-    (Retire-/Contract-domain) narrow it. When ``qualified`` is set, the
+    Partitions the domain shifts AND the simulator-id shifts by ``action`` and applies them
+    through the SINGLE ``domain.update_domain_scope`` mutation (DRY + one provenance-lineage
+    link for the whole decision, SPEC §2's two scope axes mutated together): ``add``
+    directives widen ``allowed_domains`` / ``allowed_simulator_ids``, ``remove`` directives
+    (Retire-/Contract-domain, ``-<id>``) narrow them. When ``qualified`` is set, the
     ``QUALIFIED_TRACK_CRITERION`` marker is stamped onto ``expansion_criteria`` (a note, no
     schema change) so the qualified track is durable + observable on the persisted scope
-    (spec §5.5 "qualified ... flag on the downstream DomainScope mutation"). An
-    approve/qualified with no directives still produces a (possibly note-only) mutation so
-    the decision is recorded. ``clock`` (the scheduler's own clock) supplies the mutated
-    scope's write-time ``created_at`` — the watermark the ``domain_scope_expanded`` trigger
-    compares a scope-parked entry against, so a real C5 expansion revives it.
+    (spec §5.5). An approve/qualified with no shifts still produces a (possibly note-only)
+    mutation so the decision is recorded. ``clock`` (the scheduler's own clock) supplies the
+    mutated scope's write-time ``created_at`` — the watermark the ``domain_scope_expanded``
+    trigger compares a scope-parked entry against, so a real C5 expansion revives it.
     """
     add_criteria = (QUALIFIED_TRACK_CRITERION,) if qualified else ()
-    if not shifts and not add_criteria:
+    if not domain_shifts and not simulator_shifts and not add_criteria:
         return scope
-    add_domains = tuple(shift.domain for shift in shifts if shift.action == "add")
-    remove_domains = tuple(shift.domain for shift in shifts if shift.action == "remove")
     return update_domain_scope(
         scope,
         {
-            "add_domains": add_domains,
-            "remove_domains": remove_domains,
+            "add_domains": tuple(s.domain for s in domain_shifts if s.action == "add"),
+            "remove_domains": tuple(s.domain for s in domain_shifts if s.action == "remove"),
+            "add_simulator_ids": tuple(
+                s.simulator_id for s in simulator_shifts if s.action == "add"
+            ),
+            "remove_simulator_ids": tuple(
+                s.simulator_id for s in simulator_shifts if s.action == "remove"
+            ),
             "add_expansion_criteria": add_criteria,
         },
         clock=clock,
     )
+
+
+def _as_chairman_decision(decision: str) -> C5ChairmanDecision:
+    """Narrow a raw decision string to the closed C5ChairmanDecision literal (loud on garbage).
+
+    The verdict's ``chairman_decision`` is one of the four council outcomes; a value outside
+    that set is a malformed verdict (a code/contract bug), surfaced LOUD rather than silently
+    coerced — the C5 decision record's decision field is an integrity field, not free text.
+    Iterating the typed tuple narrows the match to the exact literal member (no cast).
+    """
+    matched = next((value for value in _C5_CHAIRMAN_DECISIONS if value == decision), None)
+    if matched is not None:
+        return matched
+    raise GateError(
+        f"C5 verdict carried an unknown chairman_decision {decision!r}; "
+        f"expected one of {list(_C5_CHAIRMAN_DECISIONS)}"
+    )
+
+
+def _artifact_hash_or_empty(verdict: object) -> str:
+    """The verdict's content-addressed provenance hash, or "" for a duck-typed stand-in.
+
+    A real C5 CouncilVerdict is content-addressed; its ``provenance_hash`` links the decision
+    record to the deliberation that produced it. A bare object with no valid 64-hex hash
+    (an offline test stand-in) records "" — the link is absent, never fabricated.
+    """
+    candidate = getattr(verdict, "provenance_hash", "")
+    if isinstance(candidate, str) and _HEX64_RE.match(candidate):
+        return candidate
+    return ""
 
 
 # --------------------------------------------------------------------------
@@ -1813,6 +2166,7 @@ __all__ = [
     "ArtifactNotFound",
     "C5Context",
     "C5CouncilRunner",
+    "C5DecisionRecord",
     "C5Scheduler",
     "Gate",
     "GateConfig",
@@ -1840,12 +2194,14 @@ __all__ = [
     "terminal_to_evidence_result",
     "validate_routes",
     # legacy/kept surface (concurrency + helpers) — imported by operator + tests
+    "BudgetDirective",
     "C5CadenceResult",
     "CheckpointSnapshot",
     "CycleTaskInput",
     "CycleTaskResult",
     "DomainShift",
     "GateName",
+    "SimulatorShift",
     "GateTaskInput",
     "GateTaskResult",
     "LiteratureDiscoveryRequest",

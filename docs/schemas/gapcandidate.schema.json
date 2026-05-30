@@ -65,6 +65,30 @@
     "seed_query": {
       "title": "Seed Query",
       "type": "string"
+    },
+    "source_domain": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Source Domain"
+    },
+    "target_domain": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Target Domain"
     }
   },
   "required": [

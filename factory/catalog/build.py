@@ -59,6 +59,17 @@ class BuildCommandRunner(Protocol):
         """Execute an already planned container build command."""
         ...
 
+    def resolve_image(self, command: BuildCommand) -> ImageSha:
+        """Execute a pull-and-inspect command and return the resolved image digest.
+
+        Distinct from ``run_build``: this plans no image, it pulls an already-pinned
+        base image by digest and returns the digest the registry actually served
+        (``docker pull <ref> && docker inspect --format '{{.Id}}' <ref>``). The §5.8
+        reverification compares that against the manifest's pinned ``base_image_sha``
+        to detect an upstream tag rewrite.
+        """
+        ...
+
 
 class ContainerRuntime(Protocol):
     """Explicit interface for live or mock container builds."""
@@ -67,6 +78,18 @@ class ContainerRuntime(Protocol):
 
     def build_image(self, request: BuildRequest) -> BuildResult:
         """Build an image for a verified recipe and return the immutable image SHA."""
+        ...
+
+    def resolve_base_image(self, base_image_sha: ImageSha) -> ImageSha:
+        """Resolve a pinned base image by digest and return the digest actually served.
+
+        The §5.8-step-1 reverification probe. A live runtime really pulls + inspects
+        the base image by its pinned ``sha256:...`` digest and returns the registry's
+        served digest; the mock runtime echoes the input (the recorded image IS what is
+        present). The caller quarantines the entry when the returned digest differs from
+        the manifest's ``container_recipe.base_image_sha`` — the signal that the upstream
+        tag was rewritten out from under the pin.
+        """
         ...
 
 
@@ -82,6 +105,15 @@ class MockContainerRuntime:
             + request.recipe.runtime_kind
         ).encode("utf-8")
         return BuildResult(image_sha=ImageSha(f"sha256:{hashlib.sha256(combined).hexdigest()}"))
+
+    def resolve_base_image(self, base_image_sha: ImageSha) -> ImageSha:
+        """Echo the pinned digest: the mock registry always serves exactly the pin.
+
+        With no live registry to probe, the recorded image IS what is present, so the
+        resolved digest equals the input. A reverification base-image-drift test exercises
+        the mismatch path by tampering the manifest's stored ``base_image_sha`` instead.
+        """
+        return base_image_sha
 
 
 @dataclass(frozen=True)
@@ -105,6 +137,14 @@ class DockerContainerRuntime:
         )
         return self.runner.run_build(command)
 
+    def resolve_base_image(self, base_image_sha: ImageSha) -> ImageSha:
+        """Pull the base image by digest and return the digest the daemon resolved."""
+        command = BuildCommand(
+            executable=self.executable,
+            arguments=("pull", base_image_sha),
+        )
+        return self.runner.resolve_image(command)
+
 
 @dataclass(frozen=True)
 class ApptainerContainerRuntime:
@@ -125,6 +165,14 @@ class ApptainerContainerRuntime:
             ),
         )
         return self.runner.run_build(command)
+
+    def resolve_base_image(self, base_image_sha: ImageSha) -> ImageSha:
+        """Resolve the base image by digest via the runner and return the served digest."""
+        command = BuildCommand(
+            executable=self.executable,
+            arguments=("pull", f"docker://{base_image_sha}"),
+        )
+        return self.runner.resolve_image(command)
 
 
 class BuildManager:

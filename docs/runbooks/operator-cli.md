@@ -379,7 +379,7 @@ RunReport  hash=8f1d3e9...  rejected
 
 Packages an **already-approved** `RunReport` into an arXiv-ready submission bundle. This is the operator's external-publication handoff (spec 011 §2: external-publication routing lives in the operator; SPEC.md §4 G6): it stages a self-contained `.tar.gz` that a human then uploads to arXiv **out-of-band**. The command itself makes **no network call** — uploading is the human's manual G6 step, by design (SPEC.md §1 #6 / §4 G6).
 
-The packaging is **gated on G6 approval**: it refuses (`PackagingNotApproved`, exit 1) unless the report's owning cycle carries a recorded `approve` `FactoryControlEvent` — exactly the decision the G6 dispatcher reads to reach `terminate_published_external`. A rejected, parked (internal-only), or never-decided report cannot be packaged. The full flow is therefore:
+The packaging is **gated on G6 approval**: it refuses (`PackagingNotApproved`, exit 5 — the packaging analogue of `ApprovalDenied`) unless the report's owning cycle carries a recorded `approve` `FactoryControlEvent` — exactly the decision the G6 dispatcher reads to reach `terminate_published_external`. A rejected, parked (internal-only), or never-decided report cannot be packaged. The full flow is therefore:
 
 ```
 factory approve <report-hash>      # 1. human signs off at G6 (writes the approve event)
@@ -411,7 +411,7 @@ factory package: staged arXiv submission for report 8f1d3e9...
 
 **Manual upload (the human's out-of-band G6 step):** the factory never contacts arXiv. After `factory package` succeeds, the operator uploads the staged `.tar.gz` to arXiv themselves (e.g. via the arXiv web submission UI). This preserves the §1 #6 invariant — internal autonomy ≠ external autonomy; any outside-world emission requires a human gate.
 
-**Exit codes:** `0` on a staged bundle; `4` if the `RunReport` hash is not found (`ReportNotFound`); `1` if the report's cycle has no `approve` G6 decision (`PackagingNotApproved`) or a referenced figure is missing on disk (`FigureMissing`).
+**Exit codes:** `0` on a staged bundle; `4` (validation) if the `RunReport` hash is not found (`ReportNotFound`) or a referenced figure is missing on disk / in a non-arXiv format (`FigureMissing` / `UnsupportedFigureFormat`); `5` (approval) if the report's cycle has no `approve` G6 decision (`PackagingNotApproved`). arXiv accepts PDF/PNG/JPG/JPEG/EPS figures, and the packager rejects absolute `\includegraphics`/`\input` paths so the staged bundle is self-contained.
 
 ---
 

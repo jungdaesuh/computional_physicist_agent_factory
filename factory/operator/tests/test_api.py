@@ -16,6 +16,7 @@ from factory.operator.api import (
 )
 from factory.operator.cli import main
 from factory.operator.errors import OperatorError
+from factory.state_machine.api import C5CadenceResult
 
 
 class MockKeyring:
@@ -185,9 +186,14 @@ def test_factory_start_live_runs_cycles_cli(
 
 
 class _NoopScheduler:
-    """A C5Scheduler stand-in whose tick is a no-op (keeps the CLI test offline)."""
+    """A C5Scheduler stand-in whose tick is a no-op (keeps the CLI test offline).
 
-    def tick(self) -> object | None:
+    ``tick`` is annotated with the real ``C5CadenceResult | None`` return type the
+    operator now wires (it returns None; the CLI discards the value — persistence is
+    in-scheduler), so the stub matches the scheduler contract rather than ``object``.
+    """
+
+    def tick(self) -> C5CadenceResult | None:
         return None
 
 

@@ -33,6 +33,7 @@ from factory.artifacts import (
     UncertaintyBlock,
     _ArtifactBase,
 )
+from factory.budget import BudgetTracker
 from factory.ledger import Ledger, LedgerQuery
 from factory.state_machine.api import (
     QUALIFIED_TRACK_CRITERION,
@@ -42,6 +43,20 @@ from factory.state_machine.api import (
 )
 from factory.state_machine.c5 import StrategyArchiveSummary
 from factory.state_machine.domain import load_domain_scope
+
+
+@pytest.fixture(autouse=True)
+def _isolate_c5_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run every C5 scheduler test from an isolated cwd so its on-disk writes stay in tmp.
+
+    The scheduler persists a measurable decision record (under a mock ledger's default
+    ``runs/_c5/decisions``) and emits C5 telemetry to ``runs/_c5/cycle.jsonl`` — both
+    cwd-relative for a mock/default ledger. Chdir-ing into the test's ``tmp_path`` keeps
+    those side effects out of the repo tree. Tests using an absolute ``artifact_root=
+    tmp_path`` ledger are unaffected (absolute paths ignore the cwd).
+    """
+    monkeypatch.chdir(tmp_path)
+
 
 _CADENCE = timedelta(days=7)
 # A strategy summary carrying an approved domain shift; parse_c5_cadence turns the
@@ -205,13 +220,20 @@ def test_no_consensus_makes_no_scope_change_and_emits_telemetry(
 
     # No scope change.
     assert scheduler.domain_scope.allowed_domains == scope.allowed_domains
-    # The c5_no_consensus event was emitted.
+    # Every tick now persists a measurable decision record (emitting c5_decision); the
+    # no_consensus branch additionally emits c5_no_consensus. Both land in the C5 log.
     log_path = tmp_path / "runs" / "_c5" / "cycle.jsonl"
     assert log_path.exists()
     lines = [line for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     events = [json.loads(line) for line in lines]
-    assert [event["event"] for event in events] == ["factory.state_machine.c5_no_consensus"]
-    assert events[0]["payload"]["session_id"] == "c5-session"
+    assert [event["event"] for event in events] == [
+        "factory.state_machine.c5_decision",
+        "factory.state_machine.c5_no_consensus",
+    ]
+    no_consensus = next(
+        e for e in events if e["event"] == "factory.state_machine.c5_no_consensus"
+    )
+    assert no_consensus["payload"]["session_id"] == "c5-session"
 
 
 def test_no_runner_tick_is_a_cadence_advancing_noop() -> None:
@@ -480,7 +502,11 @@ def test_no_consensus_does_not_write_the_scope_file(tmp_path: Path) -> None:
     finally:
         os.chdir(cwd)
 
-    assert _read_c5_event_names(tmp_path) == ["factory.state_machine.c5_no_consensus"]
+    # The decision record is persisted (c5_decision) before the no_consensus signal.
+    assert _read_c5_event_names(tmp_path) == [
+        "factory.state_machine.c5_decision",
+        "factory.state_machine.c5_no_consensus",
+    ]
 
 
 def test_spot_check_marks_a_tampered_shortlisted_entry_stale_but_not_a_clean_one(
@@ -547,3 +573,259 @@ def _read_c5_events(root: Path) -> list[dict[str, object]]:
         assert isinstance(parsed, dict)
         events.append(parsed)
     return events
+
+
+# ==========================================================================
+# Phase B/C: persisted measurable C5 decision record (B3-G1/G2), the second scope
+# axis (B5-G1: allowed_simulator_ids), and the C5 -> budget set-cap wiring (C3-G3).
+# ==========================================================================
+
+# A retire-cluster directive naming a saturated cluster's hypothesis_id (the checkable
+# end-to-end retire-saturated tie: the cluster row is tagged retired iff its id is named in a
+# Retire-cluster directive — on the hypothesis_id axis, NOT a domain-name match).
+_RETIRE_HYP_SAT_SUMMARIES = (
+    StrategyArchiveSummary(
+        strategy_sha="s-retire",
+        summary_md="Retire-cluster: HYP-SAT | this gap-cluster saturated",
+    ),
+)
+# A second-axis directive: admit a new simulator id and retire the base one.
+_SIMULATOR_SHIFT_SUMMARIES = (
+    StrategyArchiveSummary(
+        strategy_sha="s-sim",
+        summary_md="Allowed-simulator-shift: +sim_new -sim_mock | broaden the toolchain",
+    ),
+)
+
+
+def _seed_one_saturated_cluster(ledger: Ledger, hypothesis_id: str = "HYP-SAT") -> None:
+    """Insert one saturated cluster (3 all-negative, never-scored attempts) into ``ledger``."""
+    for i, res in enumerate(
+        (EvidenceResult.FALSIFIED, EvidenceResult.INCONCLUSIVE, EvidenceResult.FALSIFIED)
+    ):
+        ledger.insert_entry(_entry(hypothesis_id=hypothesis_id, result=res, point_estimate=1.0 + i))
+
+
+def test_approve_persists_a_c5_decision_record_with_saturated_clusters(tmp_path: Path) -> None:
+    """An approve tick persists a measurable C5 decision record; the ledger audit surface
+    returns it, carrying the saturated-cluster retire signal the council was shown (B3-G1/G2)."""
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        _seed_one_saturated_cluster(ledger)
+        scheduler = C5Scheduler(
+            cadence=_CADENCE,
+            ledger=ledger,
+            domain_scope=_base_scope(),
+            council_runner=_runner("approve"),
+            strategy_summaries=_SHIFT_SUMMARIES,
+            saturation_min_attempts=3,
+        )
+
+        result = scheduler.tick()
+
+        # The tick returns the decision record + hash for the operator hub to sink.
+        assert result is not None
+        assert result.decision_record is not None
+        assert result.decision_record_hash == result.decision_record.provenance_hash
+
+        # The ledger audit surface returns the persisted record (verify-on-read).
+        records = ledger.list_c5_decisions()
+        assert len(records) == 1
+        record = records[0]
+        assert record.provenance_hash == result.decision_record_hash
+        assert record.chairman_decision == "approve"
+        assert record.session_id == "c5-session"
+        # The MEASURED saturated cluster the council saw is on the record (G2); approve here
+        # added a domain (new_domain) but did not retire HYP-SAT, so it is retained.
+        assert [c.hypothesis_id for c in record.saturated_clusters] == [HypothesisId("HYP-SAT")]
+        assert record.saturated_clusters[0].retired is False
+        assert [s.domain for s in record.domain_shifts] == ["new_domain"]
+
+
+def test_retire_directive_records_the_saturated_cluster_it_retired(tmp_path: Path) -> None:
+    """A Retire-cluster directive naming a saturated cluster's hypothesis_id tags THAT cluster
+    retired on the decision record (matched on the hypothesis_id axis), retains the others, and
+    does NOT touch allowed_domains — retire-saturated is measurable and DISTINCT from
+    contracting a domain (SPEC §3.3 / B3-G2)."""
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        _seed_one_saturated_cluster(ledger, hypothesis_id="HYP-SAT")
+        _seed_one_saturated_cluster(ledger, hypothesis_id="HYP-OTHER")
+        scheduler = C5Scheduler(
+            cadence=_CADENCE,
+            ledger=ledger,
+            domain_scope=_base_scope(),
+            council_runner=_runner("approve"),
+            strategy_summaries=_RETIRE_HYP_SAT_SUMMARIES,
+            saturation_min_attempts=3,
+        )
+
+        scheduler.tick()
+
+        record = ledger.list_c5_decisions()[0]
+        by_id = {c.hypothesis_id: c for c in record.saturated_clusters}
+        assert by_id[HypothesisId("HYP-SAT")].retired is True  # named in Retire-cluster
+        assert by_id[HypothesisId("HYP-OTHER")].retired is False  # not named -> retained
+        # Retire-cluster is on the hypothesis_id axis, NOT a domain match: allowed_domains is
+        # untouched (HYP-SAT was never a domain — the two identifier spaces are disjoint).
+        assert scheduler.domain_scope.allowed_domains == ("base_domain",)
+        assert record.domain_shifts == ()
+
+    # The retire is independently observable as a c5_retire telemetry event (the autouse
+    # fixture chdir'd into tmp_path, so the C5 log lands under tmp_path/runs/_c5).
+    retire_events = [
+        e for e in _read_c5_events(tmp_path) if e["event"] == "factory.state_machine.c5_retire"
+    ]
+    assert len(retire_events) == 1
+    retire_payload = retire_events[0]["payload"]
+    assert isinstance(retire_payload, dict)
+    assert retire_payload["hypothesis_id"] == "HYP-SAT"
+
+
+@pytest.mark.parametrize("decision", ["approve", "qualified", "reject"])
+def test_c5_decision_event_is_emitted_for_approve_qualified_reject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, decision: str
+) -> None:
+    """Every applied decision (approve/qualified/reject) emits one c5_decision telemetry event
+    carrying the decision + persisted record hash (the audit signal, B3-G1)."""
+    monkeypatch.chdir(tmp_path)
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        scheduler = C5Scheduler(
+            cadence=_CADENCE,
+            ledger=ledger,
+            domain_scope=_base_scope(),
+            council_runner=_runner(decision),
+            strategy_summaries=_SHIFT_SUMMARIES,
+        )
+
+        result = scheduler.tick()
+
+    assert result is not None and result.decision_record is not None
+    decision_events = [
+        e for e in _read_c5_events(tmp_path) if e["event"] == "factory.state_machine.c5_decision"
+    ]
+    assert len(decision_events) == 1
+    payload = decision_events[0]["payload"]
+    assert isinstance(payload, dict)
+    assert payload["decision"] == decision
+    assert payload["decision_record_hash"] == result.decision_record.provenance_hash
+
+
+def test_approve_adds_and_removes_allowed_simulator_ids(tmp_path: Path) -> None:
+    """An approve with an Allowed-simulator-shift directive mutates the SECOND scope axis:
+    the new simulator id is admitted and the named one retired (B5-G1, SPEC §2)."""
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        scheduler = C5Scheduler(
+            cadence=_CADENCE,
+            ledger=ledger,
+            domain_scope=_base_scope(),  # allowed_simulator_ids == ("sim_mock",)
+            council_runner=_runner("approve"),
+            strategy_summaries=_SIMULATOR_SHIFT_SUMMARIES,
+        )
+
+        scheduler.tick()
+
+        sim_ids = {str(s) for s in scheduler.domain_scope.allowed_simulator_ids}
+        assert "sim_new" in sim_ids  # admitted (+sim_new)
+        assert "sim_mock" not in sim_ids  # retired (-sim_mock)
+
+        # The applied simulator shifts are on the persisted decision record (auditable).
+        record = ledger.list_c5_decisions()[0]
+        applied = {(s.simulator_id, s.action) for s in record.simulator_shifts}
+        assert (SimulatorId("sim_new"), "add") in applied
+        assert (SimulatorId("sim_mock"), "remove") in applied
+
+
+def test_c5_set_hypothesis_budget_applies_via_set_cap(tmp_path: Path) -> None:
+    """An approve with a Set-hypothesis-budget directive and an injected tracker raises the
+    per-hypothesis cap via BudgetTracker.set_cap (C3-G3, SPEC §11)."""
+    tracker = BudgetTracker(mock_mode=True)
+    summaries = (
+        StrategyArchiveSummary(
+            strategy_sha="s-budget",
+            summary_md="Set-hypothesis-budget: 250 | a >$1k-class run needs headroom",
+        ),
+    )
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        scheduler = C5Scheduler(
+            cadence=_CADENCE,
+            ledger=ledger,
+            domain_scope=_base_scope(),
+            council_runner=_runner("approve"),
+            strategy_summaries=summaries,
+            budget_tracker=tracker,
+        )
+
+        scheduler.tick()
+
+        # Observable set_cap effect: the per-hypothesis dollar cap is now 250 (the directive).
+        remaining = tracker.remaining(HypothesisId("any-hyp"))
+        assert remaining.hypothesis.dollars == 250.0
+        # And the directive is recorded applied on the decision record.
+        record = ledger.list_c5_decisions()[0]
+        assert len(record.budget_directives) == 1
+        assert record.budget_directives[0].per_hypothesis_usd == 250.0
+        assert record.budget_directives[0].applied is True
+        assert record.budget_directives[0].rejection_reason is None
+
+
+def test_c5_budget_directive_offline_noop_without_tracker(tmp_path: Path) -> None:
+    """With NO budget tracker injected, a Set-hypothesis-budget directive is a recorded no-op
+    (mirrors the council_runner-None offline seam) — never a crash (C3-G3)."""
+    summaries = (
+        StrategyArchiveSummary(
+            strategy_sha="s-budget",
+            summary_md="Set-hypothesis-budget: 300 | offline tick has no tracker",
+        ),
+    )
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        scheduler = C5Scheduler(
+            cadence=_CADENCE,
+            ledger=ledger,
+            domain_scope=_base_scope(),
+            council_runner=_runner("approve"),
+            strategy_summaries=summaries,
+            # budget_tracker omitted -> offline no-op
+        )
+
+        result = scheduler.tick()  # must not raise
+
+        assert result is not None
+        record = ledger.list_c5_decisions()[0]
+        assert len(record.budget_directives) == 1
+        assert record.budget_directives[0].per_hypothesis_usd == 300.0
+        assert record.budget_directives[0].applied is False  # no tracker -> not applied
+        assert record.budget_directives[0].rejection_reason is None  # not a rejection
+
+
+def test_c5_budget_directive_exceeding_aggregate_is_recorded_rejected(tmp_path: Path) -> None:
+    """A per-hypothesis budget above the aggregate cap is REJECTED by set_cap
+    (BudgetConfigError); the scheduler records the rejection on the decision record and does
+    NOT crash the tick nor suppress the signal (C3-G3, spec 013 §4.1)."""
+    tracker = BudgetTracker(mock_mode=True)  # default aggregate cap is $500
+    summaries = (
+        StrategyArchiveSummary(
+            strategy_sha="s-budget",
+            summary_md="Set-hypothesis-budget: 1500 | exceeds the $500 aggregate",
+        ),
+    )
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        scheduler = C5Scheduler(
+            cadence=_CADENCE,
+            ledger=ledger,
+            domain_scope=_base_scope(),
+            council_runner=_runner("approve"),
+            strategy_summaries=summaries,
+            budget_tracker=tracker,
+        )
+
+        result = scheduler.tick()  # must not raise despite the rejected directive
+
+        assert result is not None
+        record = ledger.list_c5_decisions()[0]
+        assert len(record.budget_directives) == 1
+        rejected = record.budget_directives[0]
+        assert rejected.per_hypothesis_usd == 1500.0
+        assert rejected.applied is False
+        assert rejected.rejection_reason is not None  # the loud BudgetConfigError message
+        assert "aggregate" in rejected.rejection_reason
+        # The aggregate guard fired: the per-hypothesis cap was NOT silently raised.
+        assert tracker.remaining(HypothesisId("any-hyp")).hypothesis.dollars != 1500.0

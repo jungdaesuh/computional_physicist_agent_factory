@@ -24,7 +24,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Concatenate, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Concatenate, Literal, Protocol
 
 from factory import telemetry
 from factory.artifacts.api import (
@@ -48,6 +48,14 @@ from factory.ledger.queries import (
     run_top_cited_entries,
     run_top_high_surprise_with_dependents,
 )
+
+if TYPE_CHECKING:
+    # Type-only import for the list_c5_decisions return annotation. The RUNTIME import is
+    # deferred inside that method to break the state_machine <-> ledger initialization
+    # cycle (factory.state_machine imports factory.ledger); C5DecisionRecord itself depends
+    # only on factory.artifacts. TYPE_CHECKING is never executed at runtime, so this adds
+    # no import edge to the live module graph.
+    from factory.state_machine.c5_decision import C5DecisionRecord
 
 logger = logging.getLogger("factory.ledger.api")
 
@@ -1122,6 +1130,51 @@ class Ledger:
         cursor.execute("SELECT entry_hash FROM entries WHERE is_stale = 1")
         rows = cursor.fetchall()
         return [self.get_by_hash(ArtifactHash(r[0]), allow_stale=True) for r in rows]
+
+    # ------------- C5 measurable-decision audit surface (spec 003 §5.5) -------------
+
+    def c5_decisions_dir(self) -> Path:
+        """The directory the C5 scheduler persists its decision records under (SSOT path).
+
+        ``<artifact_root>/_c5/decisions/`` — a sibling of the per-cycle artifact trees, so
+        a slow-cadence C5 decision record lives in the SAME runs workspace this ledger
+        indexes (one root). The C5 scheduler writes ``<hash>.json`` here via
+        ``write_artifact_atomic``; ``list_c5_decisions`` reads them back. Computing the
+        path in one place keeps the writer and the audit reader from drifting (DRY).
+        """
+        return self._artifact_root / "_c5" / "decisions"
+
+    @_serialized
+    def list_c5_decisions(self, *, limit: int | None = None) -> list[C5DecisionRecord]:
+        """Surface persisted C5 decision records, newest-first, for the human spot-check audit.
+
+        Reads every ``<artifact_root>/_c5/decisions/<hash>.json`` through the artifact
+        integrity boundary (``load_artifact_verified``), so a tampered decision record is
+        caught LOUDLY rather than served as authentic — the same verify-on-read guarantee
+        every ledger read carries. Ordered by the record's ``created_at`` descending (then
+        hash) so the most recent program-direction decisions surface first; ``limit`` caps
+        the result. Additive read-only surface for the slow-cadence audit — it never
+        mutates the ledger or the SQLite projection.
+        """
+        logger.info("list_c5_decisions(limit=%s)", limit)
+        # Deferred import to break an initialization cycle (the repo's sanctioned pattern,
+        # cf. EvidenceLedgerReader.query_observable): importing factory.state_machine.*
+        # runs its package __init__, which imports factory.ledger — a module-scope import
+        # here would invert the state_machine -> ledger layering. C5DecisionRecord itself
+        # only depends on factory.artifacts, so resolving it at call time (after both
+        # packages are initialized) is cycle-free. This is NOT a dynamic import().
+        from factory.state_machine.c5_decision import C5DecisionRecord
+
+        decisions_dir = self.c5_decisions_dir()
+        if not decisions_dir.is_dir():
+            return []
+        records = [
+            load_artifact_verified(path, C5DecisionRecord)
+            for path in sorted(decisions_dir.glob("*.json"))
+            if path.name != "INDEX.json"
+        ]
+        records.sort(key=lambda r: (r.created_at, r.provenance_hash), reverse=True)
+        return records if limit is None else records[:limit]
 
     # ------------- Verification -------------
 

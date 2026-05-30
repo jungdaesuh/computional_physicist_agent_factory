@@ -273,6 +273,25 @@ def domain_scope_allows_entry(
     return any(domain_label_matches(allowed, manifest_domain) for allowed in allowed_domains)
 
 
+def domain_scope_allows_domain(domain_scope: DomainScope, domain: str) -> bool:
+    """Return whether a single physical-domain label is inside the DomainScope.
+
+    The domain-only counterpart to ``domain_scope_allows_entry`` (which also gates on
+    the simulator-id allowlist): it asks purely "does ``domain_scope.allowed_domains``
+    admit ``domain``?", reusing the SAME ``domain_label_matches`` SSOT so the canonical/
+    case/separator/family-style matching is identical. An empty ``allowed_domains``
+    admits any domain (scope is unrestricted by domain), mirroring
+    ``domain_scope_allows_entry``. Used by the G1.5 cross-domain check, which must
+    confirm BOTH a hypothesis's source and target domains are in scope (SPEC §11 Phase
+    C) without referencing any one catalog entry.
+    """
+
+    allowed_domains = tuple(domain_scope.allowed_domains)
+    if not allowed_domains:
+        return True
+    return any(domain_label_matches(allowed, domain) for allowed in allowed_domains)
+
+
 def domain_label_matches(allowed_domain: str, manifest_domain: str) -> bool:
     """Match canonical, case, separator, and family-style domain labels."""
 

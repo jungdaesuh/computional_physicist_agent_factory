@@ -26,14 +26,19 @@ from factory.operator.release import (
     FigureMissing,
     PackagingNotApproved,
     ReportNotFound,
+    UnsupportedFigureFormat,
     package_arxiv_submission,
 )
 
 _CYCLE_ID = "live-cycle-release-test"
+_DEFAULT_LATEX = "\\documentclass{article}\\begin{document}Body.\\end{document}"
 
 
 def _write_report(
-    runs_root: Path, *, figure_paths: tuple[str, ...] = ()
+    runs_root: Path,
+    *,
+    figure_paths: tuple[str, ...] = (),
+    latex_source: str = _DEFAULT_LATEX,
 ) -> str:
     """Lay down a RunReport as the StateMachine does (content-addressed <hash>.json).
 
@@ -49,7 +54,7 @@ def _write_report(
         hypothesis_id=HypothesisId("H-STELLA-RELEASE"),
         title="Stellarator Release Study",
         abstract="We study external publication packaging...",
-        latex_source="\\documentclass{article}\\begin{document}Body.\\end{document}",
+        latex_source=latex_source,
         figure_paths=figure_paths,
         bibtex="@article{stella2026, title={Stellarator}, year={2026}}",
         embedded_council_verdict_hashes=(),
@@ -195,6 +200,84 @@ def test_missing_figure_raises_loudly(
 
     with pytest.raises(FigureMissing):
         package_arxiv_submission(report_hash, runs_root=runs_root, staging_root=runs_root)
+
+
+def test_unsupported_figure_format_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A figure in a NON-arXiv format (e.g. .svg) is rejected before staging (loud).
+
+    arXiv accepts only PDF/PNG/JPG/JPEG/EPS; an SVG would upload a bundle arXiv rejects,
+    so ``UnsupportedFigureFormat`` is raised at staging time even though the file EXISTS
+    on disk — the format, not the presence, is the fault. No bundle is produced.
+    """
+    runs_root = tmp_path / "runs"
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
+
+    svg = tmp_path / "fig_iota.svg"
+    svg.write_text("<svg/>", encoding="utf-8")  # present on disk, but wrong format
+    report_hash = _write_report(runs_root, figure_paths=(str(svg),))
+    _approve(report_hash)
+
+    with pytest.raises(UnsupportedFigureFormat):
+        package_arxiv_submission(report_hash, runs_root=runs_root, staging_root=runs_root)
+
+
+def test_absolute_includegraphics_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ABSOLUTE \\includegraphics path is rejected before the tarball is written.
+
+    arXiv compiles in a sandbox where only bundle-relative paths resolve, so a
+    hand-edited RunReport with ``\\includegraphics{/abs/fig.pdf}`` would silently produce
+    a broken upload. The guard raises ``FigureMissing`` LOUDLY before any bundle write,
+    so no staging tree is produced. (The writer's own output is relative, so the happy
+    path stays unaffected — proven by the other passing tests in this module.)
+    """
+    runs_root = tmp_path / "runs"
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
+
+    latex = (
+        "\\documentclass{article}\\begin{document}"
+        "\\includegraphics[width=0.8\\linewidth]{/etc/passwd_fig.pdf}"
+        "\\end{document}"
+    )
+    report_hash = _write_report(runs_root, latex_source=latex)
+    _approve(report_hash)
+
+    with pytest.raises(FigureMissing):
+        package_arxiv_submission(report_hash, runs_root=runs_root, staging_root=runs_root)
+
+    assert not (runs_root / _CYCLE_ID / "arxiv_staging").exists()
+
+
+def test_relative_includegraphics_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bundle-RELATIVE \\includegraphics path packages cleanly (guard is not over-eager).
+
+    Locks the writer's real output shape (``\\includegraphics{figures/<name>}``) as
+    acceptable, so the absolute-path guard cannot regress into rejecting the happy path.
+    """
+    runs_root = tmp_path / "runs"
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
+
+    figure = tmp_path / "fig_iota.png"
+    figure.write_bytes(b"\x89PNG\r\n\x1a\n fake")
+    latex = (
+        "\\documentclass{article}\\begin{document}"
+        "\\includegraphics[width=0.8\\linewidth]{figures/fig_iota.png}"
+        "\\end{document}"
+    )
+    report_hash = _write_report(
+        runs_root, figure_paths=(str(figure),), latex_source=latex
+    )
+    _approve(report_hash)
+
+    tarball = package_arxiv_submission(
+        report_hash, runs_root=runs_root, staging_root=runs_root
+    )
+    assert tarball.is_file()
 
 
 def test_unknown_report_hash_raises_report_not_found(

@@ -94,14 +94,13 @@ def test_package_cli_refuses_unknown_report_with_validation_exit(
     assert main(("--mock-mode", "package", "deadbeef")) == 4
 
 
-def test_package_cli_stages_tarball_after_human_approval(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """`factory package <hash>` stages the arXiv tarball once a G6 approve is recorded."""
-    runs_root = tmp_path / "runs"
-    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
-    monkeypatch.delenv("FACTORY_MOCK", raising=False)
+def _write_package_report(
+    runs_root: Path, *, figure_paths: tuple[str, ...] = ()
+) -> str:
+    """Lay down a RunReport under the package cycle as the StateMachine does.
 
+    Returns the report's content hash (its on-disk filename stem + addressable id).
+    """
     art_dir = runs_root / _PACKAGE_CYCLE_ID / "artifacts"
     art_dir.mkdir(parents=True, exist_ok=True)
     report = RunReport(
@@ -113,16 +112,27 @@ def test_package_cli_stages_tarball_after_human_approval(
         title="CLI Packaging Study",
         abstract="External publication packaging via the CLI handoff...",
         latex_source="\\documentclass{article}\\begin{document}Body.\\end{document}",
-        figure_paths=(),
+        figure_paths=figure_paths,
         bibtex="@article{cli2026, title={CLI}, year={2026}}",
         embedded_council_verdict_hashes=(),
         g6_approved=False,
         g6_approver=None,
         g6_approved_at=None,
     )
-    report_hash = write_artifact_atomic(
+    return write_artifact_atomic(
         art_dir, report.model_copy(update={"provenance_hash": report.compute_hash()})
     )
+
+
+def test_package_cli_stages_tarball_after_human_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`factory package <hash>` stages the arXiv tarball once a G6 approve is recorded."""
+    runs_root = tmp_path / "runs"
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
+    monkeypatch.delenv("FACTORY_MOCK", raising=False)
+
+    report_hash = _write_package_report(runs_root)
     live.record_g6_decision(
         decision="approve",
         report_hash=report_hash,
@@ -134,3 +144,99 @@ def test_package_cli_stages_tarball_after_human_approval(
     assert main(("package", report_hash)) == 0
     tarball = runs_root / _PACKAGE_CYCLE_ID / "arxiv_staging" / f"{report_hash}.tar.gz"
     assert tarball.is_file()
+
+
+def test_package_cli_refuses_unapproved_report_with_approval_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`factory package <hash>` on an UNAPPROVED report exits 5 (PackagingNotApproved).
+
+    PackagingNotApproved subclasses ApprovalDenied, so the operator maps it to the
+    approval-denied exit code (5) — NOT the generic catch-all (1). Proves the human
+    G6 approval is a hard gate on the external arXiv handoff with a scriptable code.
+    This fails against the old behavior (PackagingNotApproved → OTHER 1).
+    """
+    runs_root = tmp_path / "runs"
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
+    monkeypatch.delenv("FACTORY_MOCK", raising=False)
+
+    report_hash = _write_package_report(runs_root)
+    # Deliberately record NO G6 decision.
+
+    assert main(("package", report_hash)) == 5
+    # The refusal staged no bundle (loud refusal, no side effect).
+    assert not (runs_root / _PACKAGE_CYCLE_ID / "arxiv_staging").exists()
+
+
+def test_package_cli_missing_figure_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`factory package <hash>` with a referenced-but-absent figure exits 4 (validation).
+
+    A missing on-disk asset is a validation failure (FigureMissing), not a generic
+    crash, so the CLI maps it to the validation exit code (4). This fails against the
+    old behavior (FigureMissing → OTHER 1).
+    """
+    runs_root = tmp_path / "runs"
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
+    monkeypatch.delenv("FACTORY_MOCK", raising=False)
+
+    # Reference a .png that is never created on disk (arXiv-accepted format, but absent).
+    report_hash = _write_package_report(
+        runs_root, figure_paths=(str(tmp_path / "absent_fig.png"),)
+    )
+    live.record_g6_decision(
+        decision="approve",
+        report_hash=report_hash,
+        operator="dr-operator",
+        reason="signed-off",
+        mock_mode=False,
+    )
+
+    assert main(("package", report_hash)) == 4
+
+
+def test_budget_set_per_hypothesis_above_aggregate_exits_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`budget set --per-hypothesis-usd <above aggregate>` exits 2 (config), not 1.
+
+    ``set_cap`` refuses a per-hypothesis cap above the aggregate (spec 013 §4.1) with
+    ``BudgetConfigError`` — a CONFIG fault. The operator maps it to the config exit code
+    (2) via ``_exit_code_for``, never crashing to the generic catch-all (1). Driven in
+    mock mode so it is side-effect-isolated (the mock tracker still enforces the guard).
+    This fails against the old behavior (BudgetConfigError → factory-state 3 or OTHER 1).
+    """
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path))
+
+    # Default aggregate is $500; a $1500 per-hypothesis cap is incoherent (the aggregate
+    # tier would trip first), so set_cap rejects it.
+    code = main(
+        ("--mock-mode", "budget", "set", "--per-hypothesis-usd", "1500")
+    )
+    assert code == 2
+
+
+def test_budget_set_raises_aggregate_first_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Raising the aggregate AND per-hypothesis in one call is coherent → exit 0.
+
+    Control for the config-exit test: the guard is not a blanket refusal — a
+    high per-hypothesis cap is fine when the aggregate is raised to cover it in the same
+    call, so a coherent ">$1k per-hyp" run still succeeds.
+    """
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path))
+
+    code = main(
+        (
+            "--mock-mode",
+            "budget",
+            "set",
+            "--aggregate-usd",
+            "2000",
+            "--per-hypothesis-usd",
+            "1500",
+        )
+    )
+    assert code == 0

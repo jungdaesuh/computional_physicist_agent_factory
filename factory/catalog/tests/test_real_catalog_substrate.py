@@ -92,6 +92,25 @@ def test_observed_smoke_residuals_are_within_tolerance(tmp_path: Path) -> None:
     assert residuals["fieldline-quadrature"] < 1.0e-8
 
 
+def test_every_shipped_domain_has_cross_simulator_coverage(tmp_path: Path) -> None:
+    """Each shipped domain exposes ≥1 cross-validatable observable (SPEC §11 SSOT).
+
+    The 6 real sims span 3 domains, each a bidirectionally-paired couple on one shared
+    observable. ``cross_simulator_coverage()`` is the single source of truth the
+    validation/state-machine layers read to tick "cross-sim enabled for ≥1 observable in
+    each active domain"; this asserts it on the real substrate (no fabricated manifests).
+    """
+    catalog = _catalog(tmp_path)
+    catalog.onboard_shipped_manifests()
+
+    coverage = catalog.cross_simulator_coverage()
+
+    # The three shipped domains each expose their one paired observable.
+    assert coverage["quantum-1d"] == ("ground_state_energy",)
+    assert coverage["classical-dynamics"] == ("orbital_energy_drift",)
+    assert coverage["plasma-fieldline"] == ("rotational_transform",)
+
+
 def test_three_equivalence_pairs_persist_bidirectionally(tmp_path: Path) -> None:
     """The cross-simulator equivalence map is content-ful (G4 precondition)."""
     catalog = _catalog(tmp_path)

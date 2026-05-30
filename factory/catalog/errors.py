@@ -33,6 +33,22 @@ class StaleMaintenanceSignal(ManifestValidationError):
     pass
 
 
+class OnboardingNotApproved(CatalogError):
+    """Raised when a human-gated onboard() finds no standing approval for the manifest.
+
+    The §5.4/§5.9 human gate: when a catalog is constructed with
+    ``require_human_approval=True`` (the live Phase-B/C onboarding path), ``onboard``
+    consults the content-addressed onboarding-decision ledger for the candidate's
+    ``manifest_hash`` BEFORE persisting the entry ACTIVE. If the latest standing
+    decision is absent or is a ``reject``, activation is refused loudly and the entry
+    is never written. A standing ``approve`` for the exact manifest content is the
+    only state that lets onboarding proceed. This is an integrity boundary: an
+    un-approved or rejected simulator must never reach ACTIVE.
+    """
+
+    pass
+
+
 class OnboardingDecisionLedgerCorrupted(CatalogError):
     """Raised when a persisted onboarding-decision line fails verify-on-read.
 

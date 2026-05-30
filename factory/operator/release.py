@@ -28,7 +28,7 @@ import tarfile
 from pathlib import Path
 
 from factory.artifacts import RunReport, load_artifact_verified, write_json_atomic
-from factory.operator.errors import OperatorError
+from factory.operator.errors import ApprovalDenied, OperatorError
 from factory.operator.live import _artifact_type_of, _iter_cycle_dirs
 from factory.state_machine.gates import _latest_g6_decision
 
@@ -51,6 +51,24 @@ _STAGING_DIRNAME: str = "arxiv_staging"
 # artifact is content-traceable to the exact preprint the human approved.
 _TARBALL_SUFFIX: str = ".tar.gz"
 
+# The figure formats arXiv's compile pipeline accepts (lower-cased suffixes, dot
+# included). A referenced figure outside this set would upload a bundle arXiv rejects,
+# so it is refused at staging time (SSOT for the accepted-format gate). Source:
+# arXiv submission guidance — PostScript/PDF figures: PDF, PNG, JPG/JPEG, EPS.
+_ARXIV_FIGURE_SUFFIXES: frozenset[str] = frozenset(
+    {".pdf", ".png", ".jpg", ".jpeg", ".eps"}
+)
+
+# LaTeX asset-include macros whose argument MUST be a bundle-relative path: an absolute
+# path (``{/...}``) cannot resolve inside the arXiv compile sandbox, so a hand-edited
+# RunReport carrying one would silently produce a broken upload. The writer's own output
+# is relative (factory.writer.latex), so this guard only trips on tampering.
+_ABSOLUTE_INCLUDE_MACROS: tuple[str, ...] = (
+    "\\includegraphics",
+    "\\input",
+    "\\include",
+)
+
 
 class ReleaseError(OperatorError):
     """Base error for the external-publication packager."""
@@ -60,12 +78,19 @@ class ReportNotFound(ReleaseError):
     """No cycle under the runs root holds a RunReport with the requested hash."""
 
 
-class PackagingNotApproved(ReleaseError):
+class PackagingNotApproved(ReleaseError, ApprovalDenied):
     """The report's cycle has no recorded G6 ``approve`` decision (gate refused).
 
     The packager NEVER stages an external submission without a human approval: a
     rejected, parked (internal-only), or never-decided report raises this so an
     unapproved preprint can never be packaged for arXiv (SPEC.md §1 #6 / §4 G6).
+
+    It is the packaging analogue of ``ApprovalDenied`` — refusing an external handoff
+    for lack of a human approval is the SAME failure class the operator already maps to
+    the approval-denied exit code (5). It therefore subclasses BOTH ``ReleaseError``
+    (it stays in the packager's error taxonomy) AND ``ApprovalDenied`` (it inherits the
+    exit-5 mapping with no second branch in ``_exit_code_for`` — SSOT). Both bases share
+    ``OperatorError`` so the MRO is unambiguous.
     """
 
 
@@ -76,6 +101,16 @@ class FigureMissing(ReleaseError):
     because the orchestrator's PDF compile surfaces it), an EXTERNAL submission must be
     complete: a referenced-but-missing figure would yield a broken arXiv upload, so it
     is a hard, loud failure here.
+    """
+
+
+class UnsupportedFigureFormat(ReleaseError):
+    """A referenced figure is in a format arXiv does not accept (loud rejection).
+
+    arXiv's figure pipeline accepts only PDF / PNG / JPG / JPEG / EPS. A hand-edited
+    RunReport pointing at e.g. a ``.svg`` or ``.gif`` would upload a bundle arXiv
+    rejects, so the format is validated BEFORE the figure is staged into the tarball
+    rather than discovered at upload time.
     """
 
 
@@ -125,17 +160,37 @@ def _require_g6_approval(runs_root: Path, cycle_id: str) -> str:
     return decision.operator
 
 
+def _validate_figure_format(source: Path) -> None:
+    """Reject a figure whose format arXiv does not accept (loud, before staging).
+
+    arXiv accepts only ``_ARXIV_FIGURE_SUFFIXES`` (PDF/PNG/JPG/JPEG/EPS). A referenced
+    figure outside that set (e.g. ``.svg`` / ``.gif``) would yield a bundle arXiv
+    rejects, so it is refused here with ``UnsupportedFigureFormat`` rather than copied
+    into a tarball that fails at upload. The suffix is compared case-insensitively.
+    """
+    suffix = source.suffix.lower()
+    if suffix not in _ARXIV_FIGURE_SUFFIXES:
+        accepted = ", ".join(sorted(_ARXIV_FIGURE_SUFFIXES))
+        raise UnsupportedFigureFormat(
+            f"RunReport figure {source.name!r} has format {suffix or '(none)'!r}, which "
+            f"arXiv does not accept; cannot package. Accepted formats: {accepted}."
+        )
+
+
 def _stage_figures(report: RunReport, figures_dir: Path) -> tuple[str, ...]:
     """Copy every figure the report references into ``figures_dir`` (loud on a miss).
 
-    Returns the in-bundle basenames in the report's declared order. A referenced
-    figure that is absent on disk raises ``FigureMissing`` — an external submission
-    must be complete, so a missing figure is a hard failure, not a silent skip.
+    Returns the in-bundle basenames in the report's declared order. Each figure's
+    format is validated against the arXiv-accepted set FIRST (a wrong format is wrong
+    whether or not the file exists), then a referenced figure absent on disk raises
+    ``FigureMissing`` — an external submission must be both arXiv-conformant and
+    complete, so either fault is hard, not a silent skip.
     """
     figures_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     for raw in report.figure_paths:
         source = Path(raw)
+        _validate_figure_format(source)
         if not source.is_file():
             raise FigureMissing(
                 f"RunReport figure {raw!r} is missing on disk; cannot package a "
@@ -144,6 +199,75 @@ def _stage_figures(report: RunReport, figures_dir: Path) -> tuple[str, ...]:
         shutil.copy2(source, figures_dir / source.name)
         copied.append(source.name)
     return tuple(copied)
+
+
+def _assert_relative_asset_paths(latex_source: str) -> None:
+    """Reject absolute asset includes in the LaTeX source before the bundle is written.
+
+    arXiv compiles the bundle in a sandbox where only bundle-relative paths resolve, so
+    an absolute argument to ``\\includegraphics`` / ``\\input`` / ``\\include`` (e.g.
+    ``\\includegraphics{/home/user/fig.pdf}``) would silently produce a broken upload.
+    Each macro's brace argument is scanned and an absolute path (POSIX ``/...`` or a
+    Windows drive/UNC root) raises ``FigureMissing`` LOUDLY. The writer's own output is
+    relative (factory.writer.latex), so this only trips on a hand-edited RunReport.
+    """
+    for macro in _ABSOLUTE_INCLUDE_MACROS:
+        for argument in _iter_brace_arguments(latex_source, macro):
+            target = argument.strip()
+            # Strip an optional LaTeX path prefix some authors use; the absoluteness of
+            # the remaining path is what the sandbox cares about.
+            if _is_absolute_latex_path(target):
+                raise FigureMissing(
+                    f"RunReport LaTeX uses an ABSOLUTE asset path in {macro}{{{target}}}: "
+                    "arXiv compiles in a sandbox where only bundle-relative paths resolve, "
+                    "so an absolute include would yield a broken upload. Reference the "
+                    "asset by its bundle-relative path (e.g. figures/<name>)."
+                )
+
+
+def _iter_brace_arguments(latex_source: str, macro: str) -> list[str]:
+    """Yield the brace-argument of each occurrence of ``macro`` (ignoring ``[opts]``).
+
+    Finds ``macro`` then its first ``{...}`` group, tolerating an optional bracketed
+    option group between them (``\\includegraphics[width=..]{path}``). A nested/escaped
+    brace is not expected in an asset path, so the scan reads to the first closing
+    brace — sufficient for the absolute-path guard, which only inspects the path head.
+    """
+    arguments: list[str] = []
+    start = 0
+    while True:
+        hit = latex_source.find(macro, start)
+        if hit == -1:
+            return arguments
+        cursor = hit + len(macro)
+        # Skip whitespace and an optional [..] option group before the {..} argument.
+        while cursor < len(latex_source) and latex_source[cursor] in " \t":
+            cursor += 1
+        if cursor < len(latex_source) and latex_source[cursor] == "[":
+            close_opt = latex_source.find("]", cursor)
+            if close_opt == -1:
+                return arguments
+            cursor = close_opt + 1
+            while cursor < len(latex_source) and latex_source[cursor] in " \t":
+                cursor += 1
+        if cursor < len(latex_source) and latex_source[cursor] == "{":
+            close = latex_source.find("}", cursor)
+            if close != -1:
+                arguments.append(latex_source[cursor + 1 : close])
+                start = close + 1
+                continue
+        start = cursor
+
+
+def _is_absolute_latex_path(path: str) -> bool:
+    """Whether a LaTeX include argument is an absolute filesystem path (not bundle-relative).
+
+    Treats a leading ``/`` (POSIX), a ``\\\\`` UNC prefix, or a ``X:`` drive root
+    (Windows) as absolute. A bundle-relative path (``figures/fig.pdf``) is not.
+    """
+    if path.startswith("/") or path.startswith("\\\\"):
+        return True
+    return len(path) >= 2 and path[1] == ":" and path[0].isalpha()
 
 
 def _submission_manifest(
@@ -236,7 +360,9 @@ def package_arxiv_submission(
     Raises:
         ReportNotFound: no cycle under ``runs_root`` holds that report hash.
         PackagingNotApproved: the cycle has no recorded G6 ``approve`` decision.
-        FigureMissing: a figure the report references is absent on disk.
+        FigureMissing: a referenced figure is absent on disk, or the LaTeX source
+            references an absolute (non-bundle-relative) asset path.
+        UnsupportedFigureFormat: a referenced figure is in a format arXiv rejects.
     """
     logger.info(
         "package_arxiv_submission(report_hash=%s, runs_root=%s, staging_root=%s)",
@@ -246,6 +372,10 @@ def package_arxiv_submission(
     )
     cycle_id, _artifact_path, report = _resolve_approved_report(report_hash, runs_root)
     approver = _require_g6_approval(runs_root, cycle_id)
+    # arXiv conformance gate (BEFORE any bundle write — fail closed): a hand-edited
+    # RunReport must not produce a staging tree if its LaTeX references an absolute
+    # asset path the arXiv sandbox cannot resolve.
+    _assert_relative_asset_paths(report.latex_source)
 
     staging_dir = staging_root / cycle_id / _STAGING_DIRNAME
     # A re-package must be reproducible: clear any prior staging tree so a removed

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Literal
 
 from factory.artifacts import CycleId, EvidenceLedgerEntry
-from factory.budget import BudgetError
+from factory.budget import BudgetConfigError, BudgetError
 from factory.logging_setup import configure_logging
 from factory.operator.api import NonLoopbackBindRejected
 from factory.operator.auth import is_mock_mode
@@ -35,6 +35,7 @@ from factory.operator.errors import (
 )
 from factory.operator.live import (
     DiscoveryBounds,
+    aggregate_halt_active,
     append_operator_event,
     build_c5_scheduler,
     factory_is_paused,
@@ -87,18 +88,42 @@ def _exit_code_for(exc: BaseException) -> int:
     factory-state/telemetry (3), validation/cycle/ambiguity (4), approval denied (5),
     non-loopback bind (6); any other ``FactoryError`` is the catch-all (1). The
     mapping is checked most-specific-first.
+
+    ``PackagingNotApproved`` is intentionally NOT listed here: it subclasses
+    ``ApprovalDenied`` (an unapproved external handoff IS an approval denial), so it
+    inherits the approval-denied code (5) via the ``ApprovalDenied`` branch — one SSOT,
+    no duplicate mapping. ``ReportNotFound`` / ``FigureMissing`` /
+    ``UnsupportedFigureFormat`` are validation faults (an unknown report id, a
+    missing or format-invalid on-disk asset), so they map to 4.
+
+    ``BudgetConfigError`` is a CONFIG fault (e.g. ``budget set`` with a per-hypothesis
+    cap above the aggregate), so it maps to 2 — checked BEFORE the generic
+    ``BudgetError`` branch (which maps the operational budget faults to factory-state 3),
+    most-specific-first. This is the SSOT mapping for every ``set_cap`` caller, not just
+    ``budget set``.
     """
-    from factory.operator.release import ReportNotFound
+    from factory.operator.release import (
+        FigureMissing,
+        ReportNotFound,
+        UnsupportedFigureFormat,
+    )
 
     if isinstance(exc, NonLoopbackBindRejected):
         return _EXIT_NONLOOPBACK
     if isinstance(exc, ApprovalDenied):
         return _EXIT_APPROVAL_DENIED
-    if isinstance(exc, ConfigurationInvalid):
+    if isinstance(exc, ConfigurationInvalid | BudgetConfigError):
         return _EXIT_CONFIG
     if isinstance(exc, FactoryNotRunning | TelemetryUnavailable | BudgetError):
         return _EXIT_FACTORY_STATE
-    if isinstance(exc, CycleNotFound | AmbiguousHypothesisId | ReportNotFound):
+    validation_errors = (
+        CycleNotFound,
+        AmbiguousHypothesisId,
+        ReportNotFound,
+        FigureMissing,
+        UnsupportedFigureFormat,
+    )
+    if isinstance(exc, validation_errors):
         return _EXIT_VALIDATION
     return _EXIT_OTHER
 
@@ -229,20 +254,47 @@ class _StopSignal:
                 logger.debug("Could not install handler for signal %s", sig)
 
 
-def _honor_pause(
+def _emit_factory_halt(output_format: str) -> None:
+    """Emit the terminal ``factory_halt`` record when the aggregate kill switch tripped.
+
+    Loud + scriptable: a JSON ``{"event": "factory_halt", ...}`` line (or a human line)
+    AND a WARNING log, so an operator scripting the loop sees the program-global budget
+    halt as a distinct terminal reason — not a silent stop or a generic cycle-bound end.
+    """
+    logger.warning(
+        "Aggregate-cap kill switch is active (runs/_control/%s): STOPPING the "
+        "multi-cycle loop before the next budget-spending cycle (spec 013 §5.5 / "
+        "SPEC §10 #7). Clear the halt (factory budget set --aggregate-usd <higher> with "
+        "an explicit operator decision) before relaunching.",
+        "HALT_AGGREGATE_CAP",
+    )
+    if output_format == "json":
+        print(json.dumps({"event": "factory_halt", "reason": "aggregate_cap_reached"}))
+    else:
+        print("factory halt: aggregate_cap_reached (program-wide budget kill switch)")
+
+
+def _honor_control_gate(
     stop: _StopSignal, *, mock_mode: bool, output_format: str
 ) -> bool:
-    """Park the multi-cycle loop while paused; return True to continue, False to stop.
+    """The between-cycle control gate: return True to run the next cycle, False to STOP.
 
-    Real pause/resume (not a cosmetic label): between cycles the loop reads the
-    persisted pause/resume control events and blocks here until a ``resume`` event is
-    written, so a ``factory pause`` actually stops the next budget-spending cycle from
-    starting. Emits a ``factory_paused`` record on entry (only when actually paused).
-    Returns False when a stop signal arrives while parked, so the caller breaks the
-    loop WITHOUT running another cycle (clean SIGINT exit). The same persisted events
-    are polled by the state machine between gates (W4b), so one pause halts both the
-    loop and the in-flight cycle.
+    Three real controls are checked here, BEFORE the loop spends on another cycle:
+
+    1. Aggregate-cap kill switch (safety-critical, spec 013 §5.5 / SPEC §10 #7): if the
+       program-wide ``HALT_AGGREGATE_CAP`` sentinel is set, the loop STOPS immediately
+       with a loud ``factory_halt`` record. The state machine routes only the cycle that
+       tripped the cap to INTRACTABLE; this is what prevents every REMAINING cycle from
+       re-tripping the sentinel-backed cap and burning as intractable too.
+    2. Stop signal (SIGINT/SIGTERM): a clean exit without starting another cycle.
+    3. Operator pause: parks here on the persisted pause/resume events until a ``resume``
+       (real control, not a label) — emitting ``factory_paused`` on entry — or breaks if
+       a stop arrives while parked. The same events are polled by the state machine
+       between gates (W4b), so one pause halts both the loop and the in-flight cycle.
     """
+    if aggregate_halt_active(mock_mode=mock_mode):
+        _emit_factory_halt(output_format)
+        return False
     if stop.requested():
         return False
     if not factory_is_paused(mock_mode=mock_mode):
@@ -260,8 +312,10 @@ def _start_mock(cycles: int, *, multi_cycle: bool, output_format: str) -> None:
     Each cycle is driven by ``run_mock_cycle`` (StateMachine(..., mock_mode=True)),
     writing the real on-disk layout into the isolated mock workspace. The C5
     scheduler is ticked between cycles (a no-op in mock mode — no council runner is
-    wired, mirroring the StateMachine seam). The loop honors operator pause/resume
-    between cycles via the persisted control events, and a stop signal exits cleanly.
+    wired, mirroring the StateMachine seam). The loop honors the between-cycle control
+    gate (aggregate-cap kill switch, stop signal, operator pause/resume) before each
+    cycle, so a tripped aggregate cap STOPS the loop instead of burning every remaining
+    cycle as intractable.
     """
     cycle_count = _bounded_cycle_count(cycles, multi_cycle)
     scheduler = build_c5_scheduler(mock_mode=True)
@@ -273,7 +327,7 @@ def _start_mock(cycles: int, *, multi_cycle: bool, output_format: str) -> None:
         print(f"factory start: mock mode, cycles={cycle_count}")
 
     for _ in range(cycle_count):
-        if not _honor_pause(stop, mock_mode=True, output_format=output_format):
+        if not _honor_control_gate(stop, mock_mode=True, output_format=output_format):
             break
         cycle_id = new_cycle_id("mock-cycle")
         entry = run_mock_cycle(cycle_id)
@@ -311,8 +365,9 @@ def _start_live(
     printed. A unique cycle id (timestamp+uuid) is minted per cycle (the first may be
     supplied by the launcher via ``--cycle-id`` so the spawning operator and this
     child agree on the workspace). The C5 scheduler is ticked between cycles (§5.5).
-    The loop honors operator pause/resume between cycles via the persisted control
-    events, so a ``factory pause`` halts before the next budget-spending cycle.
+    The loop honors the between-cycle control gate (aggregate-cap kill switch + operator
+    pause/resume) via the persisted control sentinels/events, so a tripped aggregate cap
+    STOPS the loop and a ``factory pause`` halts before the next budget-spending cycle.
     """
     seed_query = _live_seed(seed)
     cycle_count = _bounded_cycle_count(cycles, multi_cycle)
@@ -325,10 +380,11 @@ def _start_live(
         print(f"factory start: live mode, cycles={cycle_count}")
 
     for index in range(cycle_count):
-        # Honor an operator pause BEFORE spending on the next cycle (real control,
-        # not a label): park here until a resume event is written, or break cleanly
-        # if a stop signal arrives while parked.
-        if not _honor_pause(stop, mock_mode=False, output_format=output_format):
+        # Between-cycle control gate BEFORE spending on the next cycle: STOP on the
+        # aggregate-cap kill switch (safety: don't burn every remaining cycle as
+        # intractable), park on an operator pause until a resume, or break cleanly if a
+        # stop signal arrives.
+        if not _honor_control_gate(stop, mock_mode=False, output_format=output_format):
             break
         # The launcher-supplied id seeds only the first cycle; the rest are minted
         # here so a multi-cycle launch never reuses one workspace directory.
@@ -865,7 +921,10 @@ def _run_budget_set(args: argparse.Namespace) -> int:
     Each supplied flag (aggregate / per-hypothesis / daily) calls the real
     ``set_cap`` once (never bypassing the tracker, spec §13/§5.6) and the applied
     caps are recorded in one FactoryControlEvent for audit. At least one cap is
-    required; none supplied exits 2.
+    required; none supplied exits 2. ``set_cap`` itself rejects an incoherent
+    combination (a per-hypothesis cap above the aggregate, spec 013 §4.1) with
+    ``BudgetConfigError``, which the dispatch seam maps to the same config exit code (2)
+    via ``_exit_code_for`` — a loud, scriptable config failure, never a crash to 1.
     """
     if args.aggregate_usd is None and args.per_hypothesis_usd is None and args.daily_usd is None:
         raise ConfigurationInvalid(

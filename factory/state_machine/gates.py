@@ -590,6 +590,23 @@ def _run_g1_5(ctx: GateContext, deps: LiveGateDeps) -> GateResult:
     and stay loud, never reaching this branch). A pure check gate: no artifact emitted.
     """
     spec = _load_input(ctx, "HypothesisSpec", HypothesisSpec)
+
+    # Cross-domain scope gate (SPEC §11 Phase C): a hypothesis whose methodology is
+    # transferred FROM a foreign ``source_domain`` INTO its ``target_domain`` is only
+    # admissible when BOTH domains are inside the cycle's DomainScope. The per-entry
+    # selector filter below would admit it on the TARGET domain alone (it never sees the
+    # source), so this is enforced HERE, before selection. Out-of-scope ⇒ PARKED on the
+    # EXISTING terminate_parked_for_scope_expansion terminal: the work-change that revives
+    # it is a DomainScope expansion (the same scope-expansion semantics G1.5 already uses
+    # for a simulable-but-out-of-scope metric), which C5 owns.
+    #
+    # SCOPE BOUNDARY (SPEC §13 OPEN-RESEARCH): this gates the cross-domain hypothesis
+    # PROPOSAL only. Generalizing the method's CODE across simulator families is open
+    # research and is not attempted here.
+    cross_domain_parked = _cross_domain_out_of_scope(ctx, spec)
+    if cross_domain_parked is not None:
+        return cross_domain_parked
+
     selector = deps.selector_factory()
     scoped = selector.select(spec, budget_dollar_cap=None, domain_scope=ctx.domain_scope)
     if scoped.failure_mode != "no_suitable_simulator":
@@ -623,6 +640,49 @@ def _run_g1_5(ctx: GateContext, deps: LiveGateDeps) -> GateResult:
         output_artifact_hash=None,
         cost_usd=0.0,
         notes=f"{_selector_notes('G1.5 simulability', scoped)}; {parked_note}",
+    )
+
+
+def _cross_domain_out_of_scope(ctx: GateContext, spec: HypothesisSpec) -> GateResult | None:
+    """PARK a cross-domain hypothesis whose two domains are not BOTH in DomainScope.
+
+    A hypothesis is cross-domain when ``spec.source_domain`` is set and differs from
+    ``spec.target_domain`` (a methodology transferred from a foreign domain, SPEC §11
+    Phase C). Such a hypothesis is admissible only when BOTH the source and target
+    domains lie inside the cycle's ``DomainScope.allowed_domains`` (matched via the
+    selector's ``domain_scope_allows_domain`` SSOT). When either is out of scope this
+    returns a PARKED GateResult routed by gate_routes.yaml (``G1.5 parked``) to the
+    EXISTING ``terminate_parked_for_scope_expansion`` terminal — the proposal is sound,
+    only the DomainScope excludes a domain, so the revival trigger is a scope expansion
+    (``domain_scope_expanded``), which C5 owns. Returns ``None`` (gate proceeds to the
+    normal simulability probe) for a same-domain hypothesis or one already fully in scope.
+    """
+    from factory.selector.api import domain_scope_allows_domain
+
+    source = spec.source_domain
+    target = spec.target_domain
+    if source is None or source == target:
+        return None
+    source_in = domain_scope_allows_domain(ctx.domain_scope, source)
+    target_in = target is not None and domain_scope_allows_domain(ctx.domain_scope, target)
+    if source_in and target_in:
+        return None
+    out_of_scope = sorted(
+        {
+            name
+            for name, allowed in ((source, source_in), (target, target_in))
+            if name is not None and not allowed
+        }
+    )
+    return _terminate_result(
+        ctx,
+        GateOutcome.PARKED,
+        output_artifact_hash=None,
+        cost_usd=0.0,
+        notes=(
+            f"G1.5 cross-domain ({source} -> {target}): domain(s) {out_of_scope} "
+            f"out of DomainScope -> parked for scope expansion"
+        ),
     )
 
 
@@ -1454,6 +1514,14 @@ def _build_hypothesis_spec(
         qualified_track=False,
         falsifiable_claim=claim,
         control_parameters=control_parameters,
+        # Cross-domain provenance (SPEC §11 Phase C). ``target_domain`` mirrors the
+        # single ``domain`` resolved from the catalog here (the domain the hypothesis is
+        # posed in); ``source_domain`` passes through the parent GapCandidate's foreign
+        # domain (None on a same-domain gap). G1.5 then requires BOTH in DomainScope when
+        # they differ. ``domain`` is the catalog SSOT for the target — gates.py is where a
+        # GapCandidate's literature cluster first acquires a real physical domain label.
+        source_domain=gap.source_domain,
+        target_domain=domain,
     )
     return _restamp(spec, parents=(gap.provenance_hash,))
 

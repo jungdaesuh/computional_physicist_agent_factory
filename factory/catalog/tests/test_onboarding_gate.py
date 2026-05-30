@@ -21,7 +21,12 @@ from pathlib import Path
 import pytest
 
 from factory.catalog.api import Catalog, EntryStatus, SimulatorManifest
-from factory.catalog.errors import OnboardingDecisionLedgerCorrupted, StaleMaintenanceSignal
+from factory.catalog.errors import (
+    CatalogLookupError,
+    OnboardingDecisionLedgerCorrupted,
+    OnboardingNotApproved,
+    StaleMaintenanceSignal,
+)
 from factory.catalog.events import EVENT_ENTRY_ONBOARDED
 from factory.catalog.gate import approve_onboarding, reject_onboarding
 from factory.catalog.gate_ledger import (
@@ -58,6 +63,99 @@ def _mock_catalog(tmp_path: Path) -> Catalog:
         mock_mode=True,
         smoke_runtime_factory=reference_smoke_runtime_factory,
     )
+
+
+def _gated_catalog(tmp_path: Path) -> Catalog:
+    """A mock catalog with the §5.4/§5.9 human onboarding gate ARMED.
+
+    Identical wiring to ``_mock_catalog`` plus ``require_human_approval=True``, so
+    onboarding refuses to activate an entry without a standing approval for the exact
+    manifest_hash (the live Phase-B/C posture).
+    """
+    license_db = tmp_path / "data"
+    license_db.mkdir(parents=True, exist_ok=True)
+    (license_db / "licenses-osi.json").write_text(
+        '{"licenses": ["MIT", "Apache-2.0"], "snapshot_hash": "test-snapshot-hash"}',
+        encoding="utf-8",
+    )
+    (license_db / "redistributable-carveouts.json").write_text(
+        '{"carve_outs": []}', encoding="utf-8"
+    )
+    return Catalog(
+        registry_path=tmp_path / "registry.sqlite",
+        manifest_root=tmp_path / "manifests",
+        license_db_path=license_db,
+        builder_backend="mock",
+        mock_mode=True,
+        smoke_runtime_factory=reference_smoke_runtime_factory,
+        require_human_approval=True,
+    )
+
+
+# ----------------------------------------------------------------- G1 (human gate)
+# These prove the HEADLINE gap: with require_human_approval=True, an entry can reach
+# ACTIVE only after a human approves THIS manifest_hash. The old code read the decision
+# ledger only to enrich the event and persisted ACTIVE regardless — so against that old
+# behavior the "refuses" tests below would FAIL (the entry would be ACTIVE and gettable)
+# and the "rejected" test would FAIL identically; they pass only with the real flow gate.
+
+
+def test_live_onboard_refuses_unapproved_manifest(tmp_path: Path) -> None:
+    """An armed catalog refuses to activate a manifest with NO standing decision (G1)."""
+    catalog = _gated_catalog(tmp_path)
+    manifest_path = write_manifest_tree(
+        tmp_path / "source_manifests" / "solver-a", make_valid_manifest_dict("solver-a")
+    )
+
+    with pytest.raises(OnboardingNotApproved):
+        catalog.onboard(manifest_path, control_root=tmp_path / "runs" / "catalog")
+
+    # Observable state: the entry was never persisted (not merely "raised").
+    assert catalog.list_entries(EntryStatus.ACTIVE) == []
+    with pytest.raises(CatalogLookupError):
+        catalog.get("solver-a")
+
+
+def test_live_onboard_refuses_rejected_manifest(tmp_path: Path) -> None:
+    """An armed catalog refuses a manifest whose latest human decision is reject (G1)."""
+    catalog = _gated_catalog(tmp_path)
+    manifest_dict = finalize_manifest_hash(make_valid_manifest_dict("solver-a"))
+    manifest_hash = manifest_dict["manifest_hash"]
+    control_root = tmp_path / "runs" / "catalog"
+
+    # A human explicitly REJECTED this exact manifest content.
+    record_onboarding_decision(
+        reject_onboarding(manifest_hash, "solver-a", "reviewer-9", "unvetted upstream"),
+        control_root=control_root,
+    )
+    manifest_path = write_manifest_tree(
+        tmp_path / "source_manifests" / "solver-a", make_valid_manifest_dict("solver-a")
+    )
+
+    with pytest.raises(OnboardingNotApproved):
+        catalog.onboard(manifest_path, control_root=control_root)
+    assert catalog.list_entries(EntryStatus.ACTIVE) == []
+
+
+def test_live_onboard_proceeds_after_approval(tmp_path: Path) -> None:
+    """An armed catalog activates the entry once a human approved this manifest (G1)."""
+    catalog = _gated_catalog(tmp_path)
+    manifest_dict = finalize_manifest_hash(make_valid_manifest_dict("solver-a"))
+    manifest_hash = manifest_dict["manifest_hash"]
+    control_root = tmp_path / "runs" / "catalog"
+
+    record_onboarding_decision(
+        approve_onboarding(manifest_hash, "solver-a", "approver-3", "vetted"),
+        control_root=control_root,
+    )
+    manifest_path = write_manifest_tree(
+        tmp_path / "source_manifests" / "solver-a", make_valid_manifest_dict("solver-a")
+    )
+
+    entry = catalog.onboard(manifest_path, control_root=control_root)
+
+    assert entry.status == EntryStatus.ACTIVE
+    assert catalog.get("solver-a").simulator_id == "solver-a"
 
 
 # --------------------------------------------------------------------------- GA.1

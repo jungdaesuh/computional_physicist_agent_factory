@@ -55,6 +55,29 @@ def test_domain_scope_update_adds_and_removes_domains_and_simulators() -> None:
     assert updated.provenance_hash != scope.provenance_hash
 
 
+def test_update_domain_scope_simulator_only_shift_is_valid_and_chained() -> None:
+    """A simulator-ONLY mutation (no domain change) is the building block of a C5
+    Allowed-simulator-shift decision (SPEC §2's second scope axis): it mutates
+    allowed_simulator_ids, chains lineage, and verifies — leaving allowed_domains untouched.
+    """
+    scope = parse_domain_scope_config(
+        {
+            "created_at": "2026-05-23T12:00:00Z",
+            "allowed_domains": ["stellarator-mhd"],
+            "allowed_simulator_ids": ["vmec"],
+            "expansion_criteria": [],
+        }
+    )
+    updated = update_domain_scope(
+        scope, {"add_simulator_ids": ["su2"], "remove_simulator_ids": ["vmec"]}
+    )
+
+    assert updated.allowed_simulator_ids == ("su2",)  # admitted su2, retired vmec
+    assert updated.allowed_domains == ("stellarator-mhd",)  # domain axis untouched
+    assert updated.parent_hashes == (scope.provenance_hash,)  # lineage chained (GE.4)
+    updated.verify_self()  # the content hash is valid with the new simulator set + parent
+
+
 def test_update_domain_scope_chains_provenance_lineage() -> None:
     """Each mutation records the prior scope's hash as its parent (GE.4 lineage chain)."""
     scope = parse_domain_scope_config(

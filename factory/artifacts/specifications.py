@@ -123,11 +123,28 @@ class FalsifiableClaim(BaseModel):
 class GapCandidate(_ArtifactBase):
     """A literature-derived research direction candidate."""
 
+    # Additive-since-v1 fields, dropped from the content hash while at their default
+    # (see core._strip_additive_defaults), so a GapCandidate built WITHOUT them hashes
+    # EXACTLY as before they existed — every legacy fixture/golden-hash stays stable.
+    _ADDITIVE_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"source_domain", "target_domain"}
+    )
+
     gap_type: GapType
     rationale: str
     source_papers: tuple[str, ...]  # OpenAlex Work IDs
     confidence: float = Field(ge=0.0, le=1.0)
     seed_query: str
+
+    # Cross-domain provenance (SPEC §11 Phase C "methodology transferred from MD into
+    # plasma"). For a methodology_transfer gap, ``source_domain`` is the physical domain
+    # the method ORIGINATES in and ``target_domain`` the domain it would transfer INTO.
+    # The literature layer cannot name these (OpenAlex citation clusters carry no
+    # physical-domain label), so they stay None at mining time and are resolved at the
+    # G1 spec-minting seam (state_machine.gates) against the catalog manifest, which is
+    # the SSOT for a simulator's domain. None on a same-domain gap.
+    source_domain: str | None = None
+    target_domain: str | None = None
 
 
 class HypothesisSpec(_ArtifactBase):
@@ -137,7 +154,7 @@ class HypothesisSpec(_ArtifactBase):
     # so adding them is backward-compatible (see core._strip_additive_defaults): a
     # HypothesisSpec built without them hashes EXACTLY as before they existed.
     _ADDITIVE_FIELDS: ClassVar[frozenset[str]] = frozenset(
-        {"falsifiable_claim", "control_parameters"}
+        {"falsifiable_claim", "control_parameters", "source_domain", "target_domain"}
     )
 
     hypothesis_id: HypothesisId
@@ -162,6 +179,21 @@ class HypothesisSpec(_ArtifactBase):
     # parameterized hypothesis yields a real experiment. Empty ⇒ the design falls back to
     # the canonical control-problem registry.
     control_parameters: dict[str, str | int | float | bool] = Field(default_factory=dict)
+
+    # Cross-domain provenance (SPEC §11 Phase C). ``target_domain`` is the domain the
+    # hypothesis is posed IN (it mirrors the single ``domain`` G1 resolves from the
+    # catalog); ``source_domain`` is the FOREIGN domain a transferred methodology came
+    # from, threaded through from the parent GapCandidate. When ``source_domain`` is set
+    # AND differs from ``target_domain``, the hypothesis is cross-domain and G1.5 requires
+    # BOTH domains to be in the cycle's DomainScope before it may PASS (see gates._run_g1_5).
+    # Both None ⇒ a same-domain hypothesis, scoped on the single domain alone.
+    #
+    # SCOPE BOUNDARY (SPEC §13 OPEN-RESEARCH): these fields and the G1.5 enforcement are
+    # the cross-domain hypothesis-PROPOSAL + scope-gating surface ONLY. The cross-domain
+    # CODE-GEN generalization (actually transferring a method's IMPLEMENTATION across
+    # simulator families) is open research and is deliberately NOT modeled here.
+    source_domain: str | None = None
+    target_domain: str | None = None
 
 
 class ExperimentSpec(_ArtifactBase):
