@@ -72,6 +72,7 @@ from factory.budget import (
     BudgetTracker,
     ReservationExpired,
 )
+from factory.catalog.api import DomainName, ObservableName
 from factory.council import CouncilError
 from factory.fidelity.errors import FidelityError, LadderEmpty, TierOutOfOrder
 from factory.genver import GenVerError
@@ -245,16 +246,21 @@ class CycleStrategyFeedback(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class _DedupDecision:
-    """Outcome of the G0 dedup pre-check (spec §5.6), computed from the real Ledger.
+    """Outcome of the G0 dedup pre-check (spec §5.6 + SPEC §3.3 retire enforcement).
 
-    Exposes the two predicates the spec's run loop reads. ``prior_entry_exists`` is
-    true when at least one prior EvidenceLedgerEntry shares the gap's hypothesis
-    fingerprint; ``any_currently_satisfied`` is true when at least one relitigation
-    trigger on those priors evaluated to satisfied.
+    Exposes the predicates the run loop reads. ``prior_entry_exists`` is true when at
+    least one prior EvidenceLedgerEntry shares the gap's hypothesis fingerprint;
+    ``any_currently_satisfied`` is true when at least one relitigation trigger on those
+    priors evaluated to satisfied. ``is_retired_cluster`` is true when the gap's
+    fingerprint is in the C5 retired-cluster suppression set (``Ledger.retired_cluster_ids``)
+    — the SAME ``hypothesis_id`` axis the fingerprint keys on. The run loop gates retirement
+    suppression behind ``any_currently_satisfied`` so a satisfied ``relitigate_if`` trigger
+    REVIVES a retired cluster (never a silent permanent kill).
     """
 
     prior_entry_exists: bool
     any_currently_satisfied: bool
+    is_retired_cluster: bool
 
 
 # --------------------------------------------------------------------------
@@ -536,13 +542,27 @@ class StateMachine:
                 terminal = TerminalState.INTRACTABLE
                 break
 
-            # G0 dedup integration: consult the Ledger BEFORE running the gate body.
+            # G0 dedup + C5 retire-suppression: consult the Ledger BEFORE the gate body.
             if current is Gate.G0_DOMAIN:
                 decision = self._consult_dedup_triggers(gap)
                 if decision.any_currently_satisfied:
-                    # Re-litigation is allowed; run the gate body but mark the cycle
-                    # so the dedup-skip path is bypassed downstream.
+                    # Re-litigation is allowed (a relitigate_if trigger is satisfied); run
+                    # the gate body but mark the cycle so the dedup-skip path is bypassed
+                    # downstream. This trigger check is ALSO the revive path for a retired
+                    # cluster — a satisfied relitigate_if WINS over C5 retirement, so a
+                    # retired cluster is never permanently dead.
                     metadata["skip_dedup"] = True
+                elif decision.is_retired_cluster:
+                    # SPEC §3.3 ENFORCEMENT (T7): the C5 council retired this gap-cluster and
+                    # NO relitigation trigger is satisfied -> suppress it at G0 (zero gates),
+                    # making retirement consequential rather than a recorded-only label. Emit a
+                    # LOUD, auditable suppression event so over-firing is observable (never a
+                    # silent kill). Routes to the dedup-skip terminal (same "identical prior,
+                    # no re-run, revives via relitigate_if" semantics) — the event, not the
+                    # terminal, marks it as a retirement.
+                    self._emit_retire_suppressed(gap)
+                    terminal = TerminalState.DEDUP_SKIP
+                    break
                 elif decision.prior_entry_exists:
                     # Identical prior with no satisfied trigger; no re-run.
                     terminal = TerminalState.DEDUP_SKIP
@@ -915,23 +935,56 @@ class StateMachine:
     # ------------- dedup pre-check (spec §5.6 / design RISK-1) -------------
 
     def _consult_dedup_triggers(self, gap: GapCandidate) -> _DedupDecision:
-        """Compute the spec §5.6 dedup predicates from the real Ledger API.
+        """Compute the spec §5.6 dedup + SPEC §3.3 retire predicates from the real Ledger API.
 
         ``prior_entry_exists`` <- Ledger.get_by_id(fingerprint) is non-empty.
         ``any_currently_satisfied`` <- any relitigation trigger on those prior
         entries evaluates to satisfied (Ledger.evaluate_triggers, keyed by the
-        priors' hashes). The fingerprint is gap_hypothesis_fingerprint(gap) — the
-        SSOT mapping G1 must reuse so a prior cycle is actually found.
+        priors' hashes). ``is_retired_cluster`` <- the fingerprint is in
+        Ledger.retired_cluster_ids (the C5 suppression set). The fingerprint is
+        gap_hypothesis_fingerprint(gap) — the SSOT G1 reuses to mint hypothesis_id, the SAME
+        axis the ledger entries AND the retired_clusters table are keyed on, so a retired
+        cluster is matched on a real identity, not a coincidence (no Pattern-64 wrong-axis).
+        The retired-set membership is consulted even with NO prior entry, because a cluster
+        the council retired must be suppressed on its NEXT re-entry regardless of whether a
+        prior terminal was already written.
         """
         hypothesis_id = gap_hypothesis_fingerprint(gap)
+        is_retired = hypothesis_id in self._ledger.retired_cluster_ids()
         priors = self._ledger.get_by_id(hypothesis_id)
         if not priors:
-            return _DedupDecision(prior_entry_exists=False, any_currently_satisfied=False)
+            return _DedupDecision(
+                prior_entry_exists=False,
+                any_currently_satisfied=False,
+                is_retired_cluster=is_retired,
+            )
         reports = self._ledger.evaluate_triggers(
             tuple(entry.provenance_hash for entry in priors)
         )
         any_satisfied = any(report.new_state for report in reports)
-        return _DedupDecision(prior_entry_exists=True, any_currently_satisfied=any_satisfied)
+        return _DedupDecision(
+            prior_entry_exists=True,
+            any_currently_satisfied=any_satisfied,
+            is_retired_cluster=is_retired,
+        )
+
+    def _emit_retire_suppressed(self, gap: GapCandidate) -> None:
+        """Emit the LOUD, auditable C5 retire-suppression event for a parked hypothesis.
+
+        SPEC §3.3 enforcement (T7): when a re-entering gap's fingerprint is in the C5
+        retired-cluster set and no relitigation trigger revived it, the cycle is parked at G0.
+        This event records WHICH hypothesis (the fingerprint == ``entries.hypothesis_id`` axis)
+        was suppressed and WHY, so retirement enforcement is observable and any over-firing is
+        caught in the cycle telemetry — suppression is never silent.
+        """
+        self._emit_event(
+            "c5_retire_suppressed",
+            {
+                "cycle_id": str(self._cycle_id),
+                "hypothesis_id": str(gap_hypothesis_fingerprint(gap)),
+                "gap_hash": gap.provenance_hash,
+            },
+        )
 
     # ------------- persistence (spec §4.3) -------------
 
@@ -1338,6 +1391,30 @@ class C5CouncilRunner(Protocol):
     def __call__(self, context: C5Context) -> object: ...
 
 
+# ---- C5 cross-simulator coverage signal (SPEC §11 Phase B, T3) ----
+# Structural seam onto factory.catalog.Catalog's two read-only coverage accessors, so the
+# orchestrator layer reads the SPEC §11 Phase B cross-sim coverage WITHOUT importing the
+# validation package (avoiding the layering coupling) — exactly mirroring the StrategyTopK
+# seam onto the strategy archive. The operator injects the real Catalog; a test injects a
+# fake. Absent (None) -> the coverage signal is unmeasured this tick and the criterion
+# evaluates met=None (the same non-fatal degrade-to-available-signals discipline C5 uses
+# for an unavailable strategy archive, spec §6).
+class CrossSimCoverageReader(Protocol):
+    """The catalog read C5 uses to assemble the cross-simulator coverage floor.
+
+    ``cross_simulator_coverage`` maps each domain that has cross-validatable observables to
+    that sorted observable tuple (a domain with none is OMITTED — the catalog SSOT,
+    ``factory.catalog.api.Catalog.cross_simulator_coverage``). ``active_domains`` is the set
+    of non-empty domains the catalog hosts ACTIVE entries for. Both are pure registry reads;
+    matching them structurally keeps the orchestrator layer from importing the validation
+    package to obtain the same signal.
+    """
+
+    def cross_simulator_coverage(self) -> dict[DomainName, tuple[ObservableName, ...]]: ...
+
+    def active_domains(self) -> frozenset[DomainName]: ...
+
+
 class C5Scheduler:
     """Slow-cadence program-direction council, independent of the per-cycle loop.
 
@@ -1358,6 +1435,7 @@ class C5Scheduler:
         *,
         council_runner: C5CouncilRunner | None = None,
         strategy_archive: StrategyTopK | None = None,
+        catalog_coverage: CrossSimCoverageReader | None = None,
         archive_top_k: int = 5,
         strategy_summaries: tuple[StrategyArchiveSummary, ...] = (),
         clock: Callable[[], datetime] | None = None,
@@ -1388,6 +1466,14 @@ class C5Scheduler:
                 ``strategy_summaries``. Archive unavailability is non-fatal (spec §6).
             archive_top_k: K for ``strategy_archive.top_k`` (spec §3
                 ``archive_productivity_top_k`` default 5).
+            catalog_coverage: Optional injected catalog read seam (SPEC §11 Phase B, T3)
+                exposing ``cross_simulator_coverage()`` + ``active_domains()`` — the
+                ``factory.catalog.Catalog``. When supplied, ``tick`` assembles the
+                ``min_cross_sim_observables`` expansion signal (the per-active-domain
+                cross-validatable-observable floor). Absent -> that signal is unmeasured and
+                the criterion evaluates ``met=None`` (the same non-fatal degrade C5 uses for
+                an unavailable archive; never silently True/False). Read-only — a pure
+                registry projection, no scope mutation.
             strategy_summaries: Optional pre-parsed StrategyArchive summaries — the
                 fallback when no live ``strategy_archive`` is wired (kept for tests +
                 the operator's pre-archive path).
@@ -1426,6 +1512,7 @@ class C5Scheduler:
         self._domain_scope = domain_scope
         self._council_runner = council_runner
         self._strategy_archive = strategy_archive
+        self._catalog_coverage = catalog_coverage
         self._archive_top_k = archive_top_k
         self._strategy_summaries = strategy_summaries
         self._clock = clock if clock is not None else _utc_now
@@ -1487,6 +1574,7 @@ class C5Scheduler:
         signals = ExpansionSignals(
             saturated_cluster_count=len(saturated_clusters),
             feasible_finding_count=self._feasible_finding_count(),
+            cross_sim_observable_floor=self._cross_sim_observable_floor(),
         )
         criteria_evaluations = evaluate_expansion_criteria(
             parse_expansion_criteria(self._domain_scope.expansion_criteria), signals
@@ -1527,6 +1615,44 @@ class C5Scheduler:
         (the spot-check, not this signal, is the integrity boundary).
         """
         return self._ledger.count_active_by_result(EvidenceResult.PASSED)
+
+    # ---- C5 cross-simulator coverage signal (SPEC §11 Phase B, T3) ----
+    def _cross_sim_observable_floor(self) -> int | None:
+        """Per-active-domain cross-validatable-observable floor — the SPEC §11 Phase B signal.
+
+        Assembled from the injected catalog seam (``cross_simulator_coverage()`` +
+        ``active_domains()``, the catalog SSOT — NOT the validation package, to keep the
+        orchestrator layer uncoupled). The floor is the MINIMUM, over the operationally
+        active domains, of the count of cross-validatable observables that domain has;
+        ``min_cross_sim_observables:>=1`` is therefore met iff EVERY active domain has
+        cross-sim enabled for ≥1 observable — the exact SPEC §11 Phase B acceptance predicate
+        ("cross-sim enabled for ≥1 observable in each active domain"). The min (not the
+        total) is the scalar because that predicate is universally quantified over domains;
+        a total would let one rich domain mask an uncovered one.
+
+        "Operationally active" reconciles the live scope with the registry: the domains in
+        BOTH ``DomainScope.allowed_domains`` (operator scope) AND ``Catalog.active_domains()``
+        (domains the catalog actually hosts active entries for). A scope domain absent from
+        the catalog is an onboarding gap measured elsewhere (T1), not a cross-sim floor of 0
+        here. A domain present but missing from ``cross_simulator_coverage()`` contributes 0
+        (a single simulator, no cross-validatable sibling) and pulls the floor down — the
+        intended SPEC §11 fail signal.
+
+        Returns ``None`` (unmeasured this tick) when NO catalog seam is wired, or when there
+        is no operationally-active domain (an empty min is undefined; SPEC §11's "each active
+        domain" is vacuous, so the criterion is left unevaluated rather than reported as 0).
+        A None floor makes the ``min_cross_sim_observables`` criterion evaluate ``met=None``
+        — never a silent pass/fail.
+        """
+        if self._catalog_coverage is None:
+            return None
+        active_domains = self._catalog_coverage.active_domains() & frozenset(
+            self._domain_scope.allowed_domains
+        )
+        if not active_domains:
+            return None
+        coverage = self._catalog_coverage.cross_simulator_coverage()
+        return min(len(coverage.get(domain, ())) for domain in active_domains)
 
     def _spot_check_integrity(
         self,
@@ -1613,12 +1739,15 @@ class C5Scheduler:
         ``approve`` / ``qualified`` fold BOTH scope axes through ONE
         ``domain.update_domain_scope`` mutation — add/remove ``allowed_domains`` (GC.5/GE.5)
         AND add/remove ``allowed_simulator_ids`` (SPEC §2) — persist the mutated scope when a
-        ``scope_path`` is wired (GE.4), and apply any ``Set-hypothesis-budget`` directive via
-        an injected ``BudgetTracker`` (SPEC §11). ``qualified`` additionally stamps the
-        ``qualified_track`` marker onto the mutated scope's ``expansion_criteria`` (a note, no
-        schema change — spec §5.5). ``no_consensus`` emits ``c5_no_consensus`` and changes
-        nothing; ``reject`` records only. The Council's decision is applied verbatim — never
-        overridden (SPEC.md §1.1).
+        ``scope_path`` is wired (GE.4), apply any ``Set-hypothesis-budget`` directive via an
+        injected ``BudgetTracker`` (SPEC §11), and PERSIST every ``Retire-cluster`` retirement
+        into the ledger's ``retired_clusters`` suppression set so it is ENFORCED at G0 (SPEC
+        §3.3, T7 — a re-entering hypothesis whose fingerprint matches is parked unless a
+        ``relitigate_if`` trigger revives it), not merely recorded on the decision record.
+        ``qualified`` additionally stamps the ``qualified_track`` marker onto the mutated
+        scope's ``expansion_criteria`` (a note, no schema change — spec §5.5).
+        ``no_consensus`` emits ``c5_no_consensus`` and changes nothing; ``reject`` records
+        only. The Council's decision is applied verbatim — never overridden (SPEC.md §1.1).
 
         Returns the persisted :class:`C5DecisionRecord` — the measurable, content-addressed
         account of what was shown (the saturated-cluster retire signal, the criteria
@@ -1663,10 +1792,34 @@ class C5Scheduler:
             budget_records=budget_records,
         )
         self._persist_decision_record(record)
+        self._persist_retired_clusters(record)
         self._emit_decision_telemetry(record)
         if decision == "no_consensus":
             self._emit_no_consensus(str(getattr(verdict, "session_id", "")))
         return record
+
+    def _persist_retired_clusters(self, record: C5DecisionRecord) -> None:
+        """Make this decision's retirements CONSEQUENTIAL: persist them to the suppression set.
+
+        SPEC §3.3 enforcement (T7): the saturated-cluster rows this decision tagged
+        ``retired=True`` (the SSOT computed in ``_build_decision_record`` from the applied
+        ``Retire-cluster:`` directives) are written into the ledger's durable
+        ``retired_clusters`` table via its typed API — the SAME ``hypothesis_id`` axis the G0
+        dedup pre-check keys on (``gap_hypothesis_fingerprint`` == ``entries.hypothesis_id``),
+        so a re-entering hypothesis whose fingerprint matches is PARKED at G0 (unless a
+        relitigation trigger revives it). Recording the retired ids here — not only on the
+        content-addressed decision record — is what turns retirement from an audit label into
+        an enforced suppression. Empty on a decision that retired nothing (the typed method
+        no-ops).
+        """
+        retired_ids = tuple(
+            cluster.hypothesis_id for cluster in record.saturated_clusters if cluster.retired
+        )
+        self._ledger.record_retired_clusters(
+            retired_ids,
+            decision_record_hash=record.provenance_hash,
+            retired_at=record.created_at,
+        )
 
     def _apply_budget_directives(
         self, directives: tuple[BudgetDirective, ...], decision: str
@@ -2168,6 +2321,7 @@ __all__ = [
     "C5CouncilRunner",
     "C5DecisionRecord",
     "C5Scheduler",
+    "CrossSimCoverageReader",
     "Gate",
     "GateConfig",
     "GateContext",

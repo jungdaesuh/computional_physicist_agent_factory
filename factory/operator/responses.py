@@ -136,9 +136,21 @@ class LedgerDetailResponse(BaseResponse):
 
 
 class ReportDetailResponse(BaseResponse):
-    """Response payload for GET /api/reports/{report_id}."""
+    """Response payload for GET /api/reports/{report_id}.
+
+    ``approved_by`` / ``approved_at`` are an ADDITIVE projection of the G6 human
+    decision, NOT fields read off the report artifact. The content-addressed
+    ``RunReport`` is immutable and always carries ``g6_approved=False`` (the writer
+    never self-grants approval); the live G6 decision is an append-only
+    ``FactoryControlEvent`` the operator writes out-of-band. This projection joins the
+    latest ``approve`` event for the report's owning cycle so the operator-facing view
+    reflects approval, while the stored report stays untouched. Both are None until an
+    ``approve`` is recorded (and re-None if the latest decision is a later ``reject``).
+    """
 
     report: RunReport
+    approved_by: str | None
+    approved_at: datetime | None
 
 
 class G6QueueResponse(BaseResponse):

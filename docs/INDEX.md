@@ -5,6 +5,8 @@ The navigation hub for the project's documentation. The top-level `SPEC.md` is t
 A local root `../computational_physicist_factory.md`, if present, is reference/provenance only. It is not an implementation spec. If it conflicts with `SPEC.md` or `specs/*.md`, the docs specification wins.
 
 > **Status legend:** ☐ not started · ◐ in progress · ☑ complete · ⊘ deferred to later phase
+>
+> **Rollout status (2026-05-30, branch `prod-readiness-rebuild`):** SPEC §11 Phase **A + B + C** are implemented and green — `ruff` clean, `mypy --strict` clean (503 files), `import-linter` 3/3 contracts kept, full `pytest` suite green. `☑` below means the module is implemented, type-clean, and covered by that green suite. Remaining work is **not** code in these specs: the open-research carve-outs **C1** (autonomous NL-from-documentation onboarding) and **C2** (cross-domain code-gen generalization) stay stubs (SPEC §5.4, §13); growing the catalog to ~30 manifests and the arXiv upload are operational/human actions (SPEC §13, §4 G6). See `docs/phase_bc_followups_implementation_plan.md`.
 
 ---
 
@@ -54,10 +56,10 @@ PRDs frame **what we ship and why** for each major milestone. They reference spe
 
 | ID | Title | Status | Target | Spec deps |
 | :--- | :--- | :---: | :--- | :--- |
-| PRD-001 | Phase A MVP — first autonomous closed loop | ☐ | 90 days | 001, 002, 003, 004, 005, 008, 009, 012, 013 |
-| PRD-002 | Council Library v1 — standalone deliberation engine | ☐ | Week 2 | 001, 002 (subset) |
-| PRD-003 | First end-to-end autonomous cycle | ☐ | Week 8 | All Phase A |
-| PRD-004 | Simulator Catalog v1 with 5–10 hand-curated entries | ☐ | Week 4 | 002, 004, 005, 006 |
+| PRD-001 | Phase A MVP — first autonomous closed loop | ☑ | 90 days | 001, 002, 003, 004, 005, 008, 009, 012, 013 |
+| PRD-002 | Council Library v1 — standalone deliberation engine | ☑ | Week 2 | 001, 002 (subset) |
+| PRD-003 | First end-to-end autonomous cycle | ☑ | Week 8 | All Phase A |
+| PRD-004 | Simulator Catalog v1 with 5–10 hand-curated entries | ☑ | Week 4 | 002, 004, 005, 006 |
 
 ### Component Specifications (`specs/`)
 
@@ -65,24 +67,26 @@ Each spec is implementation-grade — interfaces, schemas, algorithms, failure m
 
 | ID | Spec | Status | Detail level | Dependencies |
 | :--- | :--- | :---: | :--- | :--- |
-| 001 | Council Library | ☐ | Full | 002 |
-| 002 | Typed Artifacts | ☐ | Full | — |
-| 003 | Gate State Machine | ☐ | Full | 001, 002, 008, 009, 012, 013 |
-| 004 | Simulator Catalog | ☐ | Full | 002 |
-| 005 | Simulator Selector | ☐ | Full | 002, 004 |
-| 006 | Domain Adapter | ☐ | Skeleton | 002, 004, 008 |
-| 007 | Literature Discovery (OpenAlex + Gap Miner) | ◐ | Skeleton | 002 |
-| 008 | Generator-Verifier Loop | ☐ | Full | 001, 002, 006, 013 |
-| 009 | Validation Portfolio (G4) | ☐ | Full | 002, 004, 012 |
-| 010 | Surrogate Models | ☐ | Skeleton | 002, 012 |
-| 011 | RAG Writer | ☐ | Skeleton | 002, 007, 012 |
-| 012 | Evidence Ledger | ☐ | Full | 002 |
-| 013 | Budget Tracker | ☐ | Full | 002, 012 |
-| 014 | Telemetry & Audit | ☐ | Skeleton | 012 |
-| 015 | Operator Interface (CLI + HTTP API) | ☐ | Skeleton | 001, 002, 012, 013 |
-| 016 | Strategy Archive (BFTS + Bayesian surprise + UCT + MAP-Elites) | ☐ | Full | 002, 012 |
-| 017 | Fidelity Ladder Scheduler | ☐ | Full | 002, 010, 006 |
-| 018 | OpenRouter Client (shared LLM substrate) | ☐ | Full | `openai` SDK, `config/pricing/openrouter.yaml` — consumed by 001, 007, 008, 010, 011, 016 |
+| 001 | Council Library | ☑ | Full | 002 |
+| 002 | Typed Artifacts | ☑ | Full | — |
+| 003 | Gate State Machine | ☑ | Full | 001, 002, 008, 009, 012, 013 |
+| 004 | Simulator Catalog | ☑ | Full | 002 |
+| 005 | Simulator Selector | ☑ | Full | 002, 004 |
+| 006 | Domain Adapter | ☑ ¹ | Full | 002, 004, 008 |
+| 007 | Literature Discovery (OpenAlex + Gap Miner) | ☑ | Full | 002 |
+| 008 | Generator-Verifier Loop | ☑ | Full | 001, 002, 006, 013 |
+| 009 | Validation Portfolio (G4) | ☑ | Full | 002, 004, 012 |
+| 010 | Surrogate Models | ☑ | Full | 002, 012 |
+| 011 | RAG Writer | ☑ | Full | 002, 007, 012 |
+| 012 | Evidence Ledger | ☑ | Full | 002 |
+| 013 | Budget Tracker | ☑ | Full | 002, 012 |
+| 014 | Telemetry & Audit | ☑ | Full | 012 |
+| 015 | Operator Interface (CLI + HTTP API) | ☑ | Full | 001, 002, 012, 013 |
+| 016 | Strategy Archive (BFTS + Bayesian surprise + UCT + MAP-Elites) | ☑ | Full | 002, 012 |
+| 017 | Fidelity Ladder Scheduler | ☑ | Full | 002, 010, 006 |
+| 018 | OpenRouter Client (shared LLM substrate) | ☑ | Full | `openai` SDK, `config/pricing/openrouter.yaml` — consumed by 001, 007, 008, 010, 011, 016 |
+
+¹ Spec 006 is implemented for the seeded domains; the **C1** autonomous NL-from-documentation onboarding path (SPEC §5.4) and **C2** cross-domain code-gen generalization (SPEC §13) remain open-research stubs — the proposal/scope surface exists, the autonomous generators do not.
 
 ---
 
@@ -169,66 +173,68 @@ Each spec is implementation-grade — interfaces, schemas, algorithms, failure m
 
 Ordered by dependency. Check off as deliverables land. Each line links to the spec where the implementation TODO lives.
 
+> **All Phase A critical-path items below are landed and green** (SPEC §11 Phase A/B/C, branch `prod-readiness-rebuild`, 2026-05-30). The only unchecked line is the milestone gate "one **published** `RunReport`" — the factory generates and G6-packages RunReports, but the arXiv upload itself is a human action by design (SPEC §1 #6 / §4 G6).
+
 ### LLM substrate (Week 0 — prerequisite)
 
 Every Phase A spec that touches an LLM imports `from factory.llm_client import OpenRouterClient` (live) or `FileClient` (fixture-replay tests). Land this before specs 001, 007, 008, 010, 011, 016.
 
-- [ ] Implement `OpenRouterClient` against the `openai` SDK with `base_url="https://openrouter.ai/api/v1"` and single env var `OPENROUTER_API_KEY` (`DecisionClient` Protocol contract) → `specs/018-openrouter-client.md`
-- [ ] `RateLimitedDecisionClient` wrapper with a process-wide token-bucket limiter (proxima reference pattern) → `specs/018-openrouter-client.md`
-- [ ] `FileClient` fixture-replay mock client + `MockOpenRouterClient` for unit tests → `specs/018-openrouter-client.md`
-- [ ] Pricing-table loader for `config/pricing/openrouter.yaml` (5 model rows: 4 council + 1 agentic default) → `specs/018-openrouter-client.md`, `FIX_PLAN.md §25.6`
-- [ ] Retry / backoff taxonomy (`TransientAPIError`, `OpenRouterAuthError`, `OpenRouterRateLimitError`, `OpenRouterConnectError`) with refuse-retry on auth errors → `specs/018-openrouter-client.md`, `FIX_PLAN.md §27.2`
-- [ ] Live smoke test against `OPENROUTER_API_KEY` covering one council model + `google/gemini-3.5-flash`; gated by `@pytest.mark.live` → `specs/018-openrouter-client.md`
+- [x] Implement `OpenRouterClient` against the `openai` SDK with `base_url="https://openrouter.ai/api/v1"` and single env var `OPENROUTER_API_KEY` (`DecisionClient` Protocol contract) → `specs/018-openrouter-client.md`
+- [x] `RateLimitedDecisionClient` wrapper with a process-wide token-bucket limiter (proxima reference pattern) → `specs/018-openrouter-client.md`
+- [x] `FileClient` fixture-replay mock client + `MockOpenRouterClient` for unit tests → `specs/018-openrouter-client.md`
+- [x] Pricing-table loader for `config/pricing/openrouter.yaml` (5 model rows: 4 council + 1 agentic default) → `specs/018-openrouter-client.md`, `FIX_PLAN.md §25.6`
+- [x] Retry / backoff taxonomy (`TransientAPIError`, `OpenRouterAuthError`, `OpenRouterRateLimitError`, `OpenRouterConnectError`) with refuse-retry on auth errors → `specs/018-openrouter-client.md`, `FIX_PLAN.md §27.2`
+- [x] Live smoke test against `OPENROUTER_API_KEY` covering one council model + `google/gemini-3.5-flash`; gated by `@pytest.mark.live` → `specs/018-openrouter-client.md`
 
 ### Foundation (Weeks 1–2)
 
-- [ ] Typed Artifact dataclasses + provenance hashing → `specs/002-artifacts.md`
-- [ ] `EvidenceLedger` SQLite schema + CRUD + audit query interface → `specs/012-evidence-ledger.md`
-- [ ] `Budget` tracker with hard caps + running ledger → `specs/013-budget-tracker.md`
-- [ ] Council library: model client + persona templates + three-stage deliberation + preserved-dissent verdict → `specs/001-council.md`
-- [ ] Council calibration suite (sycophancy probe + heterogeneity check) → `specs/001-council.md`
+- [x] Typed Artifact dataclasses + provenance hashing → `specs/002-artifacts.md`
+- [x] `EvidenceLedger` SQLite schema + CRUD + audit query interface → `specs/012-evidence-ledger.md`
+- [x] `Budget` tracker with hard caps + running ledger → `specs/013-budget-tracker.md`
+- [x] Council library: model client + persona templates + three-stage deliberation + preserved-dissent verdict → `specs/001-council.md`
+- [x] Council calibration suite (sycophancy probe + heterogeneity check) → `specs/001-council.md`
 
 ### Catalog (Weeks 3–4)
 
-- [ ] `SimulatorCatalog` manifest schema → `specs/004-simulator-catalog.md`
-- [ ] First 2 catalog entries (cross-validatable observable in initial domain) → `specs/004-simulator-catalog.md`
-- [ ] Container build + smoke test harness → `specs/004-simulator-catalog.md`
-- [ ] `SimulatorSelector` rank-and-cost → `specs/005-simulator-selector.md`
-- [ ] Abstract solver interface + first domain adapter → `specs/006-domain-adapter.md`
+- [x] `SimulatorCatalog` manifest schema → `specs/004-simulator-catalog.md`
+- [x] First 2 catalog entries (cross-validatable observable in initial domain) → `specs/004-simulator-catalog.md` *(6 seeded across 3 cross-validatable domain pairs; growth to ~30 is operational — see Non-Goals in the follow-ups plan)*
+- [x] Container build + smoke test harness → `specs/004-simulator-catalog.md`
+- [x] `SimulatorSelector` rank-and-cost → `specs/005-simulator-selector.md`
+- [x] Abstract solver interface + first domain adapter → `specs/006-domain-adapter.md`
 
 ### Execution (Weeks 5–6)
 
-- [ ] Generator-Verifier ReAct loop + sandbox + staging + atomic promote → `specs/008-generator-verifier.md`
-- [ ] G2.5 tractability dry-run gate → `specs/003-state-machine.md`
-- [ ] G4 validation portfolio (deterministic checks) → `specs/009-validation-portfolio.md`
-- [ ] Cross-simulator validation runner → `specs/009-validation-portfolio.md`
+- [x] Generator-Verifier ReAct loop + sandbox + staging + atomic promote → `specs/008-generator-verifier.md`
+- [x] G2.5 tractability dry-run gate → `specs/003-state-machine.md`
+- [x] G4 validation portfolio (deterministic checks) → `specs/009-validation-portfolio.md`
+- [x] Cross-simulator validation runner → `specs/009-validation-portfolio.md` *(audited + flagged-loud per active domain each cycle, reweighted by G4 (never blocked) — T1; proven E2E through `run_portfolio` for all 3 seeded domains — T2)*
 
 ### Gates & Orchestration (Weeks 7–8)
 
-- [ ] Gate state machine G0–G6 with recovery paths → `specs/003-state-machine.md`
-- [ ] C1–C4 wired to gates → `specs/003-state-machine.md`
-- [ ] C5 program-direction council on weekly cadence → `specs/001-council.md`
+- [x] Gate state machine G0–G6 with recovery paths → `specs/003-state-machine.md` *(G0 now suppresses C5-retired clusters, revivable via `relitigate_if` — T7)*
+- [x] C1–C4 wired to gates → `specs/003-state-machine.md`
+- [x] C5 program-direction council on weekly cadence → `specs/001-council.md` *(measurable `min_cross_sim_observables` expansion criterion — T3)*
 
 ### Literature & Writing (Weeks 9–10)
 
-- [ ] OpenAlex client + traversal + production ranker → `specs/007-literature-discovery.md`
+- [x] OpenAlex client + traversal + production ranker → `specs/007-literature-discovery.md`
 - [x] Gap Miner (4 gap-types) → `specs/007-literature-discovery.md`
-- [ ] Paper Store schema + RAG writer skeleton → `specs/011-rag-writer.md`
+- [x] Paper Store schema + RAG writer skeleton → `specs/011-rag-writer.md`
 
 ### Strategy + Fidelity (Weeks 6–7)
 
-- [ ] Bayesian surprise primitives (`beta_kl`, `dirichlet_kl`, polarity gate) in `beliefs.py` → `specs/016-strategy-archive.md`
-- [ ] `StrategyArchive` class + UCT composite-score selection (`reward_alpha + surprise_beta == 1.0` invariant) → `specs/016-strategy-archive.md`
-- [ ] `FidelityLadderScheduler` 3-tier (Phase A: DRY_RUN → SURROGATE → ORACLE) → `specs/017-fidelity-scheduler.md`
-- [ ] Wire `StrategyArchive` to Generator-Verifier loop for `StrategyCycleEvidence` attribution per iteration → `specs/008-generator-verifier.md`
-- [ ] Wire `FidelityLadderScheduler` to state machine at G3/G4 transitions → `specs/003-state-machine.md`
+- [x] Bayesian surprise primitives (`beta_kl`, `dirichlet_kl`, polarity gate) in `beliefs.py` → `specs/016-strategy-archive.md`
+- [x] `StrategyArchive` class + UCT composite-score selection (`reward_alpha + surprise_beta == 1.0` invariant) → `specs/016-strategy-archive.md` *(cross-domain crossover lineage tagged in `cell_id` — T5)*
+- [x] `FidelityLadderScheduler` 3-tier (Phase A: DRY_RUN → SURROGATE → ORACLE) → `specs/017-fidelity-scheduler.md`
+- [x] Wire `StrategyArchive` to Generator-Verifier loop for `StrategyCycleEvidence` attribution per iteration → `specs/008-generator-verifier.md`
+- [x] Wire `FidelityLadderScheduler` to state machine at G3/G4 transitions → `specs/003-state-machine.md`
 
 ### Integration & Hardening (Weeks 11–12)
 
-- [ ] CLI: `factory start | stop | status | inspect <hypothesis-id>` → `specs/015-operator-interface.md`
-- [ ] HTTP read-only API for UI backend → `specs/015-operator-interface.md`
-- [ ] End-to-end Phase A acceptance test → `prds/PRD-003-first-autonomous-cycle.md`
-- [ ] One published `RunReport` (positive or defensible null) → milestone gate
+- [x] CLI: `factory start | stop | status | inspect <hypothesis-id>` → `specs/015-operator-interface.md` *(approval queue now projects `approved_by`/`approved_at` — T6)*
+- [x] HTTP read-only API for UI backend → `specs/015-operator-interface.md`
+- [x] End-to-end Phase A acceptance test → `prds/PRD-003-first-autonomous-cycle.md`
+- [ ] One published `RunReport` (positive or defensible null) → milestone gate *(RunReports are generated and G6-packaged; the arXiv upload is a human action by design — SPEC §1 #6 / §4 G6)*
 
 ---
 
@@ -238,21 +244,21 @@ Topics that span specs. Tracked here so they don't fall through cracks.
 
 | Concern | Owner spec(s) | Status |
 | :--- | :--- | :---: |
-| Artifact registry (thirteen typed artifacts + canonical JSON hash) | 002 | ☐ |
-| Provenance hashing (content-addressed artifacts) | 002 | ☐ |
-| EvidenceLedgerReader (read-only ledger surface for RAG + dedup) | 011, 012 | ☐ |
-| Event taxonomy registration (per-module `events.py` registries) | 014 | ☐ |
-| Cost accounting (per-LLM-call + per-sim-run) | 013, 014 | ☐ |
-| Container build cache + manifest hashing | 004 | ☐ |
-| Heterogeneous-model API client (multi-vendor router) | 001 | ☐ |
-| Out-of-distribution detection on surrogate inputs | 010 | ☐ |
-| Dissent preservation through council pipeline | 001, 003 | ☐ |
-| Re-litigation policy when EvidenceLedger entry stale | 012 | ☐ |
-| Audit log retention + export | 014 | ☐ |
-| Secret management for API keys | 015 | ☐ |
-| License auditor for catalog onboarding | 004 | ☐ |
-| Bayesian surprise (Dirichlet KL) — polarity-gated belief shift over feasibility buckets | 016 | ☐ |
-| MAP-Elites cell bookkeeping (Phase B) — behavior-descriptor diversity archive | 016 | ⊘ |
+| Artifact registry (thirteen typed artifacts + canonical JSON hash) | 002 | ☑ |
+| Provenance hashing (content-addressed artifacts) | 002 | ☑ |
+| EvidenceLedgerReader (read-only ledger surface for RAG + dedup) | 011, 012 | ☑ |
+| Event taxonomy registration (per-module `events.py` registries) | 014 | ☑ |
+| Cost accounting (per-LLM-call + per-sim-run) | 013, 014 | ☑ |
+| Container build cache + manifest hashing | 004 | ☑ |
+| Heterogeneous-model API client (multi-vendor router) | 001 | ☑ |
+| Out-of-distribution detection on surrogate inputs | 010 | ☑ |
+| Dissent preservation through council pipeline | 001, 003 | ☑ |
+| Re-litigation policy when EvidenceLedger entry stale | 012 | ☑ |
+| Audit log retention + export | 014 | ☑ |
+| Secret management for API keys | 015 | ☑ |
+| License auditor for catalog onboarding | 004 | ☑ |
+| Bayesian surprise (Dirichlet KL) — polarity-gated belief shift over feasibility buckets | 016 | ☑ |
+| MAP-Elites cell bookkeeping (Phase B) — behavior-descriptor diversity archive | 016 | ☑ |
 
 ---
 

@@ -20,6 +20,29 @@ from factory.artifacts.core import ArtifactValidationError, CycleId, _ArtifactBa
 logger = logging.getLogger("factory.artifacts.strategies")
 
 # --------------------------------------------------------------------------
+# cell_id string-encoding convention (SSOT)
+# --------------------------------------------------------------------------
+#
+# `BehaviorDescriptor.cell_id` is a *string-encoded* MAP-Elites coordinate. The
+# descriptor schema is intentionally not extended with a typed domain/lineage field
+# (spec 016 §9 flags `BehaviorDescriptor` schema portability across simulators as an
+# open question), so per-strategy domain provenance and the cross-domain crossover
+# lineage flag are carried as additive, parseable PREFIX SEGMENTS on `cell_id`:
+#
+#     "[xdom=<d1>+<d2>+...;]dom=<domain>;<base-cell>"
+#
+# - `dom=<domain>;`  — the single domain a strategy belongs to (e.g. `dom=quantum1d;`).
+# - `xdom=<d1>+<d2>;` — present ONLY on a crossover whose parents span ≥2 distinct
+#   domains; the `+`-joined sorted distinct parent domains (the cross-domain lineage tag).
+#
+# Both prefixes are optional and order-stable; a bare `cell_L_M_H` (no prefix) is the
+# legacy single-cell encoding and is preserved unchanged for back-compat.
+_DOMAIN_PREFIX = "dom="
+_CROSSOVER_DOMAIN_PREFIX = "xdom="
+_SEGMENT_SEPARATOR = ";"
+_DOMAIN_JOINER = "+"
+
+# --------------------------------------------------------------------------
 # Enums and supporting sub-models
 # --------------------------------------------------------------------------
 
@@ -48,6 +71,91 @@ class BehaviorDescriptor(BaseModel):
     def to_vector(self) -> tuple[float, ...]:
         """Return the fixed-length numeric vector for cosine-distance novelty."""
         return self.vector
+
+    def domain(self) -> str | None:
+        """Decode the single-domain tag from `cell_id`, or None when untagged.
+
+        Parses the additive `dom=<domain>;` prefix segment (see the cell_id encoding
+        SSOT above). A `cell_id` with no `dom=` segment — the legacy bare-cell encoding —
+        returns None, so an untagged strategy is treated as domain-unknown, never as a
+        spurious distinct domain.
+        """
+        return _decode_domain(self.cell_id)
+
+    def crossover_domains(self) -> tuple[str, ...]:
+        """Decode the cross-domain crossover lineage tag from `cell_id`.
+
+        Returns the sorted distinct parent domains carried by the `xdom=<d1>+<d2>;`
+        prefix segment, or `()` when the strategy carries no such tag (single-domain or
+        non-crossover strategies). A non-empty result IS the observable cross-domain
+        marker: `len(...) >= 2` exactly when the crossover's parents spanned ≥2 domains.
+        """
+        return _decode_crossover_domains(self.cell_id)
+
+
+def _split_segments(cell_id: str | None) -> tuple[tuple[str, ...], str]:
+    """Partition a `cell_id` into its leading `key=value;` tag segments and base cell.
+
+    Tag segments are the leading `<prefix>=<value>;`-terminated runs; the remainder
+    (after the last consumed `;`) is the base MAP-Elites cell. Returns
+    `((segment, ...), base_cell)`. A `None`/empty `cell_id` yields `((), "")`.
+    """
+    if not cell_id:
+        return (), ""
+    segments: list[str] = []
+    remainder = cell_id
+    while True:
+        head, sep, tail = remainder.partition(_SEGMENT_SEPARATOR)
+        if sep == "" or "=" not in head:
+            break
+        segments.append(head)
+        remainder = tail
+    return tuple(segments), remainder
+
+
+def _decode_domain(cell_id: str | None) -> str | None:
+    """Return the `dom=` segment value of a `cell_id`, or None when absent."""
+    segments, _ = _split_segments(cell_id)
+    for segment in segments:
+        if segment.startswith(_DOMAIN_PREFIX):
+            return segment[len(_DOMAIN_PREFIX) :]
+    return None
+
+
+def _decode_crossover_domains(cell_id: str | None) -> tuple[str, ...]:
+    """Return the `+`-joined domains of the `xdom=` segment, or `()` when absent."""
+    segments, _ = _split_segments(cell_id)
+    for segment in segments:
+        if segment.startswith(_CROSSOVER_DOMAIN_PREFIX):
+            payload = segment[len(_CROSSOVER_DOMAIN_PREFIX) :]
+            return tuple(payload.split(_DOMAIN_JOINER)) if payload else ()
+    return ()
+
+
+def encode_domain_cell_id(domain: str, base_cell: str | None) -> str:
+    """Build a `cell_id` carrying a single strategy's `dom=<domain>;` tag (SSOT encoder).
+
+    Prefixes the `dom=<domain>;` segment onto an optional base MAP-Elites cell. This is
+    the producer side of `BehaviorDescriptor.domain()`; recording a strategy's domain on
+    its descriptor uses this so the prefix convention has exactly one source.
+    """
+    suffix = base_cell or ""
+    return f"{_DOMAIN_PREFIX}{domain}{_SEGMENT_SEPARATOR}{suffix}"
+
+
+def encode_cross_domain_cell_id(domains: tuple[str, ...], base_cell: str | None) -> str:
+    """Build a `cell_id` carrying the cross-domain crossover lineage tag (SSOT encoder).
+
+    `domains` is the set of distinct parent domains a crossover spanned (deduplicated and
+    sorted here so the encoding is order-stable and content-addressing is reproducible).
+    Emits `xdom=<d1>+<d2>+...;<base_cell>`, preserving any base MAP-Elites cell. The
+    caller is responsible for only invoking this when `len(set(domains)) >= 2`; this
+    function does not itself decide the ≥2-domain policy.
+    """
+    sorted_domains = tuple(sorted(set(domains)))
+    tag = f"{_CROSSOVER_DOMAIN_PREFIX}{_DOMAIN_JOINER.join(sorted_domains)}"
+    suffix = base_cell or ""
+    return f"{tag}{_SEGMENT_SEPARATOR}{suffix}"
 
 
 class ConstraintOvershootStats(BaseModel):

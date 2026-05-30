@@ -83,14 +83,25 @@ class CatalogCrossSimulatorRunner:
         return float(artifacts.observables[observable])
 
     def _split_tolerance(self, pair: EquivalencePair) -> tuple[float | None, float | None]:
-        """Map the pair's single tolerance onto (relative, absolute) per its kind."""
+        """Map the pair onto its (relative, absolute) legs per ``tolerance_kind``.
+
+        ``relative``/``absolute`` carry exactly one leg (the single scalar). For
+        ``mixed`` (ASME V&V 20 max-rule) BOTH legs are returned distinctly when the
+        pair pins ``tolerance_relative``/``tolerance_absolute``; when an older pair
+        lacks them the single ``tolerance`` scalar back-fills both (degenerate
+        max-rule), so a legacy mixed row never silently loses its bound.
+        """
         if pair.tolerance_kind == "relative":
             return pair.tolerance, None
         if pair.tolerance_kind == "absolute":
             return None, pair.tolerance
-        # mixed: the single scalar is reused for both bounds (the map carries one
-        # tolerance; the max-rule degenerates to that scalar when both equal).
-        return pair.tolerance, pair.tolerance
+        relative = (
+            pair.tolerance_relative if pair.tolerance_relative is not None else pair.tolerance
+        )
+        absolute = (
+            pair.tolerance_absolute if pair.tolerance_absolute is not None else pair.tolerance
+        )
+        return relative, absolute
 
 
 __all__ = ["CatalogCrossSimulatorRunner"]

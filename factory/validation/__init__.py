@@ -22,6 +22,7 @@ from factory.validation.api import ConvergenceFailed as ConvergenceFailed
 from factory.validation.api import CrossSimulatorDisagreement as CrossSimulatorDisagreement
 from factory.validation.api import CrossSimulatorResult as CrossSimulatorResult
 from factory.validation.api import CrossSimulatorRunner as CrossSimulatorRunner
+from factory.validation.api import DomainCoverageReport as DomainCoverageReport
 from factory.validation.api import HeldoutLeakDetected as HeldoutLeakDetected
 from factory.validation.api import LimitingCaseFailed as LimitingCaseFailed
 from factory.validation.api import PortfolioConfig as PortfolioConfig
@@ -49,6 +50,7 @@ from factory.validation.api import gate_outcome_for as gate_outcome_for
 from factory.validation.api import load_domain_config as load_domain_config
 from factory.validation.api import run_portfolio as run_portfolio
 from factory.validation.api import run_validation_portfolio as run_validation_portfolio
+from factory.validation.api import verify_domain_coverage as verify_domain_coverage
 from factory.validation.api import verify_no_holdout_leak as verify_no_holdout_leak
 
 logger = logging.getLogger("factory.validation")
@@ -65,6 +67,7 @@ __all__ = [
     "CrossSimulatorDisagreement",
     "CrossSimulatorResult",
     "CrossSimulatorRunner",
+    "DomainCoverageReport",
     "HeldoutLeakDetected",
     "LimitingCaseFailed",
     "PortfolioConfig",
@@ -92,5 +95,6 @@ __all__ = [
     "load_domain_config",
     "run_portfolio",
     "run_validation_portfolio",
+    "verify_domain_coverage",
     "verify_no_holdout_leak",
 ]

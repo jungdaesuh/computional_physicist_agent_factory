@@ -31,6 +31,7 @@ from factory.artifacts.strategies import (
     Strategy,
     StrategyCycleEvidence,
     StrategyKind,
+    encode_cross_domain_cell_id,
 )
 from factory.budget.api import BudgetTracker
 from factory.llm_client.api import OpenRouterClient
@@ -401,10 +402,17 @@ class StrategyArchive:
 
         migrate_strategy_archive(self.conn)
 
+        # No column-level FK to `strategies(sha)`: `sha` is not a standalone parent key
+        # (the `strategies` PK is the composite `(sha, experiment_id)`), so a `REFERENCES
+        # strategies(sha)` clause is rejected by SQLite as a "foreign key mismatch" on every
+        # edge insert. Edges are written transactionally inside `add_strategy`, immediately
+        # after the content-addressed child row, over parents that already exist in this
+        # experiment; the `(parent_sha, child_sha)` PK dedups them. Integrity is enforced at
+        # that application boundary rather than by an unenforceable declared FK.
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS strategy_edges (
-                parent_sha  TEXT NOT NULL REFERENCES strategies(sha),
-                child_sha   TEXT NOT NULL REFERENCES strategies(sha),
+                parent_sha  TEXT NOT NULL,
+                child_sha   TEXT NOT NULL,
                 PRIMARY KEY (parent_sha, child_sha)
             );
         """)
@@ -465,15 +473,32 @@ class StrategyArchive:
         summary = canonical_md.split("\n")[0][:100]
 
         cursor = self.conn.cursor()
+        # A crossover whose parents span ≥2 distinct domains seeds the child descriptor
+        # with the cross-domain lineage tag (string-encoded in cell_id). Single-domain and
+        # non-crossover strategies keep behavior_descriptor_json NULL (lazy backfill,
+        # unchanged back-compat).
+        cross_domain_json = (
+            self._cross_domain_descriptor_json(parents)
+            if kind == StrategyKind.CROSSOVER
+            else None
+        )
         cursor.execute(
             """
             INSERT OR IGNORE INTO strategies (
                 sha, experiment_id, summary, summary_md, kind, provenance,
                 reward_ema, surprise_ema, feasibility_distance_ema,
                 feasible_count, visits, behavior_descriptor_json, constraint_overshoot_json
-            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, NULL, NULL)
+            ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, 0, ?, NULL)
             """,
-            (sha, self.experiment_id, summary, canonical_md, kind.value, "agent_authored"),
+            (
+                sha,
+                self.experiment_id,
+                summary,
+                canonical_md,
+                kind.value,
+                "agent_authored",
+                cross_domain_json,
+            ),
         )
 
         for parent in parents:
@@ -487,6 +512,38 @@ class StrategyArchive:
 
         self.conn.commit()
         return sha
+
+    def _cross_domain_descriptor_json(self, parents: tuple[str, ...]) -> str | None:
+        """Build the child crossover descriptor JSON when parents span ≥2 distinct domains.
+
+        Reads each parent strategy's persisted ``cell_id`` domain tag (the
+        ``dom=<domain>;`` segment — see the cell_id encoding SSOT in
+        ``factory.artifacts.strategies``) and, only when the distinct, domain-known parents
+        cover ≥2 domains, returns a serialized ``BehaviorDescriptor`` whose ``cell_id``
+        carries the cross-domain crossover lineage marker (``xdom=<d1>+<d2>;``). Parents
+        with no domain tag (e.g. not yet backfilled) contribute no domain and never
+        manufacture a spurious second domain. Returns ``None`` for single-domain (or
+        domain-unknown) crossovers so their descriptor stays NULL — back-compat preserved.
+        """
+        cursor = self.conn.cursor()
+        domains: set[str] = set()
+        for parent in parents:
+            row = cursor.execute(
+                "SELECT behavior_descriptor_json FROM strategies WHERE sha = ?",
+                (parent,),
+            ).fetchone()
+            if row is None:
+                continue
+            parent_domain = _load_behavior_descriptor(row[0]).domain()
+            if parent_domain is not None:
+                domains.add(parent_domain)
+        if len(domains) < 2:
+            return None
+        descriptor = BehaviorDescriptor(
+            vector=(),
+            cell_id=encode_cross_domain_cell_id(tuple(domains), None),
+        )
+        return descriptor.model_dump_json()
 
     async def attribute_surprise(
         self,

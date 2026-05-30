@@ -65,6 +65,53 @@ def test_min_feasible_findings_criterion_reads_the_feasible_signal() -> None:
     assert not_met.met is False
 
 
+def test_cross_sim_coverage_criterion_reads_coverage_signal() -> None:
+    """``min_cross_sim_observables:>=1`` is a STRUCTURED kind reading the coverage floor.
+
+    Proves the SPEC §11 Phase B kind (T3): the line parses to the structured kind (NOT a
+    note) and gates on the cross-sim coverage floor — met when the floor is at/above the
+    threshold, not-met below it. Against the OLD code (which lacked this kind), the same
+    line was an unrecognized leading token and parsed as a ``note`` with ``met=None`` — so
+    ``kind == "min_cross_sim_observables"`` and a boolean ``met`` both fail pre-T3.
+    """
+    met = _evaluate(
+        "min_cross_sim_observables:>=1",
+        ExpansionSignals(
+            saturated_cluster_count=0, feasible_finding_count=0, cross_sim_observable_floor=1
+        ),
+    )
+    assert met.criterion.kind == "min_cross_sim_observables"
+    assert met.criterion.comparator == ">="
+    assert met.criterion.threshold == 1.0
+    assert met.met is True
+    assert met.observed == 1.0
+
+    not_met = _evaluate(
+        "min_cross_sim_observables:>=1",
+        ExpansionSignals(
+            saturated_cluster_count=0, feasible_finding_count=0, cross_sim_observable_floor=0
+        ),
+    )
+    assert not_met.met is False
+    assert not_met.observed == 0.0
+
+
+def test_cross_sim_coverage_criterion_is_unevaluable_when_floor_is_unmeasured() -> None:
+    """An unmeasured floor (``cross_sim_observable_floor=None``) yields ``met=None``, not a pass.
+
+    When no catalog coverage seam is wired (the default), the floor is None and the
+    structured ``min_cross_sim_observables`` criterion must NOT silently pass or fail — it
+    is unevaluable this tick (tri-state None), exactly like a note. ``observed`` is None.
+    """
+    evaluation = _evaluate(
+        "min_cross_sim_observables:>=1",
+        ExpansionSignals(saturated_cluster_count=0, feasible_finding_count=0),
+    )
+    assert evaluation.criterion.kind == "min_cross_sim_observables"
+    assert evaluation.met is None
+    assert evaluation.observed is None
+
+
 def test_free_text_line_is_a_note_that_does_not_gate() -> None:
     """A line that is not a structured predicate is a ``note`` with ``met=None``.
 

@@ -17,16 +17,23 @@
 #
 # Grammar (one criterion per line):
 #   "<kind>:<comparator><threshold>"
-#     kind       ∈ {"max_saturated_clusters", "min_feasible_findings"}
+#     kind       ∈ {"max_saturated_clusters", "min_feasible_findings",
+#                   "min_cross_sim_observables"}
 #     comparator ∈ {"<=", ">="}
 #     threshold  is a finite number (int/float)
 # A line that does not match this shape is an unstructured ``note`` criterion (it does
 # NOT gate). A line whose ``kind`` IS recognized but whose comparator/threshold is
 # malformed raises ``ExpansionCriteriaParseError`` — loud at the parse boundary, because
 # a structured criterion the operator clearly intended must not silently degrade to a
-# note. The two kinds are tied to the two ledger signals C5 already computes
-# (saturated-cluster count, feasible-finding count); more kinds are YAGNI until a
-# matching ledger signal exists.
+# note. The kinds are tied to the signals C5 already computes (saturated-cluster count,
+# feasible-finding count) plus the SPEC §11 Phase B cross-simulator coverage floor; more
+# kinds are YAGNI until a matching signal exists.
+#
+# UNEVALUABLE structured signals: a structured kind whose bound signal is unavailable in
+# the current tick (e.g. ``min_cross_sim_observables`` when no catalog coverage seam is
+# wired, or no active domain is measurable) yields ``met=None`` — the SAME tri-state a
+# note yields, NEVER silently coerced to True/False. The signal value is carried as
+# ``int | None`` on ``ExpansionSignals``; ``None`` means "unmeasured this tick".
 
 from __future__ import annotations
 
@@ -38,12 +45,18 @@ from factory.state_machine.errors import GateError
 
 # The criterion kinds tied to an AVAILABLE ledger signal (see ExpansionSignals). A
 # ``note`` is the open kind for any line that does not parse as a structured predicate.
-CriterionKind = Literal["max_saturated_clusters", "min_feasible_findings", "note"]
+CriterionKind = Literal[
+    "max_saturated_clusters", "min_feasible_findings", "min_cross_sim_observables", "note"
+]
 Comparator = Literal["<=", ">="]
 
 # The structured kinds as a typed tuple (SSOT). Iterating it to match a line's leading
 # token narrows ``kind`` to the exact ``CriterionKind`` Literal member — no str->Any cast.
-_STRUCTURED_KINDS: tuple[CriterionKind, ...] = ("max_saturated_clusters", "min_feasible_findings")
+_STRUCTURED_KINDS: tuple[CriterionKind, ...] = (
+    "max_saturated_clusters",
+    "min_feasible_findings",
+    "min_cross_sim_observables",
+)
 _COMPARATORS: tuple[Comparator, ...] = ("<=", ">=")
 
 
@@ -80,16 +93,27 @@ class ExpansionCriterion:
 class ExpansionSignals:
     """The ledger-derived facts the expansion-criteria evaluator reads (spec 003 §5.5).
 
-    A frozen snapshot the C5 scheduler assembles from the ledger before deliberation:
-    ``saturated_cluster_count`` is ``len(Ledger.saturated_hypothesis_clusters(...))`` (the
-    count of gap-clusters measured saturated under the scheduler's calibration-pending
-    thresholds); ``feasible_finding_count`` is the number of non-stale ledger entries that
-    reached the PASSED terminal (published internal/external) — the supply of usable findings
-    in the current scope. Both gate the two structured criterion kinds.
+    A frozen snapshot the C5 scheduler assembles from the ledger (and catalog) before
+    deliberation: ``saturated_cluster_count`` is
+    ``len(Ledger.saturated_hypothesis_clusters(...))`` (the count of gap-clusters measured
+    saturated under the scheduler's calibration-pending thresholds);
+    ``feasible_finding_count`` is the number of non-stale ledger entries that reached the
+    PASSED terminal (published internal/external) — the supply of usable findings in the
+    current scope. ``cross_sim_observable_floor`` is the SPEC §11 Phase B coverage signal:
+    the MINIMUM, over the operationally-active domains (``DomainScope.allowed_domains`` ∩
+    ``Catalog.active_domains()``), of the count of cross-validatable observables that domain
+    has in ``Catalog.cross_simulator_coverage()`` (a domain with no coverage contributes 0).
+    The min (not the total) is the scalar because the SPEC predicate is universally
+    quantified — "cross-sim enabled for ≥1 observable in EACH active domain" — so
+    ``min_cross_sim_observables:>=1`` is met iff every active domain is covered; a total
+    would let one rich domain mask an uncovered one. It is ``None`` when the floor is
+    UNMEASURABLE this tick (no catalog coverage seam wired, or no operationally-active
+    domain), which makes the criterion's evaluation ``met=None`` (never silently True/False).
     """
 
     saturated_cluster_count: int
     feasible_finding_count: int
+    cross_sim_observable_floor: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,11 +206,13 @@ def evaluate_expansion_criteria(
 
     Returns one ``CriterionEvaluation`` per criterion, preserving order. A structured
     criterion is compared against its bound signal (``max_saturated_clusters`` ->
-    ``saturated_cluster_count``; ``min_feasible_findings`` -> ``feasible_finding_count``)
-    and yields ``met=True/False``. A ``note`` yields ``met=None`` (it does not gate). The
-    result feeds the C5 context document so the council sees which thresholds the current
-    ledger state meets — the council still judges (SPEC.md §1.1). Calibration-pending per
-    spec 003 §9.
+    ``saturated_cluster_count``; ``min_feasible_findings`` -> ``feasible_finding_count``;
+    ``min_cross_sim_observables`` -> ``cross_sim_observable_floor``) and yields
+    ``met=True/False`` — UNLESS its bound signal is ``None`` (unmeasured this tick), in
+    which case it yields ``met=None`` like a ``note`` (never silently True/False). A
+    ``note`` yields ``met=None`` (it does not gate). The result feeds the C5 context
+    document so the council sees which thresholds the current ledger/catalog state meets —
+    the council still judges (SPEC.md §1.1). Calibration-pending per spec 003 §9.
     """
     return tuple(_evaluate_one(criterion, signals) for criterion in criteria)
 
@@ -207,6 +233,19 @@ def _evaluate_one(
     # A structured criterion always carries a comparator + threshold (the parser
     # guarantees it); the assert documents that invariant for the type checker.
     assert criterion.comparator is not None and criterion.threshold is not None
+    if observed is None:
+        # The bound signal is unmeasured this tick (e.g. min_cross_sim_observables with no
+        # catalog coverage seam wired, or no operationally-active domain). Unevaluable ->
+        # met=None, the SAME tri-state a note yields — NEVER silently coerced to True/False.
+        return CriterionEvaluation(
+            criterion=criterion,
+            met=None,
+            observed=None,
+            detail=(
+                f"{criterion.kind} unmeasured this tick (no bound signal); "
+                f"criterion {criterion.comparator}{criterion.threshold} not evaluated"
+            ),
+        )
     met = _compare(observed, criterion.comparator, criterion.threshold)
     return CriterionEvaluation(
         criterion=criterion,
@@ -219,12 +258,20 @@ def _evaluate_one(
     )
 
 
-def _signal_for_kind(kind: CriterionKind, signals: ExpansionSignals) -> int:
-    """Map a structured criterion kind to the ledger signal it gates on (SSOT)."""
+def _signal_for_kind(kind: CriterionKind, signals: ExpansionSignals) -> int | None:
+    """Map a structured criterion kind to the ledger/catalog signal it gates on (SSOT).
+
+    Returns the integer signal value, or ``None`` when the kind's bound signal is
+    UNMEASURED this tick (only ``min_cross_sim_observables`` can be None — when no catalog
+    coverage seam is wired or no operationally-active domain is measurable). The two ledger
+    counts are always available, so they never return None.
+    """
     if kind == "max_saturated_clusters":
         return signals.saturated_cluster_count
     if kind == "min_feasible_findings":
         return signals.feasible_finding_count
+    if kind == "min_cross_sim_observables":
+        return signals.cross_sim_observable_floor
     # "note" is handled before this is reached; a new structured kind without a signal
     # mapping is a code bug, surfaced loudly rather than silently treated as unmet.
     raise ExpansionCriteriaParseError(f"no ledger signal mapped for criterion kind {kind!r}")

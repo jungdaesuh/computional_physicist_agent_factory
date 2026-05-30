@@ -89,3 +89,20 @@ CREATE TABLE IF NOT EXISTS entry_citations (
 
 CREATE INDEX IF NOT EXISTS idx_citations_cited  ON entry_citations (cited_hash);
 CREATE INDEX IF NOT EXISTS idx_citations_citing ON entry_citations (citing_hash);
+
+-- Retired gap-clusters (SPEC §3.3 C5 — "retire saturated gap-clusters"; T7 enforcement).
+-- A C5 ``Retire-cluster:`` directive names a saturated cluster's hypothesis_id (the SAME
+-- axis the G0 dedup pre-check keys on via ``gap_hypothesis_fingerprint`` — entries.
+-- hypothesis_id). This table makes retirement CONSEQUENTIAL rather than recorded-only: the
+-- G0 pre-check parks a hypothesis whose fingerprint is in this set unless one of its
+-- relitigate_if triggers is satisfied. ``hypothesis_id`` is the PRIMARY KEY so the same
+-- cluster retired across two C5 decisions is one durable row (idempotent re-retire);
+-- ``decision_record_hash`` links the row to the C5DecisionRecord that retired it (audit
+-- provenance), and ``retired_at`` is that decision's timestamp. NOT an FK to entries: a
+-- cluster id is a hypothesis fingerprint, which may have no entries yet (a future re-entry)
+-- and must still be suppressible.
+CREATE TABLE IF NOT EXISTS retired_clusters (
+    hypothesis_id         TEXT PRIMARY KEY,
+    decision_record_hash  TEXT NOT NULL,
+    retired_at            TEXT NOT NULL
+);

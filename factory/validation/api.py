@@ -29,6 +29,7 @@ from factory.validation.checks import (
 )
 from factory.validation.config import PortfolioConfig, load_domain_config
 from factory.validation.cross_runner import CatalogCrossSimulatorRunner
+from factory.validation.domain_coverage import DomainCoverageReport, verify_domain_coverage
 from factory.validation.errors import (
     CFLViolated,
     ConservationViolated,
@@ -78,6 +79,7 @@ __all__ = [
     "CrossSimulatorDisagreement",
     "CrossSimulatorResult",
     "CrossSimulatorRunner",
+    "DomainCoverageReport",
     "HeldoutLeakDetected",
     "LimitingCaseFailed",
     "PortfolioConfig",
@@ -105,5 +107,6 @@ __all__ = [
     "load_domain_config",
     "run_portfolio",
     "run_validation_portfolio",
+    "verify_domain_coverage",
     "verify_no_holdout_leak",
 ]

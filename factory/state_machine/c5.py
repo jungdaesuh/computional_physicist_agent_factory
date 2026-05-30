@@ -19,7 +19,11 @@ A simulator-shift directive yields one :class:`SimulatorShift` per ``+id``/``-id
 ``Retire-cluster`` directive yields a :class:`ClusterRetirement` naming the saturated
 cluster's ``hypothesis_id`` — the SAME identifier the saturation query keys on, so the
 scheduler can tag that measured cluster ``retired`` end-to-end (NOT a domain-name match: a
-gap-cluster id and a physics-domain name are disjoint identifier spaces). A budget directive
+gap-cluster id and a physics-domain name are disjoint identifier spaces). Retirement is
+ENFORCED, not recorded-only (SPEC §3.3, T7): the scheduler persists each retired id into the
+ledger's ``retired_clusters`` set, and the G0 dedup pre-check PARKS a re-entering hypothesis
+whose ``gap_hypothesis_fingerprint`` (== that ``hypothesis_id`` axis) is in the set — unless a
+``relitigate_if`` trigger revives it. A budget directive
 yields a :class:`BudgetDirective` carrying the requested per-hypothesis USD. The parser is
 PURE and I/O-free (it never touches the DomainScope, the ledger, or a BudgetTracker — the
 scheduler applies the parsed directives); it is loud only on a genuinely malformed
@@ -128,7 +132,10 @@ class ClusterRetirement:
     the scheduler tags that measured row ``retired`` on the correct axis. This is a DISTINCT
     action from ``Retire-domain`` (which narrows ``allowed_domains``): a gap-cluster id and a
     physics-domain name are different identifier spaces. The parser only EXTRACTS it (pure,
-    I/O-free); the scheduler records which measured clusters a decision retired.
+    I/O-free); the scheduler records which measured clusters a decision retired AND persists
+    them into the ledger's ``retired_clusters`` suppression set, so the G0 dedup pre-check
+    parks a matching re-entering hypothesis (SPEC §3.3 enforcement, T7) unless a
+    ``relitigate_if`` trigger revives it.
     """
 
     strategy_sha: str

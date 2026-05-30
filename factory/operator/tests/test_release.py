@@ -323,6 +323,66 @@ def test_packaging_is_deterministic_byte_for_byte(
     assert first[4:8] == b"\x00\x00\x00\x00"  # MTIME field pinned to 0
 
 
+def test_projection_records_approver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The report-detail projection surfaces approved_by/approved_at after a G6 approve.
+
+    The stored RunReport is content-addressed and immutable — the writer always emits
+    ``g6_approved=False`` and never an approver. The live G6 decision is an append-only
+    FactoryControlEvent the operator writes out-of-band. This asserts the OPERATOR-FACING
+    projection (``get_live_report``) joins the latest ``approve`` event so the view
+    reflects approval, while the underlying report artifact stays untouched.
+    """
+    runs_root = tmp_path / "runs"
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
+    report_hash = _write_report(runs_root)
+
+    # Before any decision: the projection surfaces no approver/approved_at.
+    before = live.get_live_report(report_hash)
+    assert before.approved_by is None
+    assert before.approved_at is None
+    # The immutable artifact carries no self-granted approval.
+    assert before.report.g6_approved is False
+    assert before.report.g6_approver is None
+    assert before.report.g6_approved_at is None
+
+    _approve(report_hash)
+
+    # After the approve event: the projection reflects the human decision.
+    after = live.get_live_report(report_hash)
+    assert after.approved_by == "dr-operator"
+    assert after.approved_at is not None
+    # The content-addressed report is NOT mutated by the projection — approval is a
+    # pure join over the FactoryControlEvent, never a write to the report artifact.
+    assert after.report.g6_approved is False
+    assert after.report.g6_approver is None
+    assert after.report.g6_approved_at is None
+    assert after.report.provenance_hash == before.report.provenance_hash
+
+
+def test_projection_drops_approver_when_latest_decision_is_reject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later reject overriding an approve re-clears the projected approver (latest wins).
+
+    Locks the override semantics: the projection reads the SAME latest-by-invoked_at
+    decision the G6 dispatcher does, so a reject after an approve un-surfaces the
+    approver rather than leaving a stale approval on the operator view.
+    """
+    runs_root = tmp_path / "runs"
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(runs_root))
+    report_hash = _write_report(runs_root)
+
+    _approve(report_hash)
+    assert live.get_live_report(report_hash).approved_by == "dr-operator"
+
+    _reject(report_hash)
+    rejected = live.get_live_report(report_hash)
+    assert rejected.approved_by is None
+    assert rejected.approved_at is None
+
+
 def test_release_module_imports_no_network_libraries() -> None:
     """The packager makes no network call — its module imports no networking stack.
 

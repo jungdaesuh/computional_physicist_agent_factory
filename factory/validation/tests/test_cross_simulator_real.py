@@ -30,11 +30,12 @@ from factory.artifacts import (
     HypothesisId,
     SimulatorId,
 )
-from factory.catalog import Catalog
+from factory.catalog import Catalog, EquivalencePair
 from factory.catalog.build import MockContainerRuntime
 from factory.catalog.tests._smoke_reference import reference_smoke_runtime_factory
-from factory.validation import ValidationPortfolio
-from factory.validation.checks.cross_simulator import check_cross_simulator
+from factory.validation import ValidationPortfolio, run_portfolio
+from factory.validation.candidate import candidate_from_artifacts
+from factory.validation.checks.cross_simulator import SecondaryRun, check_cross_simulator
 from factory.validation.config import load_domain_config
 from factory.validation.cross_runner import CatalogCrossSimulatorRunner
 from factory.validation.tests.conftest import (
@@ -69,6 +70,28 @@ _CROSS_SIM_PAIRS: tuple[tuple[str, str, str, str, dict[str, float]], ...] = (
         {"major_radius": 3.0, "minor_radius": 0.5, "b_theta": 0.1, "b_phi": 2.0},
     ),
 )
+
+
+class _FixedSecondaryRunner:
+    """Returns a `mixed` SecondaryRun at a fixed value, carrying the two distinct legs.
+
+    A thin seam to feed check_cross_simulator a `mixed` SecondaryRun whose distinct
+    legs were produced by the REAL `CatalogCrossSimulatorRunner._split_tolerance`, so
+    the check's ASME max-rule is exercised on the real split (not a hand-built one)."""
+
+    def __init__(self, secondary_value: float, secondary: SecondaryRun) -> None:
+        self._secondary = SecondaryRun(
+            secondary_simulator_id=secondary.secondary_simulator_id,
+            secondary_value=secondary_value,
+            tolerance=secondary.tolerance,
+            tolerance_kind=secondary.tolerance_kind,
+            tolerance_relative=secondary.tolerance_relative,
+            tolerance_absolute=secondary.tolerance_absolute,
+        )
+
+    def run_secondary(self, *, primary_simulator_id: str, observable: str) -> SecondaryRun:
+        del primary_simulator_id, observable
+        return self._secondary
 
 
 def _seed_real_catalog(tmp_path: Path) -> Catalog:
@@ -197,3 +220,129 @@ def test_portfolio_marks_cross_simulator_absent_when_no_secondary() -> None:
     assert result.cross_sim_comparison is not None
     assert result.cross_sim_comparison.secondary_simulator_id is None
     result.verify_self()
+
+
+@pytest.mark.parametrize(
+    ("domain", "primary_id", "sibling_id", "observable", "baseline"),
+    _CROSS_SIM_PAIRS,
+    ids=[pair[0] for pair in _CROSS_SIM_PAIRS],
+)
+def test_run_portfolio_cross_sim_present_for_classical_and_fieldline(
+    tmp_path: Path,
+    domain: str,
+    primary_id: str,
+    sibling_id: str,
+    observable: str,
+    baseline: dict[str, float],
+) -> None:
+    """`run_portfolio` runs a REAL sibling solve and agrees for the two non-quantum domains.
+
+    Closes the E2E gap: quantum-1d was the only domain proven cross-sim through the
+    production `run_portfolio` entry point. Here run_portfolio builds its OWN real
+    CatalogCrossSimulatorRunner (no stub override) from the REAL seeded catalog, which
+    finds the sibling via the real equivalence map and re-solves with the real adapter.
+    The named SPEC §2 field `cross_simulator_present` must be True and the comparison's
+    `agreement` must be True — two independent real solves, not an asserted literal."""
+    catalog = _seed_real_catalog(tmp_path)
+
+    primary_spec = _experiment_spec(primary_id, observable, baseline)
+    primary_sandbox = tmp_path / "primary" / primary_id
+    primary_artifacts = load(primary_id).run(primary_spec, primary_sandbox)
+    primary_value = float(primary_artifacts.observables[observable])
+
+    # A real promote-time candidate whose artifact path lives under tmp, so the
+    # portfolio's real cross-runner sandboxes the sibling solve beside it. The 3-seed
+    # ensemble pins the real primary value so the statistical check has a real input.
+    candidate = candidate_from_artifacts(
+        primary_artifacts,
+        hypothesis_id=HypothesisId("HYP-1"),
+        primary_simulator_id=primary_id,
+        pre_registered_metric_name=observable,
+        seed_values={1: primary_value, 2: primary_value, 3: primary_value},
+        candidate_artifact_path=tmp_path / "candidate" / primary_id / "run_artifacts.json",
+    )
+
+    result = run_portfolio(
+        hypothesis=make_hypothesis(observable),
+        experiment=primary_spec,
+        candidate_run_output=candidate,
+        cycle_id=CycleId(f"cycle-e2e-{domain}"),
+        catalog=catalog,
+    )
+
+    # The production runner re-solved the catalog sibling and the two simulators agree.
+    assert result.cross_simulator_present is True
+    assert result.cross_sim_comparison is not None
+    assert result.cross_sim_comparison.secondary_simulator_id == sibling_id
+    assert result.cross_sim_comparison.agreement is True
+    result.verify_self()
+
+
+def test_mixed_pair_uses_both_legs_via_runner(tmp_path: Path) -> None:
+    """`_split_tolerance` returns DISTINCT legs for a `mixed` pair, governing the max-rule.
+
+    Before the fix the runner degenerated a `mixed` pair to one scalar; now it returns
+    both legs intact, and check_cross_simulator applies the ASME V&V 20 max-rule
+    max(relative*|primary|, absolute). This pins that the two legs are independently
+    load-bearing: with a tiny relative leg the ABSOLUTE leg governs, so a |delta| just
+    inside the absolute leg AGREES while one just outside DISAGREES. A legacy `mixed`
+    pair with no legs falls back to the single scalar (back-compat), proven too."""
+    runner = CatalogCrossSimulatorRunner(
+        catalog=_seed_real_catalog(tmp_path),
+        experiment_spec=make_experiment("classical-orbit-rk", "orbital_energy_drift"),
+        sandbox_dir=tmp_path / "cross",
+    )
+
+    distinct = EquivalencePair(
+        observable="orbital_energy_drift",
+        cross_simulator_id="classical-orbit-symplectic",
+        tolerance=0.0,
+        tolerance_kind="mixed",
+        tolerance_relative=1e-15,
+        tolerance_absolute=1.0,
+    )
+    relative_leg, absolute_leg = runner._split_tolerance(distinct)
+    assert relative_leg == 1e-15
+    assert absolute_leg == 1.0  # NOT degenerated to the single `tolerance` (0.0)
+
+    template = SecondaryRun(
+        secondary_simulator_id="classical-orbit-symplectic",
+        secondary_value=0.0,
+        tolerance=distinct.tolerance,
+        tolerance_kind="mixed",
+        tolerance_relative=relative_leg,
+        tolerance_absolute=absolute_leg,
+    )
+    config = load_domain_config("classical-dynamics")
+    # The absolute leg (1.0) dominates the negligible relative leg: a |delta| of 0.5
+    # agrees (inside 1.0), a |delta| of 1.5 disagrees (outside 1.0). Both legs in force.
+    agree = check_cross_simulator(
+        runner=_FixedSecondaryRunner(2.0, template),
+        primary_simulator_id="classical-orbit-rk",
+        observable="orbital_energy_drift",
+        primary_value=2.5,
+        equivalence_map_version="v-mixed",
+        config=config,
+    )
+    assert agree.comparison.tolerance == 1.0  # max-rule picked the absolute leg
+    assert agree.comparison.agreement is True
+
+    disagree = check_cross_simulator(
+        runner=_FixedSecondaryRunner(4.0, template),
+        primary_simulator_id="classical-orbit-rk",
+        observable="orbital_energy_drift",
+        primary_value=2.5,
+        equivalence_map_version="v-mixed",
+        config=config,
+    )
+    assert disagree.comparison.agreement is False
+
+    # Back-compat: a legacy `mixed` pair with no distinct legs degenerates to the single
+    # scalar (both legs equal `tolerance`), so an older registry row never loses force.
+    legacy = EquivalencePair(
+        observable="orbital_energy_drift",
+        cross_simulator_id="classical-orbit-symplectic",
+        tolerance=0.25,
+        tolerance_kind="mixed",
+    )
+    assert runner._split_tolerance(legacy) == (0.25, 0.25)

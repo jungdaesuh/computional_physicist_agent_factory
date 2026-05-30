@@ -106,11 +106,16 @@ from factory.state_machine.api import (
     gap_hypothesis_fingerprint,
 )
 from factory.state_machine.domain import load_domain_scope, persist_domain_scope
-from factory.state_machine.gates import LiveGateDeps, build_live_dispatchers
+from factory.state_machine.gates import (
+    LiveGateDeps,
+    _latest_g6_decision,
+    build_live_dispatchers,
+)
 from factory.state_machine.strategy_feedback import CycleStrategyFeedback
 from factory.state_machine.types import GateContext
 from factory.strategy import StrategyArchive, StrategyArchiveConfig
 from factory.strategy.archive import GeminiFlashGuideLLM
+from factory.validation import verify_domain_coverage
 from factory.writer import Writer, WriterConfig
 
 logger = logging.getLogger("factory.operator.live")
@@ -816,6 +821,23 @@ def run_live_cycle(
     os.environ["FACTORY_DOMAIN_SCOPE"] = str(scope_path)
     domain_scope = _resolve_cycle_domain_scope(scope_path)
 
+    # Scope-level cross-simulator coverage precondition (SPEC §11 Phase B / §8): the production
+    # consumer of the coverage invariant. Audit, once per cycle, that every active domain has ≥1
+    # cross-validatable observable. verify_domain_coverage also emits a structured
+    # `domain_coverage_missing` telemetry event per uncovered domain (best-effort — a no-op until
+    # a sink is bound, per the spec-009 soft dependency on spec-014); the logger.warning below is
+    # the always-on loud signal so an uncovered domain is never silent. This does NOT block the
+    # cycle (SPEC §8: reweight, don't hard-fail — the per-hypothesis G4 portfolio reweights toward
+    # refinement/symmetry on its own when a cross-sim sibling is absent). The C5 expansion scheduler
+    # reads the same Catalog measurement for the `min_cross_sim_observables` criterion.
+    coverage = verify_domain_coverage(_build_catalog(), domain_scope)
+    if not coverage.fully_covered:
+        logger.warning(
+            "cross-simulator coverage incomplete: uncovered=%s absent=%s",
+            coverage.uncovered_domains,
+            coverage.absent_domains,
+        )
+
     # One shared BudgetTracker per cycle, rooted at the configured runs/ workspace
     # (same state file the operator's budget readers/mutations use — one SSOT). It
     # reserves headroom before every LLM call (W1-B) and is keyed per hypothesis
@@ -936,9 +958,15 @@ def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
 
     runner: C5CouncilRunner | None = None
     strategy_archive: StrategyArchive | None = None
+    catalog_coverage: Catalog | None = None
     if not mock_mode:
         runner = _build_c5_council_runner(_council_lineup_path(), budget_tracker)
         strategy_archive = _build_c5_strategy_archive()
+        # The live catalog is the cross-simulator coverage SSOT the C5 scheduler reads to
+        # assemble the `min_cross_sim_observables` expansion signal (SPEC §11 Phase B). Built
+        # only on the non-mock path — same boundary as the council runner and strategy
+        # archive — so a mock tick leaves the floor unmeasured (criterion stays unevaluable).
+        catalog_coverage = _build_catalog()
     return C5Scheduler(
         _C5_CADENCE,
         ledger,
@@ -947,6 +975,7 @@ def build_c5_scheduler(*, mock_mode: bool) -> C5Scheduler:
         strategy_archive=strategy_archive,
         scope_path=scope_path,
         budget_tracker=budget_tracker,
+        catalog_coverage=catalog_coverage,
     )
 
 
@@ -1338,13 +1367,32 @@ def inspect_hypothesis(hypothesis_id: str, *, mock_mode: bool) -> list[EvidenceL
     return by_hypothesis[matches[0]]
 
 
+def _approval_projection(cycle_dir: Path) -> tuple[str | None, datetime.datetime | None]:
+    """Project the live G6 approval (approver, approved_at) for a report's cycle.
+
+    The stored RunReport is immutable and always ``g6_approved=False`` (the writer
+    never self-grants approval); the human G6 decision lives as an append-only
+    ``FactoryControlEvent`` the operator wrote out-of-band. This joins the cycle's
+    latest approve/reject decision via the SSOT ``_latest_g6_decision`` (the same
+    reader the G6 dispatcher uses): an ``approve`` surfaces its operator + invoked_at;
+    anything else (no decision, or a later ``reject`` overriding an earlier approve)
+    projects (None, None). Read-only — never mutates the report artifact.
+    """
+    decision = _latest_g6_decision(cycle_dir, cycle_dir.name)
+    if decision is None or decision.event_type != "approve":
+        return None, None
+    return decision.operator, decision.invoked_at
+
+
 def get_live_report(report_id: str) -> ReportDetailResponse:
     """Screen 8: Live auto-generated research paper report.
 
     A RunReport is content-addressed: its filename stem IS its provenance hash, so a
     report id resolves to ``<cycle>/artifacts/<report_id>.json`` directly. The match
     is confirmed via ``load_artifact_verified`` (verify-on-read) so a tampered report
-    is never served to the UI.
+    is never served to the UI. ``approved_by`` / ``approved_at`` are an additive
+    projection of the latest G6 ``approve`` event for the owning cycle — the immutable
+    report stays ``g6_approved=False``; the operator-facing view reflects the decision.
     """
     logger.info("get_live_report(report_id=%s) called", report_id)
     report_id = safe_path_segment(report_id, kind="report_id")
@@ -1355,10 +1403,13 @@ def get_live_report(report_id: str) -> ReportDetailResponse:
             if item.stem != report_id or _artifact_type_of(item) != "RunReport":
                 continue
             report = load_artifact_verified(item, RunReport)
+            approved_by, approved_at = _approval_projection(cycle_dir)
             return ReportDetailResponse(
                 stale=False,
                 served_at=datetime.datetime.now(UTC),
                 report=report,
+                approved_by=approved_by,
+                approved_at=approved_at,
             )
 
     raise ValueError(f"Report {report_id} not found in live artifacts")

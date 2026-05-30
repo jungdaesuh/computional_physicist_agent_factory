@@ -248,6 +248,23 @@ class SaturatedCluster:
 
 
 @dataclass(frozen=True)
+class RetiredCluster:
+    """A gap-cluster the C5 council retired (SPEC §3.3 — "retire saturated gap-clusters").
+
+    Durable record of one ``Retire-cluster:`` directive the C5 scheduler applied: the
+    council named this ``hypothesis_id`` (the SAME axis the G0 dedup pre-check keys on via
+    ``gap_hypothesis_fingerprint`` — ``entries.hypothesis_id``), so a re-entering hypothesis
+    whose fingerprint equals it is SUPPRESSED at G0 unless a relitigation trigger revives it.
+    ``decision_record_hash`` links the retirement to the ``C5DecisionRecord`` that applied it
+    (audit provenance); ``retired_at`` is that decision's timestamp.
+    """
+
+    hypothesis_id: HypothesisId
+    decision_record_hash: ArtifactHash
+    retired_at: datetime
+
+
+@dataclass(frozen=True)
 class DissentHeavyEntry:
     """C5 dissent-heavy entry row (GC.6 — preserved-dissent shortlist).
 
@@ -1175,6 +1192,91 @@ class Ledger:
         ]
         records.sort(key=lambda r: (r.created_at, r.provenance_hash), reverse=True)
         return records if limit is None else records[:limit]
+
+    # ------------- C5 cluster retirement (SPEC §3.3 enforcement, T7) -------------
+
+    @_serialized
+    def record_retired_clusters(
+        self,
+        hypothesis_ids: Sequence[HypothesisId],
+        *,
+        decision_record_hash: ArtifactHash,
+        retired_at: datetime,
+    ) -> None:
+        """Durably record the gap-clusters a C5 decision retired (SPEC §3.3 enforcement).
+
+        Persists each ``hypothesis_id`` the C5 council named in a ``Retire-cluster:`` directive
+        into the ``retired_clusters`` table so the G0 dedup pre-check can SUPPRESS a re-entering
+        hypothesis on the SAME axis it keys on (``gap_hypothesis_fingerprint`` ==
+        ``entries.hypothesis_id``). Idempotent on the ``hypothesis_id`` primary key:
+        re-retiring an already-retired cluster REFRESHES its ``decision_record_hash`` /
+        ``retired_at`` to the latest deciding record (the freshest provenance), never
+        duplicates a row. An empty ``hypothesis_ids`` is a no-op (a decision retired nothing).
+        The writer owns this typed surface — the state machine never opens the SQLite file
+        itself (spec 012 §5.4 rule 4), so retirement persistence stays inside the integrity
+        boundary.
+        """
+        logger.info(
+            "record_retired_clusters(count=%d, decision_record_hash=%s)",
+            len(hypothesis_ids),
+            decision_record_hash,
+        )
+        self._ensure_writable()
+        if not hypothesis_ids:
+            return
+        with self._conn:
+            self._conn.executemany(
+                """
+                INSERT INTO retired_clusters (hypothesis_id, decision_record_hash, retired_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(hypothesis_id) DO UPDATE SET
+                    decision_record_hash = excluded.decision_record_hash,
+                    retired_at = excluded.retired_at
+                """,
+                [
+                    (str(hid), str(decision_record_hash), retired_at.isoformat())
+                    for hid in hypothesis_ids
+                ],
+            )
+
+    @_serialized
+    def retired_cluster_ids(self) -> frozenset[HypothesisId]:
+        """The set of currently-retired gap-cluster ids (the G0 suppression set, SPEC §3.3).
+
+        The G0 dedup pre-check membership-tests a re-entering gap's
+        ``gap_hypothesis_fingerprint`` against this set; a hit PARKS the hypothesis unless one
+        of its relitigation triggers is satisfied. A frozenset (immutable) so the caller cannot
+        mutate the ledger's view, and O(1) membership. Read-safe on a query_only connection
+        (pure SELECT).
+        """
+        logger.info("retired_cluster_ids()")
+        cursor = self._conn.cursor()
+        cursor.execute("SELECT hypothesis_id FROM retired_clusters")
+        return frozenset(HypothesisId(r[0]) for r in cursor.fetchall())
+
+    @_serialized
+    def list_retired_clusters(self) -> tuple[RetiredCluster, ...]:
+        """List every retired gap-cluster with its deciding record + timestamp (audit surface).
+
+        Newest retirement first (``retired_at`` desc, then ``hypothesis_id``). Read-only;
+        complements ``retired_cluster_ids`` (the fast suppression-set membership view) with the
+        full provenance the slow-cadence human audit needs to see WHICH C5 decision retired a
+        cluster and WHEN.
+        """
+        logger.info("list_retired_clusters()")
+        cursor = self._conn.cursor()
+        cursor.execute(
+            "SELECT hypothesis_id, decision_record_hash, retired_at "
+            "FROM retired_clusters ORDER BY retired_at DESC, hypothesis_id ASC"
+        )
+        return tuple(
+            RetiredCluster(
+                hypothesis_id=HypothesisId(r[0]),
+                decision_record_hash=ArtifactHash(r[1]),
+                retired_at=datetime.fromisoformat(r[2]),
+            )
+            for r in cursor.fetchall()
+        )
 
     # ------------- Verification -------------
 

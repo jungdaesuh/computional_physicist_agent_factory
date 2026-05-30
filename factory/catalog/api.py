@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -247,10 +247,29 @@ class KnownPathology(BaseModel):
 
 class EquivalencePair(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # Additive-since-v1 fields dropped from the manifest hash while at their default
+    # (None), so adding the distinct `mixed` legs leaves every pre-existing manifest's
+    # manifest_hash byte-identical (see compute_manifest_hash). A populated leg DOES
+    # re-enter the hash — content identity is preserved, back-compat is not faked.
+    _ADDITIVE_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"tolerance_relative", "tolerance_absolute"}
+    )
+
     observable: ObservableName
     cross_simulator_id: SimulatorId
+    # The single legacy scalar bound. For ``relative``/``absolute`` it IS the bound;
+    # for ``mixed`` it is the back-compat fallback used only when the two distinct
+    # legs below are both absent (no shipped manifest uses ``mixed`` today).
     tolerance: float
     tolerance_kind: Literal["relative", "absolute", "mixed"]
+    # The two distinct ASME V&V 20 legs for ``mixed`` agreement: the comparison uses
+    # ``max(tolerance_relative * |primary|, tolerance_absolute)``. Both are populated
+    # together for a ``mixed`` pair; both stay None for a single-scalar pair (the
+    # cross-runner then degenerates to ``tolerance``). They are additive/optional so a
+    # pre-existing manifest or registry row keeps validating unchanged.
+    tolerance_relative: float | None = None
+    tolerance_absolute: float | None = None
     notes: str | None = None
 
 
@@ -398,8 +417,22 @@ class ReverificationReport(BaseModel):
 
 
 def compute_manifest_hash(m: SimulatorManifest) -> ManifestHash:
-    """Computes a deterministic hash of a manifest model, excluding the manifest_hash field."""
+    """Deterministic content hash of a manifest, excluding the ``manifest_hash`` field.
+
+    Additive-since-v1 fields on nested ``EquivalencePair`` entries that still hold
+    their default (None) are dropped from the canonical payload, so adding the distinct
+    ``mixed`` legs leaves every pre-existing manifest's hash byte-identical while a
+    populated leg correctly re-enters the hash (the back-compat primitive — never a
+    silent identity change for unmodified content)."""
     payload = m.model_dump(exclude={"manifest_hash"}, mode="json")
+    for pair_model, pair_payload in zip(
+        m.cross_simulator_equivalence_map,
+        payload.get("cross_simulator_equivalence_map", ()),
+        strict=True,
+    ):
+        for field_name in EquivalencePair._ADDITIVE_FIELDS:
+            if getattr(pair_model, field_name) is None:
+                pair_payload.pop(field_name, None)
     canonical = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode()
@@ -583,6 +616,8 @@ class Catalog:
                         tolerance_kind IN ('relative','absolute','mixed')
                     ),
                     notes               TEXT,
+                    tolerance_relative  REAL,
+                    tolerance_absolute  REAL,
                     PRIMARY KEY (observable, simulator_id_a, simulator_id_b),
                     FOREIGN KEY (simulator_id_a)
                         REFERENCES catalog_entries(simulator_id) ON DELETE CASCADE,
@@ -591,6 +626,23 @@ class Catalog:
                 );
                 """
             )
+            # Idempotent migration for registries created before the distinct ASME V&V 20
+            # ``mixed`` legs (mirrors the catalog_entries `domain`-column migration above).
+            # A pre-existing file-backed DB has the table without these two columns; add
+            # each once. They are NULLABLE, so every legacy single-scalar row stays valid
+            # and the cross-runner falls back to the single `tolerance`.
+            equivalence_columns = {
+                str(col["name"])
+                for col in cursor.execute("PRAGMA table_info(catalog_equivalence);").fetchall()
+            }
+            if "tolerance_relative" not in equivalence_columns:
+                cursor.execute(
+                    "ALTER TABLE catalog_equivalence ADD COLUMN tolerance_relative REAL;"
+                )
+            if "tolerance_absolute" not in equivalence_columns:
+                cursor.execute(
+                    "ALTER TABLE catalog_equivalence ADD COLUMN tolerance_absolute REAL;"
+                )
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_entries_status ON catalog_entries(status);"
             )
@@ -810,8 +862,10 @@ class Catalog:
                                 simulator_id_b,
                                 tolerance,
                                 tolerance_kind,
-                                notes
-                            ) VALUES (?, ?, ?, ?, ?, ?)
+                                notes,
+                                tolerance_relative,
+                                tolerance_absolute
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 eq.observable,
@@ -820,6 +874,8 @@ class Catalog:
                                 eq.tolerance,
                                 eq.tolerance_kind,
                                 eq.notes,
+                                eq.tolerance_relative,
+                                eq.tolerance_absolute,
                             ),
                         )
                         cursor.execute(
@@ -830,8 +886,10 @@ class Catalog:
                                 simulator_id_b,
                                 tolerance,
                                 tolerance_kind,
-                                notes
-                            ) VALUES (?, ?, ?, ?, ?, ?)
+                                notes,
+                                tolerance_relative,
+                                tolerance_absolute
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 eq.observable,
@@ -840,6 +898,8 @@ class Catalog:
                                 eq.tolerance,
                                 eq.tolerance_kind,
                                 eq.notes,
+                                eq.tolerance_relative,
+                                eq.tolerance_absolute,
                             ),
                         )
         except sqlite3.Error as e:
@@ -969,6 +1029,8 @@ class Catalog:
                     cross_simulator_id=row["simulator_id_b"],
                     tolerance=row["tolerance"],
                     tolerance_kind=row["tolerance_kind"],
+                    tolerance_relative=row["tolerance_relative"],
+                    tolerance_absolute=row["tolerance_absolute"],
                     notes=row["notes"],
                 )
             )
@@ -1021,6 +1083,23 @@ class Catalog:
         for row in rows:
             coverage.setdefault(row["domain"], []).append(row["observable"])
         return {domain: tuple(observables) for domain, observables in coverage.items()}
+
+    def active_domains(self) -> frozenset[DomainName]:
+        """The distinct non-empty domains the catalog currently hosts ACTIVE entries for.
+
+        Read-only registry projection. Used to reconcile an operational
+        ``DomainScope.allowed_domains`` against what the catalog actually hosts: an
+        allowed domain ABSENT here is an onboarding gap (no simulator at all), while
+        one present here but missing from ``cross_simulator_coverage()`` is a
+        catalog-growth gap (a single simulator, no cross-validatable sibling).
+        """
+        with self._locked_cursor() as cursor:
+            cursor.execute(
+                "SELECT DISTINCT domain FROM catalog_entries "
+                "WHERE status = 'active' AND domain != ''"
+            )
+            rows = cursor.fetchall()
+        return frozenset(row["domain"] for row in rows)
 
     def version_hash(self) -> CatalogVersionHash:
         """Stable SHA-256 state signature of the current catalog registry entries."""

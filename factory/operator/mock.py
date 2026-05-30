@@ -265,9 +265,18 @@ def _create_mock_report(report_id: str) -> RunReport:
 
 
 def get_mock_report(report_id: str) -> ReportDetailResponse:
-    """Return mock report detail."""
+    """Return mock report detail.
+
+    The mock report carries no recorded G6 ``approve`` decision, so the additive
+    approval projection is (None, None) — mirroring the live projection of an
+    unapproved report.
+    """
     return ReportDetailResponse(
-        stale=False, served_at=datetime.now(UTC), report=_create_mock_report(report_id)
+        stale=False,
+        served_at=datetime.now(UTC),
+        report=_create_mock_report(report_id),
+        approved_by=None,
+        approved_at=None,
     )
 
 
