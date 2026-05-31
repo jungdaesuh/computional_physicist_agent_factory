@@ -23,12 +23,14 @@ import pytest
 
 from factory.adapter import load
 from factory.artifacts import (
+    CheckId,
     ControlDefinition,
     CycleId,
     ExperimentSpec,
     FidelityTier,
     HypothesisId,
     SimulatorId,
+    ValidationVerdict,
 )
 from factory.catalog import Catalog, EquivalencePair
 from factory.catalog.build import MockContainerRuntime
@@ -275,6 +277,99 @@ def test_run_portfolio_cross_sim_present_for_classical_and_fieldline(
     assert result.cross_sim_comparison is not None
     assert result.cross_sim_comparison.secondary_simulator_id == sibling_id
     assert result.cross_sim_comparison.agreement is True
+    result.verify_self()
+
+
+def test_run_portfolio_cross_sim_disagreement_classical_orbit(tmp_path: Path) -> None:
+    """`run_portfolio` runs a REAL sibling solve that DISAGREES, failing the verdict.
+
+    Companion to the agreement E2E above: drives ONE genuine two-solve DISAGREEMENT
+    all the way through the production `run_portfolio` with the REAL seeded catalog
+    (no stub, no monkeypatch, no contrived tolerance). The divergence is REAL physics,
+    not asserted into existence:
+
+      - Primary `classical-orbit-rk` (scipy DOP853 adaptive RK at rtol=1e-12) conserves
+        energy to drift ~1e-12 for ANY orbit — its accuracy adapts to the dynamics.
+      - Sibling `classical-orbit-symplectic` (velocity-Verlet) integrates at the oracle
+        tier's FIXED dt=1e-4 (classical_verlet_tier_config). Its bounded energy drift is
+        oscillatory, not vanishing, and GROWS as the orbit tightens because a fixed dt
+        becomes coarse relative to faster dynamics (manifest pathology
+        `classical-verlet-resonant-step-aliasing`, detection_hint `dt > T/50`).
+
+    `semi_major_axis=0.01` (vs the agreement test's 1.0) is the only physics knob both
+    adapters read from `baseline_config` (both `problem_config`s pull semi_major_axis +
+    gravitational_parameter; dt is a tier knob, NOT plumbed through baseline_config).
+    At a=0.01 the period shrinks ~1000x, so the fixed-dt symplectic drift measured here
+    is ~1.23e-3 while RK stays ~1.23e-12 — a delta ~1.23e-3, roughly 123x the REAL
+    equivalence-pair tolerance (1e-5 absolute, from both classical manifests). That is
+    deep inside the divergence band (the boundary is ~a=0.02 at exactly 1x tol), so the
+    verdict does not hinge on a knife-edge: it is a genuine, robust two-solve mismatch.
+
+    Asserts the PUBLIC ValidationResult surface: `cross_simulator_present` True (a real
+    sibling actually solved), `cross_sim_comparison.agreement` False (the two real
+    values differ beyond tolerance), and the overall `verdict` FAIL — the disagreement
+    propagates to the public verdict, not just an internal step."""
+    catalog = _seed_real_catalog(tmp_path)
+
+    primary_id = "classical-orbit-rk"
+    sibling_id = "classical-orbit-symplectic"
+    observable = "orbital_energy_drift"
+    # A tight, fast orbit: fixed-dt symplectic drift grows past 1e-5 while adaptive RK
+    # stays ~1e-12. semi_major_axis is the shared physics knob both solvers read.
+    baseline = {"semi_major_axis": 0.01, "gravitational_parameter": 1.0}
+
+    primary_spec = _experiment_spec(primary_id, observable, baseline)
+    primary_sandbox = tmp_path / "primary" / primary_id
+    primary_artifacts = load(primary_id).run(primary_spec, primary_sandbox)
+    primary_value = float(primary_artifacts.observables[observable])
+
+    candidate = candidate_from_artifacts(
+        primary_artifacts,
+        hypothesis_id=HypothesisId("HYP-1"),
+        primary_simulator_id=primary_id,
+        pre_registered_metric_name=observable,
+        seed_values={1: primary_value, 2: primary_value, 3: primary_value},
+        candidate_artifact_path=tmp_path / "candidate" / primary_id / "run_artifacts.json",
+    )
+
+    result = run_portfolio(
+        hypothesis=make_hypothesis(observable),
+        experiment=primary_spec,
+        candidate_run_output=candidate,
+        cycle_id=CycleId("cycle-e2e-disagreement"),
+        catalog=catalog,
+    )
+
+    # A REAL independent sibling solve ran (not a no-secondary skip).
+    assert result.cross_simulator_present is True
+    assert result.cross_sim_comparison is not None
+    assert result.cross_sim_comparison.secondary_simulator_id == sibling_id
+
+    # The two real solves differ beyond the REAL 1e-5 absolute equivalence tolerance.
+    comparison = result.cross_sim_comparison
+    assert comparison.agreement is False
+    assert comparison.tolerance is not None
+    assert comparison.tolerance == pytest.approx(1e-5)  # the manifest's real pair tol
+    assert comparison.primary_value is not None
+    assert comparison.secondary_value is not None
+    real_delta = abs(comparison.primary_value - comparison.secondary_value)
+    assert real_delta > comparison.tolerance  # a genuine mismatch, not asserted-equal
+    # Sanity: the symplectic sibling diverged (large bounded drift), RK conserved (~0).
+    assert comparison.secondary_value > 1e-4
+    assert comparison.primary_value < 1e-6
+
+    # The PUBLIC verdict reflects the disagreement (fail-closed); not just an internal
+    # step. The named cross-sim check is the failing, non-skipped one driving it.
+    assert result.verdict is ValidationVerdict.FAIL
+    assert result.overall_verdict == "fail"
+    cross_outcome = next(
+        outcome
+        for outcome in result.per_check_outcomes
+        if outcome.check_id == CheckId.CROSS_SIMULATOR
+    )
+    assert cross_outcome.passed is False
+    assert cross_outcome.skipped is False
+    assert cross_outcome.error_class == "CrossSimulatorDisagreement"
     result.verify_self()
 
 

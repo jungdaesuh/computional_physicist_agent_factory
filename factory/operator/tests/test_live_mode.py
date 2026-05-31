@@ -475,3 +475,100 @@ def test_first_run_persists_the_seed_scope_for_the_trigger_and_next_cycle(
         assert reloaded is not None
         assert reloaded.provenance_hash == resolved.provenance_hash
         assert reloaded.allowed_domains == resolved.allowed_domains
+
+
+class _UncoveredCatalog:
+    """A minimal Catalog stand-in whose cross-simulator coverage is empty.
+
+    The audit reads exactly three methods off the catalog (`cross_simulator_coverage`,
+    `active_domains`, `version_hash`); returning empty coverage makes every allowed
+    domain uncovered, so `verify_domain_coverage` emits one `domain_coverage_missing`
+    event per allowed domain. It hosts no active domain, so each gap reads as
+    ``absent_from_catalog``.
+    """
+
+    def cross_simulator_coverage(self) -> dict[str, tuple[str, ...]]:
+        return {}
+
+    def active_domains(self) -> frozenset[str]:
+        return frozenset()
+
+    def version_hash(self) -> str:
+        return "test-catalog-version-hash"
+
+
+def test_run_live_cycle_audits_coverage_and_lands_the_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_live_cycle runs the scope-coverage audit on the resolved scope AND the event lands.
+
+    L1+L3 behavior proof. The heavy live collaborators (the live DecisionClient, the
+    live dispatchers, the strategy feedback, and the StateMachine's network/LLM gate
+    run) are stubbed so no network/LLM call happens; `_build_catalog` returns a catalog
+    with NO cross-simulator coverage, so the audit's `verify_domain_coverage` flags
+    every allowed domain. We assert BOTH:
+
+    * the audit ran on the cycle's REAL resolved domain_scope (the precondition: the
+      same scope object run_live_cycle hands the StateMachine), captured via a spy that
+      delegates to the real implementation (so the real emission happens); and
+    * the structured `factory.validation.domain_coverage_missing` event was actually
+      written to runs/<cycle>/cycle.jsonl — read back through ``AuditQuery.by_cycle``,
+      which verifies the tamper-evidence hash chain first, so a corrupt chain (a second
+      emitter on the sink) would raise here. One emitter, one intact chain (L1 SSOT).
+    """
+    from factory.operator import live as live_mod
+    from factory.state_machine.api import StateMachine
+    from factory.telemetry import AuditQuery
+    from factory.validation import verify_domain_coverage
+
+    captured: dict[str, object] = {}
+
+    def spy_verify(catalog: Catalog, domain_scope: DomainScope) -> object:
+        captured["domain_scope"] = domain_scope
+        return verify_domain_coverage(catalog, domain_scope)
+
+    sentinel = object()
+
+    def stub_run_cycle(_self: object, _gap: object) -> object:
+        return sentinel
+
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path))
+    monkeypatch.setattr(live_mod, "verify_domain_coverage", spy_verify)
+    monkeypatch.setattr(live_mod, "_build_catalog", lambda: _UncoveredCatalog())
+    monkeypatch.setattr(live_mod, "_build_live_decision_client", lambda: object())
+    monkeypatch.setattr(live_mod, "build_live_dispatchers", lambda _deps: {})
+    monkeypatch.setattr(
+        live_mod, "_build_strategy_feedback", lambda _ledger, _tracker, _cycle_id: None
+    )
+    monkeypatch.setattr(live_mod, "_live_gate_deps", lambda **_kwargs: object())
+    monkeypatch.setattr(StateMachine, "run_cycle", stub_run_cycle)
+
+    cycle_id = CycleId("live-coverage-audit-cycle")
+    result = live_mod.run_live_cycle("seed query for coverage audit", cycle_id)
+
+    # The StateMachine ran (stubbed) — run_live_cycle returns its terminal result.
+    assert result is sentinel
+
+    # Precondition: the audit ran on the cycle's REAL resolved scope (the seed default
+    # persisted on a fresh workspace), NOT some other scope.
+    expected_scope = _resolve_cycle_domain_scope(_domain_scope_path(mock_mode=False))
+    assert "domain_scope" in captured, "verify_domain_coverage was never invoked"
+    audited_scope = captured["domain_scope"]
+    assert isinstance(audited_scope, DomainScope)
+    assert audited_scope.allowed_domains == expected_scope.allowed_domains
+
+    # Behavior: the structured event actually landed in the cycle log (chain-verified read).
+    audit = AuditQuery(runs_dir=tmp_path, ledger_db_path=tmp_path / "ledger.db")
+    coverage_events = [
+        record
+        for record in audit.by_cycle(str(cycle_id))
+        if record["event"] == "factory.validation.domain_coverage_missing"
+    ]
+    # One event per uncovered allowed domain (the empty-coverage catalog flags them all).
+    emitted_domains = {record["payload"]["domain"] for record in coverage_events}
+    assert emitted_domains == set(expected_scope.allowed_domains)
+    # The event carries the absent-from-catalog reason and the catalog version hash.
+    for record in coverage_events:
+        assert record["level"] == "warn"
+        assert record["payload"]["reason"] == "absent_from_catalog"
+        assert record["payload"]["catalog_version_hash"] == "test-catalog-version-hash"

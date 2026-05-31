@@ -34,15 +34,18 @@ from factory.artifacts import (
     _ArtifactBase,
 )
 from factory.budget import BudgetTracker
+from factory.catalog.api import DomainName, ObservableName
 from factory.ledger import Ledger, LedgerQuery
 from factory.state_machine.api import (
     QUALIFIED_TRACK_CRITERION,
     C5Context,
     C5CouncilRunner,
     C5Scheduler,
+    CrossSimCoverageReader,
 )
 from factory.state_machine.c5 import StrategyArchiveSummary
 from factory.state_machine.domain import load_domain_scope
+from factory.state_machine.expansion_criteria import CriterionEvaluation
 
 
 @pytest.fixture(autouse=True)
@@ -829,3 +832,188 @@ def test_c5_budget_directive_exceeding_aggregate_is_recorded_rejected(tmp_path: 
         assert "aggregate" in rejected.rejection_reason
         # The aggregate guard fired: the per-hypothesis cap was NOT silently raised.
         assert tracker.remaining(HypothesisId("any-hyp")).hypothesis.dollars != 1500.0
+
+
+# ==========================================================================
+# T3: the cross-simulator coverage floor (min_cross_sim_observables) — the
+# scheduler-level assembly of the SPEC §11 Phase B signal from the injected
+# catalog seam, observed at tick time via the criterion evaluation the council
+# is handed. (test_expansion_criteria.py covers the criterion GRAMMAR; these
+# cover the tick-time RECONCILIATION of catalog coverage ∩ live scope.)
+# ==========================================================================
+
+# The expansion criterion bound to the cross-sim floor signal; met iff every
+# operationally-active domain has cross-sim enabled for >=1 observable.
+_CROSS_SIM_CRITERION = "min_cross_sim_observables:>=1"
+
+
+class _StubCrossSimCoverage:
+    """An in-test double of the ``CrossSimCoverageReader`` structural Protocol.
+
+    Stands in for the live ``factory.catalog.Catalog`` so the scheduler-level assembly
+    of the cross-sim floor is driven from fixed registry projections (no catalog build).
+    ``cross_simulator_coverage`` maps a domain to its sorted cross-validatable observables
+    (a domain with none is OMITTED, matching the catalog SSOT); ``active_domains`` is the
+    set of domains the catalog hosts active entries for.
+    """
+
+    def __init__(
+        self,
+        *,
+        coverage: dict[DomainName, tuple[ObservableName, ...]],
+        active: frozenset[DomainName],
+    ) -> None:
+        self._coverage = coverage
+        self._active = active
+
+    def cross_simulator_coverage(self) -> dict[DomainName, tuple[ObservableName, ...]]:
+        return self._coverage
+
+    def active_domains(self) -> frozenset[DomainName]:
+        return self._active
+
+
+def _scope_with_cross_sim_criterion(allowed_domains: tuple[DomainName, ...]) -> DomainScope:
+    """A DomainScope over ``allowed_domains`` carrying the min_cross_sim_observables gate."""
+    return _finalize(
+        DomainScope(
+            artifact_type="DomainScope",
+            created_at=datetime.now(UTC),
+            provenance_hash="0" * 64,
+            parent_hashes=(),
+            allowed_domains=allowed_domains,
+            allowed_simulator_ids=(SimulatorId("sim_mock"),),
+            expansion_criteria=(_CROSS_SIM_CRITERION,),
+        )
+    )
+
+
+def _cross_sim_eval(
+    *,
+    allowed_domains: tuple[DomainName, ...],
+    catalog_coverage: CrossSimCoverageReader | None,
+    tmp_path: Path,
+) -> CriterionEvaluation:
+    """Tick the scheduler over the given scope + catalog seam; return the criterion's
+    evaluation as the council saw it (the observable surface for the assembled floor).
+
+    The floor is not a public scheduler attribute: the scheduler assembles it into
+    ``ExpansionSignals.cross_sim_observable_floor`` and surfaces it ONLY as the
+    ``min_cross_sim_observables`` ``CriterionEvaluation`` on the ``C5Context`` it hands the
+    council. A capturing runner records that context; ``evaluation.observed`` is the
+    assembled floor and ``evaluation.met`` the gate verdict (tri-state).
+    """
+    runner = _CapturingRunner("reject")
+    with Ledger(db_path=tmp_path / "c5.db", artifact_root=tmp_path) as ledger:
+        scheduler = C5Scheduler(
+            cadence=_CADENCE,
+            ledger=ledger,
+            domain_scope=_scope_with_cross_sim_criterion(allowed_domains),
+            council_runner=runner,
+            strategy_summaries=_SHIFT_SUMMARIES,
+            catalog_coverage=catalog_coverage,
+        )
+        scheduler.tick()
+    context = runner.context
+    assert context is not None
+    by_kind = {e.criterion.kind: e for e in context.criteria_evaluations}
+    return by_kind["min_cross_sim_observables"]
+
+
+def test_cross_sim_floor_is_zero_when_an_active_domain_has_no_cross_validatable_observable(
+    tmp_path: Path,
+) -> None:
+    """An active domain with 0 cross-validatable observables pulls the min-over-domains
+    floor to 0, so ``min_cross_sim_observables:>=1`` is NOT met (the SPEC §11 fail signal:
+    one uncovered domain must not be masked by a rich sibling)."""
+    coverage = _StubCrossSimCoverage(
+        # rich_domain has 2 cross-sim observables; bare_domain is OMITTED (has none).
+        coverage={"rich_domain": ("obs_a", "obs_b")},
+        active=frozenset({"rich_domain", "bare_domain"}),
+    )
+
+    evaluation = _cross_sim_eval(
+        allowed_domains=("rich_domain", "bare_domain"),
+        catalog_coverage=coverage,
+        tmp_path=tmp_path,
+    )
+
+    # min(2, 0) == 0 -> floor 0, below the >=1 threshold.
+    assert evaluation.observed == 0.0
+    assert evaluation.met is False
+
+
+def test_cross_sim_floor_is_at_least_one_when_every_active_domain_is_covered(
+    tmp_path: Path,
+) -> None:
+    """When every active domain has >=1 cross-validatable observable the floor is >=1 and
+    ``min_cross_sim_observables:>=1`` is met (the SPEC §11 Phase B acceptance predicate)."""
+    coverage = _StubCrossSimCoverage(
+        coverage={"d_one": ("obs_a", "obs_b"), "d_two": ("obs_c",)},
+        active=frozenset({"d_one", "d_two"}),
+    )
+
+    evaluation = _cross_sim_eval(
+        allowed_domains=("d_one", "d_two"),
+        catalog_coverage=coverage,
+        tmp_path=tmp_path,
+    )
+
+    # min(2, 1) == 1 -> floor 1, meets >=1.
+    assert evaluation.observed == 1.0
+    assert evaluation.met is True
+
+
+def test_cross_sim_floor_reconciles_out_scope_domains_absent_from_active_domains(
+    tmp_path: Path,
+) -> None:
+    """A ``DomainScope.allowed_domains`` entry that the catalog does NOT list as active is
+    reconciled OUT of the floor: it is an onboarding gap (measured elsewhere), not a
+    cross-sim floor of 0. Here the scope names an extra ``ghost_domain`` the catalog has no
+    active entries for; the floor is the min over the IN-CATALOG active domains only, so the
+    ghost does not spuriously drag the floor to 0 and the gate stays met."""
+    coverage = _StubCrossSimCoverage(
+        coverage={"live_domain": ("obs_a",)},
+        # ghost_domain is in scope but NOT active in the catalog.
+        active=frozenset({"live_domain"}),
+    )
+
+    evaluation = _cross_sim_eval(
+        allowed_domains=("live_domain", "ghost_domain"),
+        catalog_coverage=coverage,
+        tmp_path=tmp_path,
+    )
+
+    # active ∩ scope == {live_domain}; min over {1} == 1 (ghost reconciled out, not a 0).
+    assert evaluation.observed == 1.0
+    assert evaluation.met is True
+
+
+def test_cross_sim_criterion_is_unevaluable_when_no_catalog_seam_is_wired(
+    tmp_path: Path,
+) -> None:
+    """With NO catalog coverage seam (``catalog_coverage=None``) the floor is unmeasured,
+    so the criterion evaluates ``met=None`` — never silently True/False. This is the
+    against-old-behavior witness: the SAME scope+criterion that yields ``met is False`` /
+    ``met is True`` with a seam yields ``met is None`` (unevaluable) without one, proving the
+    None case is a distinct tri-state and not a coerced pass/fail."""
+    evaluation = _cross_sim_eval(
+        allowed_domains=("rich_domain", "bare_domain"),
+        catalog_coverage=None,
+        tmp_path=tmp_path,
+    )
+
+    # No bound signal this tick -> observed None, met None (tri-state unevaluable).
+    assert evaluation.observed is None
+    assert evaluation.met is None
+    # Witness that None is genuinely distinct from the met/not-met verdicts: the
+    # identical scope under a wired seam gives a boolean met (not None).
+    with_seam = _cross_sim_eval(
+        allowed_domains=("rich_domain", "bare_domain"),
+        catalog_coverage=_StubCrossSimCoverage(
+            coverage={"rich_domain": ("obs_a", "obs_b")},
+            active=frozenset({"rich_domain", "bare_domain"}),
+        ),
+        tmp_path=tmp_path,
+    )
+    assert with_seam.met is False  # boolean, NOT None — the floor WAS measured

@@ -438,6 +438,7 @@ class StateMachine:
         control_poll_seconds: float = _DEFAULT_CONTROL_POLL_SECONDS,
         control_sleep: Callable[[float], None] = time.sleep,
         strategy_feedback: CycleStrategyFeedback | None = None,
+        emitter: TelemetryEmitter | None = None,
     ) -> None:
         """Wire one cycle's orchestrator.
 
@@ -453,6 +454,17 @@ class StateMachine:
                 mock_outcomes.yaml.
             dispatchers: Explicit per-gate dispatchers (the live path, injected by
                 the operator). When given, ``mock_mode`` is ignored for dispatch.
+            emitter: The ONE per-cycle TelemetryEmitter to write
+                ``runs/<cycle-id>/cycle.jsonl`` through. The operator injects the
+                SAME emitter it bound as the process-global active emitter for the
+                cycle's pre-machine scope-coverage audit, so the audit's
+                ``factory.validation.*`` events and this machine's
+                ``factory.state_machine.*`` events flow through ONE emitter object that
+                owns the cycle's sequential writes and one in-memory hash chain (SSOT —
+                cleaner than letting the machine build its own second emitter, which would
+                re-seed validly from the sidecar tail but redundantly). When ``None`` the
+                emitter is created lazily on first ``_emit_event`` (the mock / replay /
+                unit path, which never runs that audit).
 
         Dispatcher resolution (the seam contract):
             dispatchers given      -> use them verbatim.
@@ -492,7 +504,9 @@ class StateMachine:
         self._strategy_feedback = strategy_feedback
 
         self._registry: EventRegistry = EventRegistry.build()
-        self._emitter: TelemetryEmitter | None = None
+        # The injected per-cycle emitter (the operator's single sink writer) wins;
+        # otherwise it is built lazily on first emit (mock / replay / unit path).
+        self._emitter: TelemetryEmitter | None = emitter
 
     @property
     def cycle_id(self) -> CycleId:

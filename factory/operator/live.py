@@ -115,6 +115,7 @@ from factory.state_machine.strategy_feedback import CycleStrategyFeedback
 from factory.state_machine.types import GateContext
 from factory.strategy import StrategyArchive, StrategyArchiveConfig
 from factory.strategy.archive import GeminiFlashGuideLLM
+from factory.telemetry import EventRegistry, TelemetryEmitter, set_active_emitter
 from factory.validation import verify_domain_coverage
 from factory.writer import Writer, WriterConfig
 
@@ -821,16 +822,38 @@ def run_live_cycle(
     os.environ["FACTORY_DOMAIN_SCOPE"] = str(scope_path)
     domain_scope = _resolve_cycle_domain_scope(scope_path)
 
+    # The ONE per-cycle telemetry emitter for this cycle's sink (runs/<cycle>/cycle.jsonl).
+    # It is BOTH bound as the process-global active emitter for the pre-machine coverage
+    # audit below AND injected into the StateMachine, so the audit's
+    # `factory.validation.*` events and the machine's `factory.state_machine.*` events
+    # flow through ONE writer (SSOT: one emitter object owns the cycle's sequential writes,
+    # advancing one in-memory hash chain). A separately-built emitter would re-seed validly
+    # from the sidecar tail (it is not a correctness hazard — see TelemetryEmitter.__init__),
+    # but sharing one object is the cleaner SSOT and avoids a redundant sidecar re-read.
+    # EventRegistry.build() makes it accept every module's registered event, including
+    # `factory.validation.domain_coverage_missing`.
+    emitter = TelemetryEmitter(run_dir, EventRegistry.build(), cycle_id=str(cycle_id))
+
     # Scope-level cross-simulator coverage precondition (SPEC §11 Phase B / §8): the production
     # consumer of the coverage invariant. Audit, once per cycle, that every active domain has ≥1
     # cross-validatable observable. verify_domain_coverage also emits a structured
-    # `domain_coverage_missing` telemetry event per uncovered domain (best-effort — a no-op until
-    # a sink is bound, per the spec-009 soft dependency on spec-014); the logger.warning below is
-    # the always-on loud signal so an uncovered domain is never silent. This does NOT block the
-    # cycle (SPEC §8: reweight, don't hard-fail — the per-hypothesis G4 portfolio reweights toward
-    # refinement/symmetry on its own when a cross-sim sibling is absent). The C5 expansion scheduler
-    # reads the same Catalog measurement for the `min_cross_sim_observables` criterion.
-    coverage = verify_domain_coverage(_build_catalog(), domain_scope)
+    # `domain_coverage_missing` telemetry event per uncovered domain; binding the active emitter
+    # around the audit (on THIS main thread, where the ContextVar is visible — the per-gate worker
+    # threads never see it, hence the emitter is also injected into the machine) lands that event
+    # in the cycle log. The logger.warning below is the always-on loud signal so an uncovered domain
+    # is never silent. This does NOT block the cycle (SPEC §8: reweight, don't hard-fail — the
+    # per-hypothesis G4 portfolio reweights toward refinement/symmetry on its own when a cross-sim
+    # sibling is absent). The C5 expansion scheduler reads the same Catalog measurement for the
+    # `min_cross_sim_observables` criterion.
+    set_active_emitter(emitter)
+    try:
+        coverage = verify_domain_coverage(_build_catalog(), domain_scope)
+    finally:
+        # run_live_cycle is the top of the live stack on this thread, so no emitter is
+        # bound on entry; clearing to None on exit restores that pre-audit invariant
+        # (matching every other set_active_emitter call site) — a later out-of-cycle
+        # emit degrades to a no-op rather than appending to this cycle's stale log.
+        set_active_emitter(None)
     if not coverage.fully_covered:
         logger.warning(
             "cross-simulator coverage incomplete: uncovered=%s absent=%s",
@@ -864,6 +887,9 @@ def run_live_cycle(
         ledger,
         dispatchers=dispatchers,
         strategy_feedback=_build_strategy_feedback(ledger, budget_tracker, cycle_id),
+        # The SAME emitter object the coverage audit wrote through: one writer owns the
+        # cycle's sequential writes to runs/<cycle>/cycle.jsonl, one in-memory hash chain (SSOT).
+        emitter=emitter,
     )
     return machine.run_cycle(gap)
 
