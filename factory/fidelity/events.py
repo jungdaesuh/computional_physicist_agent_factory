@@ -4,14 +4,12 @@
 # emits per tier transition. The telemetry EventRegistry.build() (spec 014) imports
 # this module's NAMESPACE + REGISTERED_EVENTS to validate emits.
 #
-# Wiring note (W5): `factory.fidelity` is not yet in telemetry's KNOWN_NAMESPACES
-# (spec 014 closes the namespace axis at code-review time via an ARCHITECTURE.md
-# amendment, like `factory.strategy` in spec 016). Until W5 adds `factory.fidelity`
-# to KNOWN_NAMESPACES, the scheduler's emits resolve to a no-op through the module-
-# global `factory.telemetry.emit` (it catches the unknown-namespace taxonomy error
-# and logs it rather than raising — callers never break on a missing sink). This
-# registry is therefore correct-but-dormant by design; no scheduler change is needed
-# when W5 opens the namespace.
+# Wiring (W5 closed): `factory.fidelity` is registered in telemetry's KNOWN_NAMESPACES
+# (spec 014 / spec 017 amendment), so the dispatching scheduler's per-tier emits are
+# validated against REGISTERED_EVENTS below and recorded to cycle.jsonl rather than
+# resolving to the unknown-namespace no-op. EventRegistry.build() imports NAMESPACE +
+# REGISTERED_EVENTS at telemetry startup; an emit of an unlisted suffix raises the
+# taxonomy violation loudly, exactly as for every other registered namespace.
 
 from __future__ import annotations
 

@@ -64,6 +64,36 @@ def test_namespace_vs_event_violation(tmp_path: Path) -> None:
     assert "unregistered event" in str(exc_info_suffix.value)
 
 
+def test_fidelity_namespace_registered_and_emittable(tmp_path: Path) -> None:
+    """factory.fidelity tier events register and reach cycle.jsonl (W5 closure, spec 017).
+
+    Before factory.fidelity joined KNOWN_NAMESPACES the scheduler's per-tier emits hit
+    the unknown-namespace no-op and were silently dropped; this proves the five suffixes
+    now resolve through the taxonomy and are written to the cycle log.
+    """
+    registry = EventRegistry.build()
+
+    assert registry.events_for("factory.fidelity") == frozenset(
+        {
+            "factory.fidelity.tier_started",
+            "factory.fidelity.tier_promoted",
+            "factory.fidelity.tier_killed",
+            "factory.fidelity.ladder_complete",
+            "factory.fidelity.ladder_warning",
+        }
+    )
+
+    emitter = TelemetryEmitter(tmp_path, registry, cycle_id="cyc-fid")
+    emitter.emit(
+        "factory.fidelity.tier_promoted",
+        {"from_tier": "SURROGATE", "to_tier": "ORACLE"},
+    )
+
+    record = json.loads((tmp_path / "cycle.jsonl").read_text().splitlines()[-1])
+    assert record["event"] == "factory.fidelity.tier_promoted"
+    assert record["payload"] == {"from_tier": "SURROGATE", "to_tier": "ORACLE"}
+
+
 def test_soft_dependency_degradation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify emit degrades to no-op without an active emitter."""
     # 1. No active emitter -> should not raise or log error, just debug log drop

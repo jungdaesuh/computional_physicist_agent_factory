@@ -85,6 +85,7 @@ KNOWN_NAMESPACES: frozenset[str] = frozenset(
         "factory.state_machine",
         "factory.artifacts",
         "factory.strategy",  # Spec 016 amendment (see note above)
+        "factory.fidelity",  # Spec 017 amendment — closes the W5 namespace axis
     }
 )
 
