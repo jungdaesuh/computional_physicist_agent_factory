@@ -1,6 +1,11 @@
 # Phase B/C Follow-Ups — Implementation Plan
 
 > Created 2026-05-30 · Owner: TBD · Branch base: `prod-readiness-rebuild` (after commit `dfacb3f`)
+>
+> **Status (2026-06-01): ✅ COMPLETE.** T1–T8 landed in `d51721c` + `bdb219d` (enforced per-domain
+> cross-sim coverage, consequential C5 retirement, `mixed`-tolerance legs, cross-domain crossover
+> lineage tag, G6 approval projection, expansion-criterion kind). Build green: `ruff` / `mypy --strict`
+> / `import-linter` 3/3 / `pytest`. The checkboxes below are ticked and retained as a historical record.
 
 ## Purpose
 
@@ -49,55 +54,55 @@ These are the gap items where the *deliverable is genuine engineering* (not rese
 ### Batch 1 — parallel (4 disjoint write-agents + 1 doc task)
 
 1. **T1 — Enforce per-active-domain cross-sim coverage** *(owner: catalog+validation cluster; SPEC §11 Phase B, §8; gap B2-G1)*
-   - [ ] Add a coverage precondition that consumes `Catalog.cross_simulator_coverage()` (`factory/catalog/api.py:977`) inside `run_portfolio` (`factory/validation/portfolio.py:559`) or a dedicated `verify_domain_coverage(catalog, domain_scope)` in `factory/validation/`.
-   - [ ] Define the policy: a `DomainScope.allowed_domains` entry with **no** cross-validatable observable is flagged LOUD (warning event + `CheckOutcome.details`) — do not silently pass. Decide block-vs-warn with reference to SPEC §8 reweighting (when cross-sim unavailable, reweight; do not hard-fail).
-   - [ ] Expose the per-domain coverage as a typed signal so T3 can consume it (return shape: `dict[DomainName, tuple[ObservableName, ...]]`).
-   - [ ] Tests: `factory/validation/tests/test_domain_coverage_invariant.py::{test_active_domain_without_coverage_is_flagged, test_all_seeded_domains_have_coverage}`.
+   - [x] Add a coverage precondition that consumes `Catalog.cross_simulator_coverage()` (`factory/catalog/api.py:977`) inside `run_portfolio` (`factory/validation/portfolio.py:559`) or a dedicated `verify_domain_coverage(catalog, domain_scope)` in `factory/validation/`.
+   - [x] Define the policy: a `DomainScope.allowed_domains` entry with **no** cross-validatable observable is flagged LOUD (warning event + `CheckOutcome.details`) — do not silently pass. Decide block-vs-warn with reference to SPEC §8 reweighting (when cross-sim unavailable, reweight; do not hard-fail).
+   - [x] Expose the per-domain coverage as a typed signal so T3 can consume it (return shape: `dict[DomainName, tuple[ObservableName, ...]]`).
+   - [x] Tests: `factory/validation/tests/test_domain_coverage_invariant.py::{test_active_domain_without_coverage_is_flagged, test_all_seeded_domains_have_coverage}`.
 
 2. **T2 — Cross-sim E2E through `run_portfolio` for the two non-quantum domains** *(same cluster as T1; gap B2-G2)*
-   - [ ] Add `factory/validation/tests/test_cross_simulator_real.py::test_run_portfolio_cross_sim_present_for_classical_and_fieldline` driving `run_portfolio` with the real seeded catalog for `classical-orbit-rk↔symplectic` and `fieldline-biotsavart↔quadrature`; assert `result.cross_simulator_present is True` and `cross_sim_comparison.agreement is True`.
-   - [ ] (Optional) one real two-solve **disagreement** through `run_portfolio` (today disagreement is stub-only).
+   - [x] Add `factory/validation/tests/test_cross_simulator_real.py::test_run_portfolio_cross_sim_present_for_classical_and_fieldline` driving `run_portfolio` with the real seeded catalog for `classical-orbit-rk↔symplectic` and `fieldline-biotsavart↔quadrature`; assert `result.cross_simulator_present is True` and `cross_sim_comparison.agreement is True`.
+   - [x] (Optional) one real two-solve **disagreement** through `run_portfolio` (today disagreement is stub-only).
 
 4. **T4 — `mixed` tolerance-kind: distinct relative+absolute legs** *(same cluster as T1; gap B2-G3)*
-   - [ ] Extend `EquivalencePair` (`factory/catalog/api.py:248`) with optional `tolerance_relative` / `tolerance_absolute`; migrate the `catalog_equivalence` sqlite schema idempotently.
-   - [ ] Fix `_split_tolerance` (`factory/validation/cross_runner.py:85`) to return both legs for `mixed` (ASME V&V 20 max-rule), falling back to the single scalar when the new fields are absent.
-   - [ ] Tests: `factory/validation/tests/test_cross_simulator_real.py::test_mixed_pair_uses_both_legs_via_runner`.
+   - [x] Extend `EquivalencePair` (`factory/catalog/api.py:248`) with optional `tolerance_relative` / `tolerance_absolute`; migrate the `catalog_equivalence` sqlite schema idempotently.
+   - [x] Fix `_split_tolerance` (`factory/validation/cross_runner.py:85`) to return both legs for `mixed` (ASME V&V 20 max-rule), falling back to the single scalar when the new fields are absent.
+   - [x] Tests: `factory/validation/tests/test_cross_simulator_real.py::test_mixed_pair_uses_both_legs_via_runner`.
 
 5. **T5 — Cross-domain crossover lineage tag** *(owner: strategy+artifacts cluster; gap C2-G5; spec 016 §open)*
-   - [ ] In `add_strategy(kind=CROSSOVER, ...)` (`factory/strategy/archive.py:450`), when parents span ≥2 domains, encode a cross-domain marker in `BehaviorDescriptor.cell_id` (string encoding — NO `Strategy`/`BehaviorDescriptor` schema change).
-   - [ ] Tests: `factory/strategy/tests/test_add_strategy_kind_invariants.py::test_cross_domain_crossover_tags_lineage`.
+   - [x] In `add_strategy(kind=CROSSOVER, ...)` (`factory/strategy/archive.py:450`), when parents span ≥2 domains, encode a cross-domain marker in `BehaviorDescriptor.cell_id` (string encoding — NO `Strategy`/`BehaviorDescriptor` schema change).
+   - [x] Tests: `factory/strategy/tests/test_add_strategy_kind_invariants.py::test_cross_domain_crossover_tags_lineage`.
 
 6. **T6 — Stamp G6 approval into the RunReport projection** *(owner: operator cluster; gap B4-G4)*
-   - [ ] In `get_live_approval_queue()` / the report-detail projection (`factory/operator/live.py:1367`), join the latest `approve` `FactoryControlEvent` so the projection surfaces `approved_by` / `approved_at` (the report artifact stays immutable with `g6_approved=False` at `factory/writer/api.py:395` — do NOT mutate the content-addressed artifact).
-   - [ ] Tests: `factory/operator/tests/test_release.py::test_projection_records_approver`.
+   - [x] In `get_live_approval_queue()` / the report-detail projection (`factory/operator/live.py:1367`), join the latest `approve` `FactoryControlEvent` so the projection surfaces `approved_by` / `approved_at` (the report artifact stays immutable with `g6_approved=False` at `factory/writer/api.py:395` — do NOT mutate the content-addressed artifact).
+   - [x] Tests: `factory/operator/tests/test_release.py::test_projection_records_approver`.
 
 7. **T7 — C5 retirement *enforcement* (suppress retired clusters at G0)** *(owner: state_machine+ledger cluster; SPEC §3.3, §7; follow-up to mistake-book Pattern 64)*
-   - [ ] **Verify the key-equality assumption first:** confirm `gap_hypothesis_fingerprint(gap)` (`factory/state_machine/gates.py:512`) == the `hypothesis_id` on `SaturatedCluster`. If not, add an explicit mapping.
-   - [ ] Persist the set of retired cluster ids when a `C5DecisionRecord` is written (source: `C5SaturatedClusterDecision.retired`) into a durable, queryable store (a `retired_clusters` table or reuse the ledger), additive — do not change `insert_entry`.
-   - [ ] Hook the G0 dedup pre-check in `StateMachine.run_cycle` (per `gates.py:419-431`) to PARK a hypothesis whose fingerprint is in the retired set, **unless** a `relitigate_if` trigger is satisfied (respect the existing `relitigate_triggers` machinery, `factory/ledger/api.py:948`).
-   - [ ] Update the in-code comments so retirement enforcement is described accurately (no overclaim, per Pattern 64).
-   - [ ] Tests: `factory/state_machine/tests/test_c5_retirement_enforcement.py::{test_retired_cluster_is_parked_at_g0, test_retired_cluster_revives_on_relitigate_trigger}`.
+   - [x] **Verify the key-equality assumption first:** confirm `gap_hypothesis_fingerprint(gap)` (`factory/state_machine/gates.py:512`) == the `hypothesis_id` on `SaturatedCluster`. If not, add an explicit mapping.
+   - [x] Persist the set of retired cluster ids when a `C5DecisionRecord` is written (source: `C5SaturatedClusterDecision.retired`) into a durable, queryable store (a `retired_clusters` table or reuse the ledger), additive — do not change `insert_entry`.
+   - [x] Hook the G0 dedup pre-check in `StateMachine.run_cycle` (per `gates.py:419-431`) to PARK a hypothesis whose fingerprint is in the retired set, **unless** a `relitigate_if` trigger is satisfied (respect the existing `relitigate_triggers` machinery, `factory/ledger/api.py:948`).
+   - [x] Update the in-code comments so retirement enforcement is described accurately (no overclaim, per Pattern 64).
+   - [x] Tests: `factory/state_machine/tests/test_c5_retirement_enforcement.py::{test_retired_cluster_is_parked_at_g0, test_retired_cluster_revives_on_relitigate_trigger}`.
 
 8. **T8 — Sync `docs/INDEX.md` status** *(owner: me/doc; trivial)*
-   - [ ] Update §2 spec/PRD status columns and §4 top-level TODO checkboxes to reflect Phase A/B/C completion (they currently show Phase-A items unchecked though A/B/C are done and green).
+   - [x] Update §2 spec/PRD status columns and §4 top-level TODO checkboxes to reflect Phase A/B/C completion (they currently show Phase-A items unchecked though A/B/C are done and green).
 
 ### Batch 2 — after Batch 1 (1 agent; depends on T1 signal + shares hub files with T7)
 
 3. **T3 — `min_cross_sim_observables` expansion-criterion kind** *(owner: state_machine+ledger cluster; gap B5-G2; SPEC §11 Phase B)*
-   - [ ] Add a `min_cross_sim_observables` kind to `_STRUCTURED_KINDS` (`factory/state_machine/expansion_criteria.py:46`) + a coverage field on `ExpansionSignals` (`:80`) + its `_signal_for_kind` branch (`:222`).
-   - [ ] Assemble the signal in `C5Scheduler.tick` from T1's per-domain coverage accessor (new ledger/catalog read).
-   - [ ] Tests: `factory/state_machine/tests/test_expansion_criteria.py::test_cross_sim_coverage_criterion_reads_coverage_signal`.
-   - [ ] **Ordering:** run after T1 (needs its coverage signal) and after T7 (both edit `state_machine/api.py` + `ledger/api.py` — avoid the same-file collision).
+   - [x] Add a `min_cross_sim_observables` kind to `_STRUCTURED_KINDS` (`factory/state_machine/expansion_criteria.py:46`) + a coverage field on `ExpansionSignals` (`:80`) + its `_signal_for_kind` branch (`:222`).
+   - [x] Assemble the signal in `C5Scheduler.tick` from T1's per-domain coverage accessor (new ledger/catalog read).
+   - [x] Tests: `factory/state_machine/tests/test_expansion_criteria.py::test_cross_sim_coverage_criterion_reads_coverage_signal`.
+   - [x] **Ordering:** run after T1 (needs its coverage signal) and after T7 (both edit `state_machine/api.py` + `ledger/api.py` — avoid the same-file collision).
 
 ## Validation Plan
 
-- [ ] Per-task targeted tests pass (paths listed above).
-- [ ] `ruff check .` clean.
-- [ ] `mypy --strict factory/` clean.
-- [ ] `lint-imports` → 3 contracts kept, 0 broken (esp. after T3/T7 touch the ledger — spec-012 "Evidence Ledger accessed only via typed API").
-- [ ] `python -m pytest factory/ -q` green (currently 1085 passed / 1 skipped — must not regress).
-- [ ] T4/T1 artifact/schema changes: hash-stability + back-compat of any touched schema (regenerate `docs/schemas/*` if an artifact field changes; assert existing fixtures still `verify_self()`).
-- [ ] Crucible adversarial pass on the combined diff before merge (reviewer-until-PASS).
+- [x] Per-task targeted tests pass (paths listed above).
+- [x] `ruff check .` clean.
+- [x] `mypy --strict factory/` clean.
+- [x] `lint-imports` → 3 contracts kept, 0 broken (esp. after T3/T7 touch the ledger — spec-012 "Evidence Ledger accessed only via typed API").
+- [x] `python -m pytest factory/ -q` green (currently 1085 passed / 1 skipped — must not regress).
+- [x] T4/T1 artifact/schema changes: hash-stability + back-compat of any touched schema (regenerate `docs/schemas/*` if an artifact field changes; assert existing fixtures still `verify_self()`).
+- [x] Crucible adversarial pass on the combined diff before merge (reviewer-until-PASS).
 
 ## Risks and Mitigations
 
@@ -114,12 +119,12 @@ These are the gap items where the *deliverable is genuine engineering* (not rese
 
 ## Completion Criteria
 
-- [ ] T1 enforced with a test proving an uncovered active domain is flagged, and all 3 seeded domains pass.
-- [ ] T2 proves cross-sim E2E through `run_portfolio` for classical-dynamics + plasma-fieldline.
-- [ ] T7 parks a retired cluster at G0 and revives it on a `relitigate_if` trigger (both tested); comments accurate.
-- [ ] T3/T4/T5/T6 land with targeted tests; latent edges closed.
-- [ ] `docs/INDEX.md` reflects A/B/C completion.
-- [ ] Full suite green; Crucible PASS on the combined diff.
+- [x] T1 enforced with a test proving an uncovered active domain is flagged, and all 3 seeded domains pass.
+- [x] T2 proves cross-sim E2E through `run_portfolio` for classical-dynamics + plasma-fieldline.
+- [x] T7 parks a retired cluster at G0 and revives it on a `relitigate_if` trigger (both tested); comments accurate.
+- [x] T3/T4/T5/T6 land with targeted tests; latent edges closed.
+- [x] `docs/INDEX.md` reflects A/B/C completion.
+- [x] Full suite green; Crucible PASS on the combined diff.
 
 ## Open Questions
 

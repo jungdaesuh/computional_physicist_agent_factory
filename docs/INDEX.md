@@ -6,7 +6,9 @@ A local root `../computational_physicist_factory.md`, if present, is reference/p
 
 > **Status legend:** ☐ not started · ◐ in progress · ☑ complete · ⊘ deferred to later phase
 >
-> **Rollout status (2026-05-30, branch `prod-readiness-rebuild`):** SPEC §11 Phase **A + B + C** are implemented and green — `ruff` clean, `mypy --strict` clean (503 files), `import-linter` 3/3 contracts kept, full `pytest` suite green. `☑` below means the module is implemented, type-clean, and covered by that green suite. Remaining work is **not** code in these specs: the open-research carve-outs **C1** (autonomous NL-from-documentation onboarding) and **C2** (cross-domain code-gen generalization) stay stubs (SPEC §5.4, §13); growing the catalog to ~30 manifests and the arXiv upload are operational/human actions (SPEC §13, §4 G6). See `docs/phase_bc_followups_implementation_plan.md`.
+> **Rollout status (2026-05-30, branch `prod-readiness-rebuild`):** SPEC §11 Phase **A + B + C** are implemented and green — `ruff` clean, `mypy --strict` clean (503 files), `import-linter` 3/3 contracts kept, full `pytest` suite green. `☑` below means the module is implemented, type-clean, and covered by that green suite. Remaining work is **not** code in these specs: the open-research carve-outs **C1** (autonomous NL-from-documentation onboarding) and **C2** (cross-domain code-gen generalization) stay stubs (SPEC §5.4, §13); growing the catalog to ~30 manifests and the arXiv upload are operational/human actions (SPEC §13, §4 G6). See `docs/phase_bc_followups_implementation_plan.md` and `docs/full_implementation_plan.md`.
+>
+> **Per-spec checklists are historical.** The `## TODO Checklist` section inside each `specs/NNN-*.md` is the original build log and is **not** kept in sync — its `- [ ]` boxes predate completion. The **canonical** per-spec status is the ☑ in the §2 table below; remaining engineering streams live in `docs/full_implementation_plan.md`. Boxes describing open-research carve-outs (C1/C2) or later-phase items intentionally stay unchecked rather than being mass-ticked without per-item evidence.
 
 ---
 
