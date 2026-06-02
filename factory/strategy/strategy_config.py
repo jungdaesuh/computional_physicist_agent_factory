@@ -100,3 +100,22 @@ class StrategyArchiveConfig:
 
         if self.llm_max_concurrency <= 0:
             raise SurpriseInvariantViolation("llm_max_concurrency must be strictly positive.")
+
+    @classmethod
+    def phase_b(cls) -> StrategyArchiveConfig:
+        """Canonical Phase-B archive config (spec 016 §3 / FIX_PLAN §26.2).
+
+        Phase B promotes the three fields the spec calls out off their Phase-A defaults:
+        ``surprise_mode="graded"`` (Dirichlet-KL belief shifts, finer than binary),
+        ``cross_run_transfer_k=8`` (seed a new run with a sibling run's top-8 priors), and
+        ``parallel_lineages_k=4`` (> 1 activates MAP-Elites cell-first lineage selection). The
+        lineage count is operator-tunable (spec 016 §open leaves it a config flip); 4 is a sane
+        default — tune with ``dataclasses.replace``. Every other field keeps its Phase-A
+        canonical value, and ``cls(...)`` re-runs ``__post_init__`` so the convex-combination +
+        range invariants are enforced for the preset exactly as for a hand-built config.
+        """
+        return cls(
+            surprise_mode="graded",
+            parallel_lineages_k=4,
+            cross_run_transfer_k=8,
+        )

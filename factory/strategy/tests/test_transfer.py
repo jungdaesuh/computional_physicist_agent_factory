@@ -9,6 +9,8 @@ from collections.abc import Generator
 
 import pytest
 
+from factory.strategy.archive import StrategyArchive
+from factory.strategy.strategy_config import StrategyArchiveConfig
 from factory.strategy.transfer import transfer_priors_from
 
 
@@ -77,3 +79,54 @@ def test_transfer_priors_from_success(db_conn: sqlite3.Connection) -> None:
     assert row[1] == 2
     assert row[2] == "transferred_from_exp_1"
     assert row[3] is None  # Reward EMA is zeroed/NULL
+
+
+def test_archive_transfer_priors_carries_top_k_through_public_method() -> None:
+    """StrategyArchive.transfer_priors_from imports the top-K sibling priors with reset EMAs.
+
+    The bare ``transfer_priors_from`` SQL is covered above; this drives the PUBLIC archive
+    method end-to-end (the path production takes when ``config.cross_run_transfer_k > 0``) over
+    the REAL archive schema, exercising the top-K ``LIMIT`` + ``reward_ema``-DESC ordering the
+    single-row test cannot.
+    """
+    conn = sqlite3.connect(":memory:")
+    try:
+        source = StrategyArchive(
+            config=StrategyArchiveConfig.phase_b(),
+            conn=conn,
+            guide_llm=None,
+            experiment_id=1,
+            problem_id="source-run",
+        )
+        # Only ``reward_ema``-non-NULL rows are eligible to transfer; seed three rewarded
+        # lineages with distinct rewards so the top-K cut is observable.
+        for sha, reward in (("shaHi", 0.9), ("shaMid", 0.5), ("shaLo", 0.1)):
+            source.conn.execute(
+                """INSERT INTO strategies
+                       (sha, experiment_id, summary, summary_md, kind, provenance,
+                        reward_ema, feasible_count, visits)
+                   VALUES (?, 1, ?, ?, 'novel', 'agent_authored', ?, 1, 1)""",
+                (sha, f"summary {sha}", f"# {sha}", reward),
+            )
+        conn.commit()
+
+        dest = StrategyArchive(
+            config=StrategyArchiveConfig.phase_b(),
+            conn=conn,
+            guide_llm=None,
+            experiment_id=2,
+            problem_id="dest-run",
+        )
+        dest.transfer_priors_from(source_experiment_id=1, k=2)
+
+        imported = conn.execute(
+            "SELECT sha, provenance, reward_ema FROM strategies WHERE experiment_id = 2"
+        ).fetchall()
+        # Only the top-2 by reward_ema DESC cross over; the lowest-reward lineage is left behind.
+        assert {row[0] for row in imported} == {"shaHi", "shaMid"}
+        # Each imported lineage starts cold: provenance prefixed, reward EMA reset to NULL.
+        for _sha, provenance, reward_ema in imported:
+            assert provenance == "transferred_from_exp_1"
+            assert reward_ema is None
+    finally:
+        conn.close()
