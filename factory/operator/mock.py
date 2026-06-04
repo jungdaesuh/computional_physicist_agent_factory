@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 
 from factory.artifacts import HypothesisId, SimulatorId
 from factory.artifacts.results import (
-    CheckOutcome,
     CouncilId,
     CouncilVerdict,
     DissentEntry,
@@ -19,8 +18,8 @@ from factory.artifacts.results import (
     RunReport,
     SurrogateProbeResult,
     UncertaintyBlock,
-    ValidationResult,
 )
+from factory.literature import fixture_seed_work_id, load_fixture_works, rank_papers
 from factory.operator.responses import (
     ActiveCycleInfo,
     CatalogDetailResponse,
@@ -33,6 +32,9 @@ from factory.operator.responses import (
     GatePipelineResponse,
     LedgerDetailResponse,
     LedgerSearchResponse,
+    LiteratureGraphEdge,
+    LiteraturePaperNode,
+    LiteratureRunResponse,
     MissionControlResponse,
     ProvenanceResponse,
     RecentVerdictInfo,
@@ -46,6 +48,12 @@ logger = logging.getLogger("factory.operator.mock")
 
 _ZERO_HASH = "0" * 64
 _MOCK_TIME = datetime(2026, 5, 23, 16, 0, 0, tzinfo=UTC)
+_MOCK_COUNCIL_LINEUP: tuple[tuple[str, PersonaName], ...] = (
+    ("openai/gpt-5.5", PersonaName.PESSIMIST),
+    ("anthropic/claude-opus-4.7", PersonaName.VISIONARY),
+    ("google/gemini-3.1-pro-preview", PersonaName.PESSIMIST),
+    ("x-ai/grok-4.3", PersonaName.PRAGMATIST),
+)
 
 
 def get_mock_mission_control() -> MissionControlResponse:
@@ -54,10 +62,20 @@ def get_mock_mission_control() -> MissionControlResponse:
         cycle_id="mock-cycle-1",
         hypothesis_id="H-STELLA-001",
         title="Quark-Gluon Plasma Dynamics under DESC optimization",
-        current_gate="G3 — Surrogate",
+        current_gate="G4 — Validation",
         elapsed_seconds=1204.5,
         cost_usd=12.45,
-        gate_states=("passed", "passed", "passed", "running", "pending", "pending", "pending"),
+        gate_states=(
+            "passed",
+            "passed",
+            "passed",
+            "passed",
+            "passed",
+            "qualified",
+            "running",
+            "pending",
+            "pending",
+        ),
     )
     verdict = RecentVerdictInfo(
         timestamp=_MOCK_TIME,
@@ -96,7 +114,8 @@ def get_mock_cycle_detail(cycle_id: str) -> CycleDetailResponse:
         logs=(
             "[2026-05-23T16:00:00] Initializing cycle mock-cycle-1...\n"
             "[2026-05-23T16:05:00] Gate G1 passed.\n"
-            "[2026-05-23T16:10:00] Running gate G3 surrogate pre-screening..."
+            "[2026-05-23T16:10:00] Gate G3 escalated an OOD surrogate candidate.\n"
+            "[2026-05-23T16:12:00] Running gate G4 validation portfolio..."
         ),
         artifacts={"GapCandidate.json": _ZERO_HASH, "HypothesisSpec.json": _ZERO_HASH},
     )
@@ -110,8 +129,8 @@ def get_mock_gate_pipeline(cycle_id: str) -> GatePipelineResponse:
         {"name": "G1.5 — Simulability", "status": "passed", "duration": 22.0},
         {"name": "G2 — Worthiness", "status": "passed", "duration": 180.0},
         {"name": "G2.5 — Tractability", "status": "passed", "duration": 45.0},
-        {"name": "G3 — Surrogate", "status": "running", "duration": 15.0},
-        {"name": "G4 — Validation", "status": "pending", "duration": 0.0},
+        {"name": "G3 — Surrogate", "status": "qualified", "duration": 15.0},
+        {"name": "G4 — Validation", "status": "running", "duration": 0.0},
         {"name": "G5 — Interpretation", "status": "pending", "duration": 0.0},
         {"name": "G6 — Human", "status": "pending", "duration": 0.0},
     )
@@ -123,7 +142,7 @@ def get_mock_gate_pipeline(cycle_id: str) -> GatePipelineResponse:
 def get_mock_verdict(session_id: str) -> VerdictDetailResponse:
     """Return mock verdict payload."""
     dissent = DissentEntry(
-        model_id="anthropic/claude-opus-4.7",
+        model_id="google/gemini-3.1-pro-preview",
         persona=PersonaName.PESSIMIST,
         view="reject",
         rationale="Uncertainty quantification method fails to bound edge cases.",
@@ -135,11 +154,8 @@ def get_mock_verdict(session_id: str) -> VerdictDetailResponse:
         parent_hashes=(),
         council_id=CouncilId.C1_WORTHINESS,
         question="Is Quark-Gluon Plasma Dynamics worthy of C1 gate?",
-        model_lineup=("openai/gpt-5.5", "anthropic/claude-opus-4.7"),
-        persona_assignment={
-            "openai/gpt-5.5": PersonaName.VISIONARY,
-            "anthropic/claude-opus-4.7": PersonaName.PESSIMIST,
-        },
+        model_lineup=tuple(model_id for model_id, _persona in _MOCK_COUNCIL_LINEUP),
+        persona_assignment=dict(_MOCK_COUNCIL_LINEUP),
         chairman_model="openai/gpt-5.5",
         majority_view="Approved. The proposed model scales well and shows convergence.",
         preserved_dissents=(dissent,),
@@ -230,6 +246,14 @@ def get_mock_ledger_detail(entry_id: str) -> LedgerDetailResponse:
     return LedgerDetailResponse(stale=False, served_at=datetime.now(UTC), entry=entry)
 
 
+def get_mock_inspect_entries(hypothesis_id: str) -> tuple[EvidenceLedgerEntry, ...]:
+    """Return fixture-backed inspect rows for the canonical mock hypothesis."""
+    fixture_hypothesis_id = "H-STELLA-001"
+    if not fixture_hypothesis_id.startswith(hypothesis_id):
+        return ()
+    return (_create_mock_ledger_entry(fixture_hypothesis_id),)
+
+
 def _create_mock_report(report_id: str) -> RunReport:
     return RunReport(
         artifact_type="RunReport",
@@ -300,9 +324,13 @@ def get_mock_settings() -> SettingsResponse:
             "per_hypothesis_cap_usd": 50.0,
         },
         rate_limits={"requests_per_minute": 300.0, "daily_token_headroom": 9_500_000.0},
-        active_lineup=(
-            {"model_id": "openai/gpt-5.5", "persona": "visionary", "enabled": True},
-            {"model_id": "anthropic/claude-opus-4.7", "persona": "pessimist", "enabled": True},
+        active_lineup=tuple(
+            {
+                "model_id": model_id,
+                "persona": persona.value,
+                "enabled": True,
+            }
+            for model_id, persona in _MOCK_COUNCIL_LINEUP
         ),
     )
 
@@ -331,52 +359,97 @@ def get_mock_cycle_execution(cycle_id: str) -> CycleExecutionResponse:
         surrogate_model_id="cold-start-knn",
         feature_vector_hash="mock",
     )
-    validation = ValidationResult(
-        artifact_type="ValidationResult",
-        created_at=_MOCK_TIME,
-        provenance_hash=_ZERO_HASH,
-        parent_hashes=(),
-        hypothesis_id=HypothesisId("H-STELLA-001"),
-        experiment_spec_hash=_ZERO_HASH,
-        per_check_outcomes=(
-            CheckOutcome(
-                check_name="conservation",
-                passed=True,
-                residual=1e-9,
-                tolerance=1e-6,
-                skipped=False,
-                rationale=None,
-            ),
-            CheckOutcome(
-                check_name="observable_finiteness",
-                passed=True,
-                residual=0.0,
-                tolerance=0.0,
-                skipped=False,
-                rationale=None,
-            ),
-            CheckOutcome(
-                check_name="cross_simulator",
-                passed=True,
-                residual=None,
-                tolerance=1e-2,
-                skipped=True,
-                rationale="no secondary simulator available; weight shifted to other checks",
-            ),
-        ),
-        residuals={"conservation": 1e-9},
-        tolerances={"conservation": 1e-6},
-        cross_simulator_comparison=None,
-        reweighted_for_missing_cross_sim=True,
-        overall_verdict="pass",
-        input_hashes_used=(_ZERO_HASH,),
-    )
     return CycleExecutionResponse(
         stale=False,
         served_at=datetime.now(UTC),
         cycle_id=cycle_id,
         surrogate_probe=probe,
-        validation=validation,
+        validation=None,
+    )
+
+
+def get_mock_literature_run(run_id: str) -> LiteratureRunResponse:
+    """Return the deterministic OpenAlex fixture graph for the literature screen."""
+    works = tuple(load_fixture_works().values())
+    ranked = rank_papers(works, seed_query="QI stellarator coil simplicity")
+    role_by_work_id = {ranked_paper.work_id: ranked_paper.role.value for ranked_paper in ranked}
+    nodes = tuple(
+        LiteraturePaperNode(
+            work_id=work.work_id,
+            title=work.title,
+            authors=tuple(author.name for author in work.authors),
+            publication_year=work.publication_year,
+            citation_count=work.citation_count,
+            role=role_by_work_id.get(work.work_id, "leaf"),
+            is_open_access=work.is_open_access,
+        )
+        for work in works
+    )
+    present = {work.work_id for work in works}
+    edges = tuple(
+        edge
+        for work in works
+        for edge in _mock_literature_edges(work.work_id, work.referenced_work_ids, present)
+    ) + tuple(
+        edge
+        for work in works
+        for edge in _mock_literature_related_edges(work.work_id, work.related_work_ids, present)
+    )
+    promoted = tuple(ranked_paper.work_id for ranked_paper in ranked[:3])
+    return LiteratureRunResponse(
+        stale=False,
+        served_at=datetime.now(UTC),
+        run_id=run_id,
+        seed_query="QI stellarator coil simplicity",
+        seed_work_ids=(fixture_seed_work_id(),),
+        policy={
+            "max_depth": 2,
+            "branch_factor": 10,
+            "require_open_access": True,
+            "max_nodes": 500,
+            "max_pages": 5,
+            "wall_clock_seconds": 120.0,
+            "promote_top_k_to_paper_store": 3,
+        },
+        nodes=nodes,
+        edges=edges,
+        promoted_work_ids=promoted,
+        stats={
+            "works": len(nodes),
+            "edges": len(edges),
+            "traversal_runs": 1,
+            "run_id": run_id,
+            "visited_count": len(nodes),
+            "accepted_count": len(nodes),
+        },
+    )
+
+
+def _mock_literature_edges(
+    source_work_id: str, target_work_ids: tuple[str, ...], present: set[str]
+) -> tuple[LiteratureGraphEdge, ...]:
+    return tuple(
+        LiteratureGraphEdge(
+            source_work_id=source_work_id,
+            target_work_id=target_work_id,
+            edge_kind="backward",
+        )
+        for target_work_id in target_work_ids
+        if target_work_id in present
+    )
+
+
+def _mock_literature_related_edges(
+    source_work_id: str, target_work_ids: tuple[str, ...], present: set[str]
+) -> tuple[LiteratureGraphEdge, ...]:
+    return tuple(
+        LiteratureGraphEdge(
+            source_work_id=source_work_id,
+            target_work_id=target_work_id,
+            edge_kind="related",
+        )
+        for target_work_id in target_work_ids
+        if target_work_id in present
     )
 
 

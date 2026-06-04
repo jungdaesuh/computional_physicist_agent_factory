@@ -59,7 +59,7 @@ from factory.catalog.api import Catalog, EntryStatus
 from factory.council.cli import load_lineup
 from factory.council.deliberation import Council
 from factory.ledger.api import Ledger, LedgerQuery
-from factory.literature import PaperStore
+from factory.literature import OpenAlexGraphStore, PaperStore, rank_papers
 from factory.llm_client import DecisionClient, OpenRouterClient, RateLimitedDecisionClient
 from factory.llm_client.limiter import PAID_TIER
 from factory.operator.errors import (
@@ -67,6 +67,7 @@ from factory.operator.errors import (
     CycleNotFound,
     PathTraversalRejected,
 )
+from factory.operator.mock import get_mock_inspect_entries
 from factory.operator.process_registry import (
     RunAlreadyActive,
     build_run_command,
@@ -86,6 +87,9 @@ from factory.operator.responses import (
     GatePipelineResponse,
     LedgerDetailResponse,
     LedgerSearchResponse,
+    LiteratureGraphEdge,
+    LiteraturePaperNode,
+    LiteratureRunResponse,
     MissionControlResponse,
     ProvenanceResponse,
     ReadinessCheck,
@@ -149,6 +153,8 @@ _DEFAULT_COUNCIL_COST_CAP_USD: float = 25.0
 # Upper bound on the number of cycle.jsonl tail lines returned as `logs`. Caps the
 # response size and memory of GET /api/cycles/{id} regardless of on-disk log growth.
 _MAX_CYCLE_LOG_LINES: int = 2000
+_LATEST_LITERATURE_RUN_ID: str = "latest"
+_PROMOTE_TOP_K_POLICY_KEY: str = "promote_top_k_to_paper_store"
 
 # Subtree under runs/ that holds mutation side effects produced in mock mode. The "_"
 # prefix keeps it out of the live cycle scanner (_iter_cycle_dirs ignores "_"-prefixed
@@ -898,13 +904,15 @@ def run_mock_cycle(cycle_id: CycleId, *, seed_query: str = "mock seed") -> Evide
     """Drive ONE cycle through the StateMachine in mock mode (no network, no LLM).
 
     Identical wiring to ``run_live_cycle`` minus the live collaborators: the
-    StateMachine builds its mock dispatchers from ``mock_outcomes.yaml`` (W2-C), the
-    ledger uses an in-memory db, and the cycle writes the same on-disk layout
-    (MANIFEST.json / cycle.jsonl / artifacts) the read projections consume. Mock
-    cycles land under the isolated mock workspace, never the real runs/ tree.
+    StateMachine builds its mock dispatchers from ``mock_outcomes.yaml`` (W2-C), and
+    writes the same on-disk layout (MANIFEST.json / cycle.jsonl / artifacts) the read
+    projections consume. The ledger is durable inside the isolated mock workspace so
+    follow-up operator commands (notably ``factory --mock-mode inspect``) can inspect
+    ids emitted by ``factory --mock-mode start`` without touching the real runs/ tree.
     """
     logger.info("run_mock_cycle(cycle_id=%s)", cycle_id)
     runs_dir = mutation_runs_dir(mock_mode=True)
+    runs_dir.mkdir(parents=True, exist_ok=True)
     run_dir = runs_dir / str(cycle_id)
     gap = _seed_gap_candidate(seed_query)
     hypothesis_id = gap_hypothesis_fingerprint(gap)
@@ -914,7 +922,6 @@ def run_mock_cycle(cycle_id: CycleId, *, seed_query: str = "mock seed") -> Evide
         db_path=runs_dir / "ledger.db",
         cycle_id=cycle_id,
         artifact_root=runs_dir,
-        mock_mode=True,
     )
     machine = StateMachine(cycle_id, domain_scope, budget, run_dir, ledger, mock_mode=True)
     return machine.run_cycle(gap)
@@ -1366,11 +1373,38 @@ def inspect_hypothesis(hypothesis_id: str, *, mock_mode: bool) -> list[EvidenceL
     hypothesis (a hypothesis may close more than once across re-litigation).
     """
     runs_dir = mutation_runs_dir(mock_mode=mock_mode)
-    # In mock mode the Ledger is an in-memory db (no real file), so a fresh-checkout
-    # `factory --mock-mode inspect` resolves cleanly to an empty ledger (-> CycleNotFound)
-    # instead of failing to open a nonexistent file.
-    ledger = Ledger(db_path=runs_dir / "ledger.db", artifact_root=runs_dir, mock_mode=mock_mode)
+    ledger_db = runs_dir / "ledger.db"
+    if mock_mode and ledger_db.exists():
+        try:
+            return _inspect_ledger(ledger_db, runs_dir, hypothesis_id)
+        except CycleNotFound:
+            pass
+    elif not mock_mode:
+        return _inspect_ledger(ledger_db, runs_dir, hypothesis_id)
 
+    if mock_mode:
+        fixture_entries = list(get_mock_inspect_entries(hypothesis_id))
+        if fixture_entries:
+            return fixture_entries
+
+    raise CycleNotFound(f"No ledger entry for hypothesis {hypothesis_id!r}.")
+
+
+def _inspect_ledger(
+    ledger_db: Path, artifact_root: Path, hypothesis_id: str
+) -> list[EvidenceLedgerEntry]:
+    """Resolve an exact or prefix hypothesis id against one durable ledger."""
+    ledger = Ledger(db_path=ledger_db, artifact_root=artifact_root)
+    try:
+        return _resolve_hypothesis_entries(ledger, hypothesis_id)
+    finally:
+        ledger.close()
+
+
+def _resolve_hypothesis_entries(
+    ledger: Ledger, hypothesis_id: str
+) -> list[EvidenceLedgerEntry]:
+    """Resolve a hypothesis id using the operator inspect ambiguity contract."""
     exact = ledger.get_by_id(HypothesisId(hypothesis_id))
     if exact:
         return exact
@@ -1465,6 +1499,152 @@ def get_live_approval_queue() -> G6QueueResponse:
         served_at=datetime.datetime.now(UTC),
         pending_reports=tuple(pending),
     )
+
+
+def get_live_literature_run(run_id: str) -> LiteratureRunResponse:
+    """Screen 10: Live Literature Discovery / OpenAlex graph projection."""
+    logger.info("get_live_literature_run(run_id=%s) called", run_id)
+    run_id = safe_path_segment(run_id, kind="literature_run_id")
+    if run_id == _LATEST_LITERATURE_RUN_ID:
+        latest = _latest_literature_run_candidate(runs_root())
+        if latest is None:
+            raise ValueError("No literature runs found")
+        graph_db, resolved_run_id = latest
+        return _literature_response_from_graph(graph_db, resolved_run_id)
+
+    for graph_db in _literature_graph_candidates(runs_root(), run_id):
+        store = OpenAlexGraphStore(graph_db)
+        try:
+            record = store.run_record(run_id)
+            if record is None and graph_db.parent.name == run_id:
+                latest_run_id = store.latest_run_id()
+                record = store.run_record(latest_run_id) if latest_run_id is not None else None
+            if record is not None:
+                return _literature_response(
+                    store, record.run_id, record.seed_work_ids, record.policy
+                )
+        finally:
+            store.close()
+    raise ValueError(f"Literature run {run_id} not found")
+
+
+def _literature_graph_candidates(runs_dir: Path, run_id: str) -> Iterator[Path]:
+    """Yield existing graph stores that may contain ``run_id``."""
+    direct = runs_dir / run_id / "graph.sqlite"
+    if direct.is_file():
+        yield direct
+    for graph_db in _all_literature_graph_candidates(runs_dir):
+        if graph_db != direct and graph_db.is_file():
+            yield graph_db
+
+
+def _all_literature_graph_candidates(runs_dir: Path) -> Iterator[Path]:
+    """Yield every cycle-level literature graph store under the runs workspace."""
+    for graph_db in sorted(runs_dir.glob("*/graph.sqlite")):
+        if graph_db.is_file():
+            yield graph_db
+
+
+def _latest_literature_run_candidate(runs_dir: Path) -> tuple[Path, str] | None:
+    """Return the graph path and run id for the most recent stored traversal."""
+    latest_graph_db: Path | None = None
+    latest_run_id: str | None = None
+    latest_started_at: str | None = None
+    for graph_db in _all_literature_graph_candidates(runs_dir):
+        store = OpenAlexGraphStore(graph_db)
+        try:
+            run_id = store.latest_run_id()
+            if run_id is None:
+                continue
+            record = store.run_record(run_id)
+            if record is None:
+                continue
+            if latest_started_at is None or (record.started_at, record.run_id) > (
+                latest_started_at,
+                latest_run_id or "",
+            ):
+                latest_graph_db = graph_db
+                latest_run_id = record.run_id
+                latest_started_at = record.started_at
+        finally:
+            store.close()
+    if latest_graph_db is None or latest_run_id is None:
+        return None
+    return latest_graph_db, latest_run_id
+
+
+def _literature_response_from_graph(graph_db: Path, run_id: str) -> LiteratureRunResponse:
+    store = OpenAlexGraphStore(graph_db)
+    try:
+        record = store.run_record(run_id)
+        if record is None:
+            raise ValueError(f"Literature run {run_id} not found")
+        return _literature_response(store, record.run_id, record.seed_work_ids, record.policy)
+    finally:
+        store.close()
+
+
+def _literature_response(
+    store: OpenAlexGraphStore,
+    run_id: str,
+    seed_work_ids: tuple[str, ...],
+    policy: dict[str, str | int | float | bool | None],
+) -> LiteratureRunResponse:
+    """Project a verified graph-store traversal into the operator response schema."""
+    works = store.ranked_works(run_id)
+    seed_query = ", ".join(seed_work_ids)
+    ranked = rank_papers(works, seed_query=seed_query)
+    role_by_work_id = {ranked_paper.work_id: ranked_paper.role.value for ranked_paper in ranked}
+    return LiteratureRunResponse(
+        stale=False,
+        served_at=datetime.datetime.now(UTC),
+        run_id=run_id,
+        seed_query=seed_query,
+        seed_work_ids=seed_work_ids,
+        policy=policy,
+        nodes=tuple(
+            LiteraturePaperNode(
+                work_id=work.work_id,
+                title=work.title,
+                authors=tuple(author.name for author in work.authors),
+                publication_year=work.publication_year,
+                citation_count=work.citation_count,
+                role=role_by_work_id.get(work.work_id, "leaf"),
+                is_open_access=work.is_open_access,
+            )
+            for work in works
+        ),
+        edges=tuple(
+            LiteratureGraphEdge(
+                source_work_id=edge.source_work_id,
+                target_work_id=edge.target_work_id,
+                edge_kind=_literature_edge_kind(edge.edge_kind),
+            )
+            for edge in store.edges_for_run(run_id)
+        ),
+        promoted_work_ids=tuple(work.work_id for work in works[:_promote_top_k(policy)]),
+        stats=store.summary(run_id),
+    )
+
+
+def _promote_top_k(policy: dict[str, str | int | float | bool | None]) -> int:
+    raw = policy.get(_PROMOTE_TOP_K_POLICY_KEY)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(
+            f"Literature traversal policy {_PROMOTE_TOP_K_POLICY_KEY!r} "
+            "must be a non-negative integer"
+        )
+    return raw
+
+
+def _literature_edge_kind(value: str) -> Literal["backward", "forward", "related"]:
+    if value == "backward":
+        return "backward"
+    if value == "forward":
+        return "forward"
+    if value == "related":
+        return "related"
+    raise ValueError(f"Unexpected literature edge kind: {value}")
 
 
 def get_live_settings() -> SettingsResponse:

@@ -15,7 +15,8 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal
 
@@ -159,6 +160,30 @@ def _apply_global_flags(args: argparse.Namespace) -> None:
 
     level = logging.DEBUG if verbose else (logging.ERROR if quiet else logging.INFO)
     logging.getLogger("factory.operator").setLevel(level)
+
+
+@contextmanager
+def _scoped_global_flags(args: argparse.Namespace) -> Iterator[None]:
+    """Apply env-backed global flags for one CLI invocation, then restore them."""
+    previous_config_dir = os.environ.get("FACTORY_CONFIG_DIR")
+    previous_mock = os.environ.get("FACTORY_MOCK")
+    config_changed = getattr(args, "config_dir", None) is not None
+    mock_changed = bool(getattr(args, "mock_mode", False))
+    try:
+        _apply_global_flags(args)
+        yield
+    finally:
+        if config_changed:
+            _restore_env_var("FACTORY_CONFIG_DIR", previous_config_dir)
+        if mock_changed:
+            _restore_env_var("FACTORY_MOCK", previous_mock)
+
+
+def _restore_env_var(name: str, value: str | None) -> None:
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
 
 
 def _emit(payload: dict[str, object], *, output_format: str, text: str, quiet: bool) -> None:
@@ -330,7 +355,7 @@ def _start_mock(cycles: int, *, multi_cycle: bool, output_format: str) -> None:
         if not _honor_control_gate(stop, mock_mode=True, output_format=output_format):
             break
         cycle_id = new_cycle_id("mock-cycle")
-        entry = run_mock_cycle(cycle_id)
+        entry = run_mock_cycle(cycle_id, seed_query=f"mock seed {cycle_id}")
         _print_cycle_complete(cycle_id, entry, output_format=output_format)
         scheduler.tick()
 
@@ -991,8 +1016,8 @@ def _dispatch(args: argparse.Namespace) -> int:
     mock_mode = _resolve_mock_mode(args)
     actor = _operator_username()
     try:
-        _apply_global_flags(args)
-        code: int = handler(args)
+        with _scoped_global_flags(args):
+            code: int = handler(args)
     except (OperatorError, BudgetError) as exc:
         append_operator_event(
             event="command", actor=actor, outcome="error", mock_mode=mock_mode,
@@ -1243,8 +1268,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         # exit codes. The handler owns any streaming-specific audit record, such as
         # a rejected bind attempt.
         try:
-            _apply_global_flags(args)
-            handler(args)
+            with _scoped_global_flags(args):
+                handler(args)
         except (OperatorError, BudgetError) as exc:
             _print_operator_error(args.command, exc, quiet=getattr(args, "quiet", False))
             return _exit_code_for(exc)

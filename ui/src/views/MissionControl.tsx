@@ -316,6 +316,8 @@ export const MissionControl: React.FC = () => {
             bgColor = THEME.colors.status.failed;
           } else if (status === 'running') {
             bgColor = THEME.colors.status.running;
+          } else if (status === 'qualified') {
+            bgColor = THEME.colors.status.qualified;
           } else if (status === 'dissent' || status === 'parked') {
             bgColor = THEME.colors.status.dissent;
           }
@@ -495,9 +497,11 @@ export const MissionControl: React.FC = () => {
           }}
         >
           {data?.active_cycles.map((cycle) => (
-            <div
+            <button
               key={cycle.cycle_id}
+              type="button"
               className="surface-1 hover-elevate"
+              aria-label={`Open cycle ${cycle.cycle_id}`}
               onClick={() => {
                 logUIAction('MissionControl', 'navigate_to_cycle', { id: cycle.cycle_id });
                 navigate(`/cycle/${cycle.cycle_id}`);
@@ -510,6 +514,10 @@ export const MissionControl: React.FC = () => {
                 justifyContent: 'space-between',
                 height: '180px',
                 border: THEME.borders.subtle,
+                backgroundColor: THEME.colors.surface1,
+                color: THEME.colors.textPrimary,
+                textAlign: 'left',
+                font: 'inherit',
               }}
             >
               <div>
@@ -538,7 +546,7 @@ export const MissionControl: React.FC = () => {
                   <span>Cost: ${cycle.cost_usd.toFixed(2)}</span>
                 </div>
               </div>
-            </div>
+            </button>
           ))}
         </div>
       )}
@@ -567,9 +575,18 @@ export const MissionControl: React.FC = () => {
               return (
                 <React.Fragment key={idx}>
                   <tr
+                    role="button"
+                    tabIndex={0}
                     onClick={() => {
                       logUIAction('MissionControl', 'toggle_verdict_expand', { index: idx, previousState: isExpanded });
                       setExpandedVerdict(isExpanded ? null : idx);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter' || event.key === ' ') {
+                        event.preventDefault();
+                        logUIAction('MissionControl', 'toggle_verdict_expand_keyboard', { index: idx, previousState: isExpanded });
+                        setExpandedVerdict(isExpanded ? null : idx);
+                      }
                     }}
                     style={{ cursor: 'pointer' }}
                   >
@@ -722,7 +739,7 @@ export const MissionControl: React.FC = () => {
             <h3 style={{ fontSize: '16px', fontWeight: 600, margin: '0 0 6px' }}>Launch Experiment</h3>
             <p style={{ fontSize: '12px', color: THEME.colors.textSecondary, margin: '0 0 16px', lineHeight: 1.5 }}>
               Seeds a live research cycle: literature discovery (OpenAlex) → multi-model council deliberation (OpenRouter)
-              → validation → manuscript. Runs through gates G0–G6 and spends real API budget.
+              → validation → manuscript. Live runs use the configured external API budget.
             </p>
 
             <label style={{ display: 'block', fontSize: '11px', color: THEME.colors.textTertiary, textTransform: 'uppercase', marginBottom: '6px' }}>

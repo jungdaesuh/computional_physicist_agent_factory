@@ -36,6 +36,16 @@ def test_graph_store_caches_work_edges_runs_rankings_and_detects_corruption(
     assert store.edge_count(run_id) == 1
     assert store.ranking_count(run_id) == 1
     assert store.summary(run_id)["accepted_count"] == 1
+    record = store.run_record(run_id)
+    assert record is not None
+    assert record.seed_work_ids == ("W1",)
+    assert record.policy["max_depth"] == 1
+    assert store.ranked_works(run_id) == (work,)
+    edges = store.edges_for_run(run_id)
+    assert len(edges) == 1
+    assert edges[0].source_work_id == "W1"
+    assert edges[0].target_work_id == "W2"
+    assert edges[0].edge_kind == "backward"
 
     second_run_id = store.start_run(("W1",), TraversalPolicy(1, 2, True).to_json_object())
     store.add_edge("W1", "W2", "backward", second_run_id)

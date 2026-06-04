@@ -466,6 +466,44 @@ def test_inspect_unknown_hypothesis_exits_validation(
     assert main(("--mock-mode", "inspect", "no-such-hyp")) == 4
 
 
+def test_inspect_mock_status_hypothesis_returns_fixture_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The hypothesis id shown by mock status is inspectable on a fresh checkout."""
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path / "runs"))
+    assert main(("--mock-mode", "inspect", "H-STELLA-001", "--format", "json")) == 0
+
+    entries = json.loads(capsys.readouterr().out)
+    assert len(entries) == 1
+    assert entries[0]["hypothesis_id"] == "H-STELLA-001"
+    assert entries[0]["result"] == "passed"
+
+
+def test_inspect_mock_start_hypothesis_reads_durable_mock_ledger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Hypothesis ids emitted by `factory --mock-mode start` remain inspectable."""
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path / "runs"))
+    assert main(("--mock-mode", "start", "--cycles", "1", "--format", "json")) == 0
+    start_records = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.strip()
+    ]
+    complete = next(record for record in start_records if record["event"] == "cycle_complete")
+    hypothesis_id = complete["hypothesis_id"]
+
+    assert main(("--mock-mode", "inspect", hypothesis_id, "--format", "json")) == 0
+    entries = json.loads(capsys.readouterr().out)
+    assert len(entries) == 1
+    assert entries[0]["hypothesis_id"] == hypothesis_id
+    assert entries[0]["provenance_hash"] == complete["entry_hash"]
+
+
 def test_replay_unknown_cycle_exits_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

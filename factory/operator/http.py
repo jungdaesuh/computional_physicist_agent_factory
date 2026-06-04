@@ -35,6 +35,7 @@ from factory.operator.live import (
     get_live_gate_pipeline,
     get_live_ledger_detail,
     get_live_ledger_search,
+    get_live_literature_run,
     get_live_mission_control,
     get_live_provenance,
     get_live_report,
@@ -55,6 +56,7 @@ from factory.operator.mock import (
     get_mock_gate_pipeline,
     get_mock_ledger_detail,
     get_mock_ledger_search,
+    get_mock_literature_run,
     get_mock_mission_control,
     get_mock_provenance,
     get_mock_report,
@@ -75,6 +77,7 @@ from factory.operator.responses import (
     HealthResponse,
     LedgerDetailResponse,
     LedgerSearchResponse,
+    LiteratureRunResponse,
     MissionControlResponse,
     ProvenanceResponse,
     ReadinessResponse,
@@ -360,6 +363,19 @@ def read_approval_queue() -> Any:
         return get_live_approval_queue()
     except Exception as e:
         raise _sanitized(500, e, "Failed to load approval queue.") from e
+
+
+@app.get("/api/literature/{run_id}", response_model=LiteratureRunResponse)
+def read_literature_run(run_id: str) -> Any:
+    """Screen 10: Literature Discovery / OpenAlex graph view."""
+    if is_mock_mode():
+        return get_mock_literature_run(run_id)
+    try:
+        return get_live_literature_run(run_id)
+    except PathTraversalRejected as e:
+        raise _sanitized(400, e, "Invalid literature run id.") from e
+    except Exception as e:
+        raise _sanitized(404, e, "Literature run not found.") from e
 
 
 @app.get("/api/settings", response_model=SettingsResponse)

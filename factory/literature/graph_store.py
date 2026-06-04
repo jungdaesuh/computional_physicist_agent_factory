@@ -7,10 +7,35 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from factory.literature.client import OpenAlexWork
 from factory.literature.errors import GraphStoreCorruption
+
+JsonScalar = str | int | float | bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class TraversalRunRecord:
+    """Stored traversal-run metadata from the graph cache."""
+
+    run_id: str
+    seed_work_ids: tuple[str, ...]
+    policy: dict[str, JsonScalar]
+    started_at: str
+    completed_at: str | None
+    visited_count: int
+    accepted_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class GraphEdgeRecord:
+    """Stored edge for one traversal run."""
+
+    source_work_id: str
+    target_work_id: str
+    edge_kind: str
 
 
 def _normalize_schema_sql(sql: str) -> str:
@@ -250,6 +275,29 @@ class OpenAlexGraphStore:
         ).fetchone()
         return str(row["run_id"]) if row is not None else None
 
+    def run_record(self, run_id: str) -> TraversalRunRecord | None:
+        """Return stored metadata for one traversal run."""
+        row = self._conn.execute(
+            """
+            SELECT run_id, seed_ids_json, policy_json, started_at, completed_at,
+                   visited_count, accepted_count
+            FROM traversal_runs
+            WHERE run_id = ?
+            """,
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return TraversalRunRecord(
+            run_id=str(row["run_id"]),
+            seed_work_ids=_string_tuple_from_json(str(row["seed_ids_json"]), "seed_ids_json"),
+            policy=_policy_from_json(str(row["policy_json"])),
+            started_at=str(row["started_at"]),
+            completed_at=_optional_str(row["completed_at"]),
+            visited_count=int(row["visited_count"]),
+            accepted_count=int(row["accepted_count"]),
+        )
+
     def finish_run(self, run_id: str, *, visited_count: int, accepted_count: int) -> None:
         with self._conn:
             self._conn.execute(
@@ -277,6 +325,46 @@ class OpenAlexGraphStore:
                     """,
                     (run_id, work.work_id, _ranking_score(work), rank),
                 )
+
+    def ranked_works(self, run_id: str) -> tuple[OpenAlexWork, ...]:
+        """Return verified works in the stored ranking order for a traversal run."""
+        rows = self._conn.execute(
+            """
+            SELECT work_id
+            FROM ranking_scores
+            WHERE run_id = ?
+            ORDER BY rank ASC, work_id ASC
+            """,
+            (run_id,),
+        ).fetchall()
+        works: list[OpenAlexWork] = []
+        for row in rows:
+            work_id = str(row["work_id"])
+            work = self.get_work(work_id)
+            if work is None:
+                raise GraphStoreCorruption(f"Ranking references missing work: {work_id}")
+            works.append(work)
+        return tuple(works)
+
+    def edges_for_run(self, run_id: str) -> tuple[GraphEdgeRecord, ...]:
+        """Return directed graph edges recorded for a traversal run."""
+        rows = self._conn.execute(
+            """
+            SELECT source_work_id, target_work_id, edge_kind
+            FROM edges
+            WHERE traversal_run_id = ?
+            ORDER BY source_work_id, target_work_id, edge_kind
+            """,
+            (run_id,),
+        ).fetchall()
+        return tuple(
+            GraphEdgeRecord(
+                source_work_id=str(row["source_work_id"]),
+                target_work_id=str(row["target_work_id"]),
+                edge_kind=str(row["edge_kind"]),
+            )
+            for row in rows
+        )
 
     def summary(self, run_id: str | None = None) -> dict[str, int | str]:
         cursor = self._conn.cursor()
@@ -308,4 +396,40 @@ def _ranking_score(work: OpenAlexWork) -> float:
     return float(work.citation_count + (10 if work.is_open_access else 0))
 
 
-__all__ = ["OpenAlexGraphStore"]
+def _string_tuple_from_json(payload_json: str, field_name: str) -> tuple[str, ...]:
+    payload: object = json.loads(payload_json)
+    if not isinstance(payload, list):
+        raise GraphStoreCorruption(f"OpenAlexGraphStore {field_name} must be a list")
+    values: list[str] = []
+    for value in payload:
+        if not isinstance(value, str):
+            raise GraphStoreCorruption(f"OpenAlexGraphStore {field_name} must contain strings")
+        values.append(value)
+    return tuple(values)
+
+
+def _policy_from_json(payload_json: str) -> dict[str, JsonScalar]:
+    payload: object = json.loads(payload_json)
+    if not isinstance(payload, dict):
+        raise GraphStoreCorruption("OpenAlexGraphStore policy_json must be an object")
+    policy: dict[str, JsonScalar] = {}
+    for key, value in payload.items():
+        if not isinstance(key, str):
+            raise GraphStoreCorruption("OpenAlexGraphStore policy_json keys must be strings")
+        if not _is_json_scalar(value):
+            raise GraphStoreCorruption(f"OpenAlexGraphStore policy_json value invalid: {key}")
+        policy[key] = value
+    return policy
+
+
+def _is_json_scalar(value: object) -> bool:
+    return value is None or isinstance(value, str | int | float | bool)
+
+
+def _optional_str(value: object) -> str | None:
+    if value is None:
+        return None
+    return str(value)
+
+
+__all__ = ["GraphEdgeRecord", "OpenAlexGraphStore", "TraversalRunRecord"]

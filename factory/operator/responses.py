@@ -159,6 +159,43 @@ class G6QueueResponse(BaseResponse):
     pending_reports: tuple[RunReport, ...]
 
 
+class LiteraturePaperNode(BaseModel):
+    """One paper node rendered in the Literature Discovery graph view."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    work_id: str
+    title: str
+    authors: tuple[str, ...]
+    publication_year: int | None
+    citation_count: int
+    role: str
+    is_open_access: bool
+
+
+class LiteratureGraphEdge(BaseModel):
+    """One directed citation/related-work edge in a literature traversal."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_work_id: str
+    target_work_id: str
+    edge_kind: Literal["backward", "forward", "related"]
+
+
+class LiteratureRunResponse(BaseResponse):
+    """Response payload for GET /api/literature/{run_id}."""
+
+    run_id: str
+    seed_query: str
+    seed_work_ids: tuple[str, ...]
+    policy: dict[str, str | int | float | bool | None]
+    nodes: tuple[LiteraturePaperNode, ...]
+    edges: tuple[LiteratureGraphEdge, ...]
+    promoted_work_ids: tuple[str, ...]
+    stats: dict[str, int | str]
+
+
 class SettingsResponse(BaseResponse):
     """Response payload for GET /api/settings."""
 

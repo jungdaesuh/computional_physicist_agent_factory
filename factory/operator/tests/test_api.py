@@ -96,6 +96,8 @@ def test_factory_start_mock_multi_cycle_cli(
         assert len(rec["entry_hash"]) == 64
     # Unique cycle ids (no colliding mock-cycle-1/2).
     assert complete[0]["cycle_id"] != complete[1]["cycle_id"]
+    # Durable mock ledgers must not make the bounded loop self-dedup repeated default seeds.
+    assert complete[0]["hypothesis_id"] != complete[1]["hypothesis_id"]
     assert records[-1] == {"event": "factory_stop", "reason": "cycle_bound_reached"}
 
     # The mock cycles wrote their artifacts under the isolated mock workspace, and

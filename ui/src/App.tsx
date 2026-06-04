@@ -20,6 +20,7 @@ import {
   Database,
   BookOpen,
   ShieldCheck,
+  Network,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -36,6 +37,7 @@ import { CatalogBrowser } from './views/CatalogBrowser';
 import { EvidenceLedger } from './views/EvidenceLedger';
 import { CycleDetail } from './views/CycleDetail';
 import { ApprovalQueue } from './views/ApprovalQueue';
+import { LiteratureDiscovery } from './views/LiteratureDiscovery';
 
 /**
  * Route wrapper for DeliberationView to extract sessionId parameter.
@@ -62,6 +64,15 @@ const ReportRouteWrapper: React.FC = () => {
 const CycleRouteWrapper: React.FC = () => {
   const { cycleId } = useParams<{ cycleId: string }>();
   return <CycleDetail cycleId={cycleId || ''} />;
+};
+
+/**
+ * Route wrapper for LiteratureDiscovery to extract runId parameter.
+ * @returns React.JSX.Element
+ */
+const LiteratureRouteWrapper: React.FC = () => {
+  const { runId } = useParams<{ runId: string }>();
+  return <LiteratureDiscovery runId={runId || 'latest'} />;
 };
 
 /** Real build/runtime identity from GET /api/provenance. */
@@ -131,6 +142,7 @@ export default function App(): React.JSX.Element {
     { path: '/catalog', label: 'Catalog Browser', icon: Database },
     { path: '/ledger', label: 'Evidence Ledger', icon: BookOpen },
     { path: '/approvals', label: 'Approval Queue', icon: ShieldCheck },
+    { path: '/literature', label: 'Literature Graph', icon: Network },
     { path: '/settings', label: 'Settings', icon: SettingsIcon },
   ];
 
@@ -334,6 +346,8 @@ export default function App(): React.JSX.Element {
           <Route path="/catalog" element={<CatalogBrowser />} />
           <Route path="/ledger" element={<EvidenceLedger />} />
           <Route path="/approvals" element={<ApprovalQueue />} />
+          <Route path="/literature" element={<LiteratureRouteWrapper />} />
+          <Route path="/literature/:runId" element={<LiteratureRouteWrapper />} />
           <Route path="/deliberation" element={<DeliberationRouteWrapper />} />
           <Route path="/deliberation/:sessionId" element={<DeliberationRouteWrapper />} />
           <Route path="/report" element={<ReportRouteWrapper />} />
