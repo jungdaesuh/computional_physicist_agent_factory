@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from factory.operator.api import NonLoopbackBindRejected
 from factory.operator.cli import main
 from factory.operator.http import app
 
@@ -86,13 +87,28 @@ def test_g6_approvals() -> None:
         assert resp_reject_empty.status_code == 400
 
 
-def test_non_loopback_bind_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A non-loopback --host with no FACTORY_HOST is still rejected (relaxed guard).
+def test_non_loopback_bind_maps_to_spec_exit_code_and_audit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A rejected non-loopback bind exits 6 without leaking a traceback.
 
     The Wave-4 relaxation permits a non-loopback bind ONLY when FACTORY_HOST is
     explicitly set; a bare ``--host 0.0.0.0`` keeps the loud guard so the default
-    posture stays loopback-only.
+    posture stays loopback-only. The CLI must still map that documented operator
+    failure to the stable exit-code taxonomy.
     """
     monkeypatch.delenv("FACTORY_HOST", raising=False)
-    with pytest.raises(NonLoopbackBindRejected):
-        main(("serve", "--host", "0.0.0.0", "--port", "8765"))
+    monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path / "runs"))
+
+    assert main(("serve", "--host", "0.0.0.0", "--port", "8765")) == 6
+    stderr = capsys.readouterr().err
+    assert "Non-loopback bind address '0.0.0.0'" in stderr
+    assert "Traceback" not in stderr
+
+    audit_path = tmp_path / "runs" / "_operator" / "operator.jsonl"
+    audit_events = [json.loads(line) for line in audit_path.read_text().splitlines()]
+    assert audit_events[-1]["event"] == "serve_bind_rejected"
+    assert audit_events[-1]["outcome"] == "error"
+    assert audit_events[-1]["command"] == "serve"

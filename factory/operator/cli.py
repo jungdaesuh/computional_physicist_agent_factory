@@ -973,6 +973,11 @@ def _audit_args(args: argparse.Namespace) -> dict[str, object]:
     }
 
 
+def _print_operator_error(command: str, exc: OperatorError | BudgetError, *, quiet: bool) -> None:
+    if not quiet:
+        print(f"factory {command}: {exc}", file=sys.stderr)
+
+
 def _dispatch(args: argparse.Namespace) -> int:
     """Apply global flags, run the subcommand handler, and audit-log the outcome.
 
@@ -993,8 +998,7 @@ def _dispatch(args: argparse.Namespace) -> int:
             event="command", actor=actor, outcome="error", mock_mode=mock_mode,
             command=command, args=_audit_args(args), detail=f"{type(exc).__name__}: {exc}",
         )
-        if not getattr(args, "quiet", False):
-            print(f"factory {command}: {exc}", file=sys.stderr)
+        _print_operator_error(command, exc, quiet=getattr(args, "quiet", False))
         return _exit_code_for(exc)
     append_operator_event(
         event="command", actor=actor, outcome="ok", mock_mode=mock_mode,
@@ -1235,11 +1239,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if getattr(args, "streaming", False):
         # start/serve own their lifecycle (streaming cycle events / blocking on the
-        # socket). Integrity-boundary failures (e.g. a rejected non-loopback bind)
-        # stay LOUD: they propagate uncaught so the process exits non-zero with the
-        # full diagnostic, rather than being silently folded into an exit code.
-        _apply_global_flags(args)
-        handler(args)
+        # socket), but documented operator failures still return the spec's stable
+        # exit codes. The handler owns any streaming-specific audit record, such as
+        # a rejected bind attempt.
+        try:
+            _apply_global_flags(args)
+            handler(args)
+        except (OperatorError, BudgetError) as exc:
+            _print_operator_error(args.command, exc, quiet=getattr(args, "quiet", False))
+            return _exit_code_for(exc)
         return _EXIT_OK
 
     return _dispatch(args)
