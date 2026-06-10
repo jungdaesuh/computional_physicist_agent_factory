@@ -47,7 +47,7 @@ class UnknownTriggerCheck(Exception):
 
 def run_top_cited_entries(conn: sqlite3.Connection, k: int, min_uncertainty: float) -> list[Any]:
     """Runs the top cited entries query against the DB connection."""
-    logger.info("run_top_cited_entries(k=%d, min_uncertainty=%f)", k, min_uncertainty)
+    logger.debug("run_top_cited_entries(k=%d, min_uncertainty=%f)", k, min_uncertainty)
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -74,7 +74,7 @@ def run_high_uncertainty_with_dependents(
     conn: sqlite3.Connection, threshold: float, min_dependents: int
 ) -> list[Any]:
     """Runs the high uncertainty with dependents query."""
-    logger.info(
+    logger.debug(
         "run_high_uncertainty_with_dependents(threshold=%f, min_dependents=%d)",
         threshold,
         min_dependents,
@@ -102,7 +102,7 @@ def run_high_uncertainty_with_dependents(
 
 def run_top_high_surprise_with_dependents(conn: sqlite3.Connection, k: int) -> list[Any]:
     """Runs the surprise x citation audit query (FIX_PLAN §26.4)."""
-    logger.info("run_top_high_surprise_with_dependents(k=%d)", k)
+    logger.debug("run_top_high_surprise_with_dependents(k=%d)", k)
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -157,7 +157,7 @@ def run_saturated_hypothesis_clusters(
     columns — no schema migration; the thresholds are caller-supplied (calibration-pending,
     see module docstring), so this function classifies but hardcodes no policy.
     """
-    logger.info(
+    logger.debug(
         "run_saturated_hypothesis_clusters(min_attempts=%d, negative_fraction_threshold=%f, "
         "max_mean_surprise_bits=%f)",
         min_attempts,
@@ -194,7 +194,7 @@ def run_dissent_heavy_entries(conn: sqlite3.Connection, k: int) -> list[Any]:
     "dissent-heavy verdicts" line of the C5 program-direction context document
     (spec 003 §5.5 step 3).
     """
-    logger.info("run_dissent_heavy_entries(k=%d)", k)
+    logger.debug("run_dissent_heavy_entries(k=%d)", k)
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -250,7 +250,7 @@ def evaluate_trigger_state(
     caller must surface that loudly (integrity boundary), never silently retain
     the prior state.
     """
-    logger.info(
+    logger.debug(
         "evaluate_trigger_state(entry_hash=%s, trigger_index=%s, check_fn_path=%s)",
         entry_hash,
         trigger_index,

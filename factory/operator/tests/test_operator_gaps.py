@@ -15,6 +15,7 @@ injected collaborator), not on mock interactions.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from unittest.mock import patch
@@ -27,7 +28,7 @@ from factory.catalog import Catalog
 from factory.ledger import Ledger
 from factory.llm_client import OpenRouterClient, RateLimitedDecisionClient
 from factory.operator import live
-from factory.operator.cli import main
+from factory.operator.cli import _apply_global_flags, _build_parser, main
 from factory.paths import config_dir
 from factory.state_machine.api import gap_hypothesis_fingerprint, load_gate_config
 from factory.state_machine.strategy_feedback import CycleStrategyFeedback
@@ -558,3 +559,38 @@ def test_quiet_and_verbose_are_mutually_exclusive(
     """`--quiet` + `--verbose` together exits 2 (configuration error)."""
     monkeypatch.setenv("FACTORY_RUNS_DIR", str(tmp_path / "runs"))
     assert main(("--mock-mode", "status", "--quiet", "--verbose")) == 2
+
+
+@pytest.mark.parametrize(
+    ("flag", "expected_level"),
+    [
+        ("--quiet", logging.ERROR),
+        ("--verbose", logging.DEBUG),
+        (None, logging.INFO),
+    ],
+)
+def test_verbosity_flag_governs_whole_factory_namespace(
+    flag: str | None, expected_level: int
+) -> None:
+    """`--quiet`/`--verbose` re-level the WHOLE ``factory.*`` namespace, not just the operator.
+
+    Regression for QA finding T2: the flag previously set the level on
+    ``factory.operator`` alone, so ``factory.artifacts``/``ledger``/``telemetry``/
+    ``state_machine`` still flooded INFO under ``--quiet``. The fix sets the level on
+    the ``factory`` parent, which a representative non-operator child inherits as its
+    EFFECTIVE level. Asserted via ``getEffectiveLevel()`` on a fresh ``factory.<module>``
+    logger that carries no level of its own (so the value is purely inherited).
+    """
+    factory_logger = logging.getLogger("factory")
+    previous_level = factory_logger.level
+    try:
+        argv = ("status", *(() if flag is None else (flag,)))
+        args = _build_parser().parse_args(argv)
+        _apply_global_flags(args)
+        # A non-operator child with no level of its own: its effective level is the
+        # one propagated down from the ``factory`` parent we just configured.
+        child = logging.getLogger("factory.artifacts.core")
+        assert child.level == logging.NOTSET
+        assert child.getEffectiveLevel() == expected_level
+    finally:
+        factory_logger.setLevel(previous_level)

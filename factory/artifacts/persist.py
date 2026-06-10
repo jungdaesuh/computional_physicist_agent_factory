@@ -56,7 +56,7 @@ def write_artifact_atomic(directory: Path, artifact: _ArtifactBase) -> str:
         ArtifactProvenanceMismatch: ``artifact`` content does not match its hash.
         ArtifactSerializationError: the artifact contains NaN/Infinity.
     """
-    logger.info(
+    logger.debug(
         "write_artifact_atomic(directory=%s, artifact_type=%s)",
         directory,
         artifact.artifact_type,
@@ -101,7 +101,7 @@ def load_artifact_verified[T: _ArtifactBase](path: Path, expected: type[T]) -> T
         ArtifactValidationError: file missing, unparseable, or the wrong type.
         ArtifactProvenanceMismatch: recomputed hash != stored provenance_hash.
     """
-    logger.info("load_artifact_verified(path=%s, expected=%s)", path, expected.__name__)
+    logger.debug("load_artifact_verified(path=%s, expected=%s)", path, expected.__name__)
     if not path.exists():
         raise ArtifactValidationError(f"Artifact file not found: {path}")
 

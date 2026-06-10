@@ -88,7 +88,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # reverse proxy if it points at this path via a shared mount).
 COPY --from=ui-build /ui/dist ./ui/dist
 
-# --- Runtime defaults (override via --env-file / -e; see .env.sample) ---------
+# --- Runtime defaults (override via --env-file / -e; see .env.example) --------
 # FACTORY_HOST/FACTORY_PORT drive the bind address (W4-D env-driven serve). The
 # container must bind a non-loopback interface to be reachable, so the default
 # host is 0.0.0.0 here (the reverse proxy is the real network boundary). State

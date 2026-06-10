@@ -473,7 +473,7 @@ class StateMachine:
                                       ImplementingModuleMissing. replay() and
                                       handle_control_event still work (no dispatch).
         """
-        logger.info(
+        logger.debug(
             "StateMachine.__init__(cycle_id=%s, run_dir=%s, mock_mode=%s, dispatchers=%s)",
             cycle_id,
             run_dir,
@@ -530,7 +530,7 @@ class StateMachine:
         related) escapes. Budget exhaustion and gate timeouts are caught at the loop
         boundary and routed to ``terminate_intractable`` (spec §6).
         """
-        logger.info("run_cycle(cycle_id=%s, gap=%s)", self._cycle_id, gap.provenance_hash)
+        logger.debug("run_cycle(cycle_id=%s, gap=%s)", self._cycle_id, gap.provenance_hash)
         self._prepare_run_dir()
         self._persist_artifact(gap)
 
@@ -696,7 +696,7 @@ class StateMachine:
 
         Used by ``run_cycle`` and by the CLI step mode (W2-C).
         """
-        logger.info("run_gate(gate=%s)", gate.value)
+        logger.debug("run_gate(gate=%s)", gate.value)
         carried = dict(metadata) if metadata is not None else {}
         config = self._gate_configs[gate]
 
@@ -809,7 +809,7 @@ class StateMachine:
         services"). Loads each gate's output artifact through
         ``load_artifact_verified`` so a tampered artifact is caught on replay.
         """
-        logger.info("replay(cycle_id=%s)", self._cycle_id)
+        logger.debug("replay(cycle_id=%s)", self._cycle_id)
         manifest = self._load_manifest()
         gate_records = manifest.get("gate_sequence")
         if not isinstance(gate_records, list):
@@ -1520,7 +1520,7 @@ class C5Scheduler:
                 ``Ledger.saturated_hypothesis_clusters`` (the GC.3 "retire saturated
                 gap-clusters" signal). The ledger classifies; the council decides.
         """
-        logger.info("C5Scheduler.__init__(cadence=%s, scope_path=%s)", cadence, scope_path)
+        logger.debug("C5Scheduler.__init__(cadence=%s, scope_path=%s)", cadence, scope_path)
         self._cadence = cadence
         self._ledger = ledger
         self._domain_scope = domain_scope

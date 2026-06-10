@@ -24,7 +24,7 @@ from factory.surrogate.tests.conftest import (
     make_experiment_spec,
     make_ledger_rows,
 )
-from factory.surrogate.types import SurrogateCard, TrainingDataQuery
+from factory.surrogate.types import SurrogateCard, SurrogateKind, TrainingDataQuery
 
 _TOKEN = "operator-approved-2026"
 
@@ -118,6 +118,41 @@ def test_predict_flags_ood_and_escalates(tmp_path: Path) -> None:
     )
     assert result.ood_flag is True
     assert result.pass_vs_baseline == "escalate"
+
+
+@pytest.mark.parametrize("kind", ("mlp", "gaussian_process"))
+def test_mlp_and_gp_train_persist_predict_and_escalate_ood(
+    tmp_path: Path, kind: SurrogateKind
+) -> None:
+    """The MLP/GP backends train end-to-end and the G3 OOD path still escalates.
+
+    Exercises the full registry path for the new backends: train (incl. held-out
+    metrics over the kind), joblib persistence as model.bin, activation, an
+    in-distribution predict, and an OOD candidate that must escalate (never pass).
+    """
+    registry = _registry(tmp_path)
+    card = registry.train(
+        observable="iota",
+        kind=kind,
+        query=TrainingDataQuery(observable="iota", min_rows=50),
+        operator_approval_token=_TOKEN,
+    )
+    assert card.surrogate_kind == kind
+    assert (tmp_path / "surrogates" / "iota" / card.model_id / "model.bin").exists()
+    registry.activate("iota", card.model_id)
+
+    in_dist = registry.predict(
+        "iota", make_experiment_spec(metric_value=1.0), baseline_value=1.0
+    )
+    assert in_dist.ood_flag is False
+
+    ood = registry.predict(
+        "iota",
+        make_experiment_spec(metric_value=500.0, solver_residual_norm=80.0, scale=90.0),
+        baseline_value=1.0,
+    )
+    assert ood.ood_flag is True
+    assert ood.pass_vs_baseline == "escalate"
 
 
 def test_ood_check_returns_report(tmp_path: Path) -> None:

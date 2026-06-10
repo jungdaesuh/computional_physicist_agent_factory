@@ -122,7 +122,7 @@ class EventRegistry:
         Returns:
             The assembled EventRegistry instance.
         """
-        logger.info("EventRegistry.build called with known namespaces: %s", known)
+        logger.debug("EventRegistry.build called with known namespaces: %s", known)
         registered_events: set[str] = set()
         payload_schemas: dict[str, type[BaseModel]] = {}
 
@@ -201,7 +201,7 @@ class TelemetryEmitter:
             flush_every_n: Write count between fsync calls.
             cycle_id: Identifier of the cycle (defaults to cycle_dir name).
         """
-        logger.info("TelemetryEmitter.__init__(cycle_dir=%s, mock_mode=%s)", cycle_dir, mock_mode)
+        logger.debug("TelemetryEmitter.__init__(cycle_dir=%s, mock_mode=%s)", cycle_dir, mock_mode)
         self.cycle_dir = Path(cycle_dir)
         self._registry = registry
         self.mock_mode = mock_mode
@@ -277,7 +277,7 @@ class TelemetryEmitter:
         # configure_logging installed the root SecretRedactingFilter.
         redacted_line = redact_secrets(json.dumps(record))
 
-        logger.info("Telemetry event emitted: %s", redacted_line)
+        logger.debug("Telemetry event emitted: %s", redacted_line)
 
         if not self.mock_mode:
             self._append_record(redacted_line)
@@ -622,7 +622,7 @@ class Aggregator:
 
     def run(self, once: bool = False) -> None:
         """Tails per-cycle logs and processes new events."""
-        logger.info("Aggregator.run(once=%s)", once)
+        logger.debug("Aggregator.run(once=%s)", once)
         while True:
             if self.runs_dir.exists():
                 for p in sorted(self.runs_dir.iterdir()):

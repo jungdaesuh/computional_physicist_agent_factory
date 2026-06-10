@@ -6,7 +6,7 @@
 # single-writer store.
 #
 # Usage:
-#   cp .env.sample .env        # then fill in real secrets (gitignored)
+#   cp .env.example .env       # then fill in real secrets (gitignored)
 #   docker compose up -d --build
 #   docker compose logs -f factory
 
@@ -20,7 +20,7 @@ services:
       #   VITE_API_BASE: /api
     image: computational-physicist-factory:local
     # Runtime configuration (secrets, bind, tuning) comes entirely from .env.
-    # Copy .env.sample -> .env first; values there override the image defaults.
+    # Copy .env.example -> .env first; values there override the image defaults.
     env_file:
       - .env
     # The operator binds inside the container; FACTORY_HOST/FACTORY_PORT default

@@ -184,7 +184,7 @@ class ArtifactHashStr(str):
     _PATTERN = re.compile(_ARTIFACT_HASH_PATTERN)
 
     def __new__(cls, value: str) -> ArtifactHashStr:
-        logger.info("ArtifactHashStr.__new__(value=%r)", value)
+        logger.debug("ArtifactHashStr.__new__(value=%r)", value)
         if not isinstance(value, str) or not cls._PATTERN.match(value):
             raise ArtifactHashFormatError(f"invalid hash format: {value!r}")
         return super().__new__(cls, value)
@@ -337,7 +337,7 @@ class _ArtifactBase(BaseModel):
     @classmethod
     def from_fixture(cls, name: str) -> Self:
         """Load a fixture under factory/artifacts/fixtures/<artifact_type>/<name>.json."""
-        logger.info("from_fixture(cls=%s, name=%s)", cls.__name__, name)
+        logger.debug("from_fixture(cls=%s, name=%s)", cls.__name__, name)
         # Search relative to target directory
         fixture_path = (
             Path(__file__).resolve().parent / "fixtures" / cls.__name__.lower() / f"{name}.json"
@@ -351,7 +351,7 @@ class _ArtifactBase(BaseModel):
     @classmethod
     def from_json(cls, raw: str | bytes | dict[str, object]) -> Self:
         """Parse and validate; raises ArtifactValidationError on failure."""
-        logger.info("from_json(cls=%s)", cls.__name__)
+        logger.debug("from_json(cls=%s)", cls.__name__)
         try:
             data = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
             if not isinstance(data, dict):
@@ -369,7 +369,7 @@ class _ArtifactBase(BaseModel):
         Envelope/audit metadata (_HASH_EXCLUDED_FIELDS) is excluded; keys are
         sorted, whitespace is stripped, and NaN/Infinity is disallowed.
         """
-        logger.info("to_canonical_json(self=%s)", self.__class__.__name__)
+        logger.debug("to_canonical_json(self=%s)", self.__class__.__name__)
         # Mode='json' serializes datetime, Enum, and nested models properly.
         # exclude= silently ignores fields absent on a given subclass, so the
         # one excluded set is correct for all 13 artifact types.
@@ -395,13 +395,13 @@ class _ArtifactBase(BaseModel):
 
     def compute_hash(self) -> ArtifactHash:
         """SHA-256 of canonical JSON over content fields (see _HASH_EXCLUDED_FIELDS)."""
-        logger.info("compute_hash(self=%s)", self.__class__.__name__)
+        logger.debug("compute_hash(self=%s)", self.__class__.__name__)
         canonical_bytes = self.to_canonical_json()
         return hashlib.sha256(canonical_bytes).hexdigest()
 
     def verify_self(self) -> None:
         """Raise ArtifactProvenanceMismatch if compute_hash() != self.provenance_hash."""
-        logger.info("verify_self(self=%s)", self.__class__.__name__)
+        logger.debug("verify_self(self=%s)", self.__class__.__name__)
         computed = self.compute_hash()
         if computed != self.provenance_hash:
             raise ArtifactProvenanceMismatch(
@@ -437,7 +437,7 @@ class _ArtifactBase(BaseModel):
         Excluding the ``ContentDigest`` fields is what lets ``verify_chain`` walk a REAL
         ValidationResult lineage without hitting dangling edges on its content digests.
         """
-        logger.info("provenance_edge_hashes(self=%s)", self.__class__.__name__)
+        logger.debug("provenance_edge_hashes(self=%s)", self.__class__.__name__)
         edges: set[ArtifactHash] = set()
         for name, field_info in type(self).model_fields.items():
             if name == "provenance_hash" or not _field_is_artifact_hash(field_info):

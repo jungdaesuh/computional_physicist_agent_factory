@@ -322,7 +322,7 @@ class EvidenceLedgerReader:
     """Read-only interface wrapper for spec 010 (surrogates)."""
 
     def __init__(self, ledger: Ledger) -> None:
-        logger.info("EvidenceLedgerReader.__init__")
+        logger.debug("EvidenceLedgerReader.__init__")
         self._ledger = ledger
         # Alias the wrapped ledger's lock so @_serialized guards this reader's direct
         # connection access (it reaches into self._ledger._conn) with the SAME lock the
@@ -350,7 +350,7 @@ class EvidenceLedgerReader:
         whose artifact JSON fails verification raises ``LedgerCorruption`` — the
         surrogate fails loud rather than training on poisoned data.
         """
-        logger.info("query_observable(q=%s)", q)
+        logger.debug("query_observable(q=%s)", q)
         # Deferred import (repo pattern, cf. state_machine/gates.py): `factory.surrogate`
         # imports `factory.ledger`, so importing the surrogate SSOT extractor at module
         # scope would form an import cycle. The leaf `features` module itself only
@@ -437,7 +437,7 @@ class Ledger:
         verify_on_read: bool = True,
         query_only: bool = False,
     ) -> None:
-        logger.info(
+        logger.debug(
             "Ledger.__init__(db_path=%s, cycle_id=%s, mock_mode=%s, query_only=%s)",
             db_path,
             cycle_id,
@@ -528,7 +528,7 @@ class Ledger:
         silently diverge from the canonical artifact JSON. The DDL lives in
         ``factory/ledger/schema.sql`` (single source of truth) and is loaded here.
         """
-        logger.info("_bootstrap_schema() called")
+        logger.debug("_bootstrap_schema() called")
         cursor = self._conn.cursor()
         cursor.executescript(_SCHEMA_SQL)
 
@@ -554,7 +554,7 @@ class Ledger:
     @_serialized
     def insert_entry(self, entry: EvidenceLedgerEntry) -> ArtifactHash:
         """Inserts a new EvidenceLedgerEntry into the ledger DB and writes JSON."""
-        logger.info("insert_entry(hypothesis_id=%s)", entry.hypothesis_id)
+        logger.debug("insert_entry(hypothesis_id=%s)", entry.hypothesis_id)
         self._ensure_writable()
         entry.verify_self()
 
@@ -823,7 +823,7 @@ class Ledger:
         decision (no hidden instance state), so concurrent readers cannot affect
         one another's stale-visibility.
         """
-        logger.info("get_by_hash(entry_hash=%s, allow_stale=%s)", entry_hash, allow_stale)
+        logger.debug("get_by_hash(entry_hash=%s, allow_stale=%s)", entry_hash, allow_stale)
         cursor = self._conn.cursor()
         cursor.execute(
             "SELECT json_path, is_stale FROM entries WHERE entry_hash = ?", (entry_hash,)
@@ -854,7 +854,7 @@ class Ledger:
     @_serialized
     def get_by_id(self, hypothesis_id: HypothesisId) -> list[EvidenceLedgerEntry]:
         """Gets all entries for a given hypothesis ID, sorted newest first."""
-        logger.info("get_by_id(hypothesis_id=%s)", hypothesis_id)
+        logger.debug("get_by_id(hypothesis_id=%s)", hypothesis_id)
         cursor = self._conn.cursor()
         cursor.execute(
             "SELECT entry_hash FROM entries WHERE hypothesis_id = ? ORDER BY created_at DESC",
@@ -878,7 +878,7 @@ class Ledger:
         every order_by including ``citation_count_desc`` (ranked by reverse-citation
         count via the entry_citations index).
         """
-        logger.info("query(q=%s)", q)
+        logger.debug("query(q=%s)", q)
         cursor = self._conn.cursor()
 
         # citation_count_desc needs the reverse-citation count per entry; the other
@@ -952,7 +952,7 @@ class Ledger:
         right shape for a per-tick C5 supply signal that must not load (or crash on) every
         passed finding. Returns the row count.
         """
-        logger.info("count_active_by_result(result=%s)", result.value)
+        logger.debug("count_active_by_result(result=%s)", result.value)
         cursor = self._conn.cursor()
         cursor.execute(
             "SELECT COUNT(*) FROM entries WHERE is_stale = 0 AND result = ?",
@@ -969,7 +969,7 @@ class Ledger:
         currently_satisfied: bool,
     ) -> None:
         """Record a successful trigger evaluation; clears any prior last_error."""
-        logger.info(
+        logger.debug(
             "update_relitigate_status(entry_hash=%s, idx=%d, satisfied=%s)",
             entry_hash,
             trigger_index,
@@ -994,7 +994,7 @@ class Ledger:
     @_serialized
     def mark_stale(self, entry_hash: ArtifactHash, reason: str, marked_by: str) -> None:
         """Flags an entry as stale, excluding it from default queries."""
-        logger.info("mark_stale(entry_hash=%s)", entry_hash)
+        logger.debug("mark_stale(entry_hash=%s)", entry_hash)
         self._ensure_writable()
         with self._conn:
             self._conn.execute(
@@ -1009,7 +1009,7 @@ class Ledger:
     @_serialized
     def update_surprise(self, entry_hash: ArtifactHash, bits: float) -> None:
         """Writes/updates the surprise bits index on an entry."""
-        logger.info("update_surprise(entry_hash=%s, bits=%f)", entry_hash, bits)
+        logger.debug("update_surprise(entry_hash=%s, bits=%f)", entry_hash, bits)
         self._ensure_writable()
         cursor = self._conn.cursor()
         cursor.execute("SELECT 1 FROM entries WHERE entry_hash = ?", (entry_hash,))
@@ -1027,7 +1027,7 @@ class Ledger:
     @_serialized
     def top_cited_entries(self, k: int = 20, min_uncertainty: float = 0.0) -> list[AuditTopCited]:
         """Retrieves top cited entries for audit."""
-        logger.info("top_cited_entries(k=%d)", k)
+        logger.debug("top_cited_entries(k=%d)", k)
         rows = run_top_cited_entries(self._conn, k, min_uncertainty)
         return [
             AuditTopCited(
@@ -1047,7 +1047,7 @@ class Ledger:
         min_dependents: int = 1,
     ) -> list[AuditHighUncertainty]:
         """Retrieves high uncertainty entries with dependents."""
-        logger.info("high_uncertainty_with_dependents")
+        logger.debug("high_uncertainty_with_dependents")
         rows = run_high_uncertainty_with_dependents(
             self._conn, uncertainty_threshold, min_dependents
         )
@@ -1065,7 +1065,7 @@ class Ledger:
     @_serialized
     def top_high_surprise_with_dependents(self, k: int) -> list[AuditHighSurprise]:
         """Retrieves surprise × citation composite ranking list."""
-        logger.info("top_high_surprise_with_dependents(k=%d)", k)
+        logger.debug("top_high_surprise_with_dependents(k=%d)", k)
         rows = run_top_high_surprise_with_dependents(self._conn, k)
         return [
             AuditHighSurprise(
@@ -1097,7 +1097,7 @@ class Ledger:
         descending. The thresholds are calibration-pending (docs/specs/003-state-
         machine.md §9); this method classifies but hardcodes no retire policy.
         """
-        logger.info(
+        logger.debug(
             "saturated_hypothesis_clusters(min_attempts=%d, negative_fraction_threshold=%f, "
             "max_mean_surprise_bits=%f)",
             min_attempts,
@@ -1128,7 +1128,7 @@ class Ledger:
         ordered by ``primary_uncertainty`` descending. Feeds the "dissent-heavy
         verdicts" line of the C5 program-direction context document (spec 003 §5.5).
         """
-        logger.info("dissent_heavy_entries(k=%d)", k)
+        logger.debug("dissent_heavy_entries(k=%d)", k)
         rows = run_dissent_heavy_entries(self._conn, k)
         return tuple(
             DissentHeavyEntry(
@@ -1142,7 +1142,7 @@ class Ledger:
     @_serialized
     def flagged_stale_entries(self) -> list[EvidenceLedgerEntry]:
         """Gets all stale entries (staleness gate explicitly bypassed for this read)."""
-        logger.info("flagged_stale_entries")
+        logger.debug("flagged_stale_entries")
         cursor = self._conn.cursor()
         cursor.execute("SELECT entry_hash FROM entries WHERE is_stale = 1")
         rows = cursor.fetchall()
@@ -1173,7 +1173,7 @@ class Ledger:
         the result. Additive read-only surface for the slow-cadence audit — it never
         mutates the ledger or the SQLite projection.
         """
-        logger.info("list_c5_decisions(limit=%s)", limit)
+        logger.debug("list_c5_decisions(limit=%s)", limit)
         # Deferred import to break an initialization cycle (the repo's sanctioned pattern,
         # cf. EvidenceLedgerReader.query_observable): importing factory.state_machine.*
         # runs its package __init__, which imports factory.ledger — a module-scope import
@@ -1216,7 +1216,7 @@ class Ledger:
         itself (spec 012 §5.4 rule 4), so retirement persistence stays inside the integrity
         boundary.
         """
-        logger.info(
+        logger.debug(
             "record_retired_clusters(count=%d, decision_record_hash=%s)",
             len(hypothesis_ids),
             decision_record_hash,
@@ -1249,7 +1249,7 @@ class Ledger:
         mutate the ledger's view, and O(1) membership. Read-safe on a query_only connection
         (pure SELECT).
         """
-        logger.info("retired_cluster_ids()")
+        logger.debug("retired_cluster_ids()")
         cursor = self._conn.cursor()
         cursor.execute("SELECT hypothesis_id FROM retired_clusters")
         return frozenset(HypothesisId(r[0]) for r in cursor.fetchall())
@@ -1263,7 +1263,7 @@ class Ledger:
         full provenance the slow-cadence human audit needs to see WHICH C5 decision retired a
         cluster and WHEN.
         """
-        logger.info("list_retired_clusters()")
+        logger.debug("list_retired_clusters()")
         cursor = self._conn.cursor()
         cursor.execute(
             "SELECT hypothesis_id, decision_record_hash, retired_at "
@@ -1293,7 +1293,7 @@ class Ledger:
         reference raises LedgerCorruption (LOUD); a referenced-artifact integrity
         failure poisons the entry and must never pass silently.
         """
-        logger.info("verify(entry_hash=%s, deep=%s)", entry_hash, deep)
+        logger.debug("verify(entry_hash=%s, deep=%s)", entry_hash, deep)
         # Shallow verify (recomputes the entry hash); allow_stale so a quarantined
         # entry can still be integrity-checked during an audit.
         entry = self.get_by_hash(entry_hash, allow_stale=True)
@@ -1344,7 +1344,7 @@ class Ledger:
         types (verdicts, specs) legitimately live in the same directories without a
         ledger row.
         """
-        logger.info("find_orphan_artifacts()")
+        logger.debug("find_orphan_artifacts()")
         cursor = self._conn.cursor()
         known = {row[0] for row in cursor.execute("SELECT entry_hash FROM entries").fetchall()}
         orphans: list[Path] = []
@@ -1381,7 +1381,7 @@ class Ledger:
         abort the batch or to mistrust the entry. A single summary
         ``factory.ledger.evaluate_triggers_complete`` event closes every run.
         """
-        logger.info("evaluate_triggers(entry_hashes=%s)", entry_hashes)
+        logger.debug("evaluate_triggers(entry_hashes=%s)", entry_hashes)
         self._ensure_writable()
         reports: list[TriggerEvaluationReport] = []
         cursor = self._conn.cursor()
@@ -1490,7 +1490,7 @@ class Ledger:
         sorted by ``created_at`` then ``entry_hash`` so the dump is byte-deterministic
         for a given DB state and a re-export round-trips identically.
         """
-        logger.info("export(dst=%s)", dst)
+        logger.debug("export(dst=%s)", dst)
         if output_format != "jsonl":
             raise LedgerError(f"Unsupported export format: {output_format}")
         cursor = self._conn.cursor()
@@ -1548,7 +1548,7 @@ class Ledger:
         ``deep_verify_sample`` fraction (default 5%); a failure raises LedgerCorruption
         and leaves the partial DB in place for inspection.
         """
-        logger.info("restore(src=%s)", src)
+        logger.debug("restore(src=%s)", src)
         self._ensure_writable()
         if input_format != "jsonl":
             raise LedgerError(f"Unsupported restore format: {input_format}")
@@ -1607,7 +1607,7 @@ class Ledger:
     @_serialized
     def close(self) -> None:
         """Closes connection."""
-        logger.info("close() called")
+        logger.debug("close() called")
         self._conn.close()
 
     def __enter__(self) -> Ledger:

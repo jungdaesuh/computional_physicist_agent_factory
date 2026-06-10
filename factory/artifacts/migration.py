@@ -56,7 +56,7 @@ def migrate_artifact_json(data: Mapping[str, object]) -> dict[str, object]:
     Returns:
         The migrated dictionary conforming to the latest Pydantic schemas.
     """
-    logger.info("migrate_artifact_json called")
+    logger.debug("migrate_artifact_json called")
 
     migrated = dict(data)
 

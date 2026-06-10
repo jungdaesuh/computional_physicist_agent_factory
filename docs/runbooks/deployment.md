@@ -47,10 +47,10 @@ docker run --rm --entrypoint id computational-physicist-factory:local
 
 ## 3. Configure the environment (`.env`)
 
-All runtime configuration — secrets, bind address, tuning — is supplied via environment variables. The complete, authoritative contract is `.env.sample` (every variable the code reads, each marked REQUIRED or OPTIONAL with a one-line comment).
+All runtime configuration — secrets, bind address, tuning — is supplied via environment variables. The complete, authoritative contract is `.env.example` (every variable the code reads, each marked REQUIRED or OPTIONAL with a one-line comment).
 
 ```bash
-cp .env.sample .env      # .env is gitignored and never baked into the image
+cp .env.example .env     # .env is gitignored and never baked into the image
 # Edit .env and fill in the REQUIRED values.
 ```
 
@@ -68,7 +68,7 @@ Generate a strong operator token:
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Everything else has a sane default baked into the image (host `0.0.0.0`, port `8765`, state at `/data/runs`, config at `/app/config`). Override only what your environment needs; consult `.env.sample` for the full list including the OpenRouter/OpenAlex retry-and-timeout knobs and the per-cycle budget caps.
+Everything else has a sane default baked into the image (host `0.0.0.0`, port `8765`, state at `/data/runs`, config at `/app/config`). Override only what your environment needs; consult `.env.example` for the full list including the OpenRouter/OpenAlex retry-and-timeout knobs and the per-cycle budget caps.
 
 > Mock mode: set `FACTORY_MOCK=1` to run fully offline (no external calls, mutation routes need no token, all writes isolated to a mock workspace). Use it to smoke-test the container without spending budget — never for a real run.
 

@@ -10,7 +10,7 @@
 Dockerfile
 docker-compose.yml
 
-# Secrets / local env — NEVER bake into an image. The template (.env.sample) is
+# Secrets / local env — NEVER bake into an image. The template (.env.example) is
 # intentionally excluded too; runtime config is injected via --env-file at run time.
 .env
 .env.*

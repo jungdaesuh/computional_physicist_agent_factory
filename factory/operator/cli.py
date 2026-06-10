@@ -143,8 +143,13 @@ def _apply_global_flags(args: argparse.Namespace) -> None:
 
     ``--config-dir`` sets ``FACTORY_CONFIG_DIR`` so every downstream config read
     (lineup, budget, pricing) resolves under it (spec §LOCAL-DEBUG). ``--quiet`` and
-    ``--verbose`` are mutually exclusive (both → ``ConfigurationInvalid``) and adjust
-    the operator log level. A mock ``--mock-mode`` flag is propagated to the env so a
+    ``--verbose`` are mutually exclusive (both → ``ConfigurationInvalid``) and set the
+    log level on the ``factory`` parent logger, which (via logger-hierarchy
+    propagation) governs the verbosity of EVERY ``factory.*`` module — artifacts,
+    ledger, telemetry, state_machine, operator — not just the operator. ``--quiet``
+    suppresses the per-cycle INFO trace flood (ERROR+ only), ``--verbose`` surfaces
+    DEBUG across the factory, and the default leaves the INFO baseline pinned by
+    ``configure_logging``. A mock ``--mock-mode`` flag is propagated to the env so a
     spawned child / the auth layer sees it too.
     """
     quiet = bool(getattr(args, "quiet", False))
@@ -159,7 +164,7 @@ def _apply_global_flags(args: argparse.Namespace) -> None:
         os.environ["FACTORY_MOCK"] = "1"
 
     level = logging.DEBUG if verbose else (logging.ERROR if quiet else logging.INFO)
-    logging.getLogger("factory.operator").setLevel(level)
+    logging.getLogger("factory").setLevel(level)
 
 
 @contextmanager

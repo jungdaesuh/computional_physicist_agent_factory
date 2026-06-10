@@ -186,7 +186,7 @@ class BudgetTracker:
         clock: Clock | None = None,
         mock_mode: bool = False,
     ) -> None:
-        logger.info("BudgetTracker.__init__")
+        logger.debug("BudgetTracker.__init__")
         # Resolve the bundled config location lazily (at call time, not import
         # time) so a FACTORY_CONFIG_DIR override and packaged/dev layout apply.
         self._config_path = config_path if config_path is not None else config_file("budget.yaml")
@@ -262,7 +262,7 @@ class BudgetTracker:
         into valid caps is an integrity-boundary failure and raises
         ``BudgetConfigError`` — never a silent fallback to defaults.
         """
-        logger.info("_load_config() called")
+        logger.debug("_load_config() called")
         if not self._config_path.exists():
             return
         try:
@@ -300,7 +300,7 @@ class BudgetTracker:
 
     def _load_state(self) -> None:
         """Loads tracker state and verifies ledger integrity."""
-        logger.info("_load_state() called")
+        logger.debug("_load_state() called")
         if self._mock_mode:
             return
 
@@ -398,7 +398,7 @@ class BudgetTracker:
 
     def _save_state(self) -> None:
         """Saves current state snapshot to state_path."""
-        logger.info("_save_state() called")
+        logger.debug("_save_state() called")
         if self._mock_mode:
             return
 
@@ -606,7 +606,7 @@ class BudgetTracker:
         caps: HypothesisCaps | None = None,
     ) -> Budget:
         """Allocates budget caps for a new hypothesis."""
-        logger.info("open_hypothesis(id=%s)", hypothesis_id)
+        logger.debug("open_hypothesis(id=%s)", hypothesis_id)
         with self._lock:
             resolved_caps = caps or HypothesisCaps(
                 dollars=self._default_hyp_dollars,
@@ -657,7 +657,7 @@ class BudgetTracker:
         raises ``BudgetExhausted`` (per-hypothesis/day) or ``AggregateCapTriggered``
         (program aggregate). The caller MUST ``commit`` or ``cancel`` the result.
         """
-        logger.info(
+        logger.debug(
             "check_and_deduct(hypothesis_id=%s, estimated_cost_usd=%f, description=%s)",
             hypothesis_id,
             estimated_cost_usd,
@@ -798,7 +798,7 @@ class BudgetTracker:
         rejected with ``ReservationExpired`` — its headroom is presumed freed,
         so committing stale actuals against it is not allowed.
         """
-        logger.info("record(hypothesis_id=%s, cost_usd=%f)", hypothesis_id, cost_usd)
+        logger.debug("record(hypothesis_id=%s, cost_usd=%f)", hypothesis_id, cost_usd)
         with self._lock:
             self._lazy_reset_day()
 
@@ -876,7 +876,7 @@ class BudgetTracker:
         module: str = "genver",
     ) -> None:
         """Increments the iteration counter for a hypothesis."""
-        logger.info("record_iteration(hypothesis_id=%s, module=%s)", hypothesis_id, module)
+        logger.debug("record_iteration(hypothesis_id=%s, module=%s)", hypothesis_id, module)
         with self._lock:
             h_caps = self._hypotheses_caps.get(hypothesis_id)
             if h_caps:
@@ -888,7 +888,7 @@ class BudgetTracker:
 
     def remaining(self, hypothesis_id: HypothesisId) -> RemainingBudget:
         """Returns the remaining budget space."""
-        logger.info("remaining(hypothesis_id=%s)", hypothesis_id)
+        logger.debug("remaining(hypothesis_id=%s)", hypothesis_id)
         with self._lock:
             self._lazy_reset_day()
 
@@ -1006,7 +1006,7 @@ class BudgetTracker:
         ``mock_mode`` tracker always reported an empty breakdown. Snapshotted under
         the lock so a concurrent ``record()`` append cannot mutate the list mid-scan.
         """
-        logger.info("breakdown_by_module")
+        logger.debug("breakdown_by_module")
         with self._lock:
             entries = list(self._entries)
 

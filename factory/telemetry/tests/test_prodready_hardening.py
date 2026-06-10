@@ -3,7 +3,7 @@
 # Covers the four integrity/observability guarantees added on top of the base sink:
 #   1. emit() resolves the active emitter from context and reaches the sink (G1);
 #      a safe, documented no-op when none is bound.
-#   2. Secrets are redacted on the disk sink AND in the INFO log via the shared
+#   2. Secrets are redacted on the disk sink AND in the DEBUG log via the shared
 #      logging_setup SSOT before bytes ever land (G3).
 #   3. cycle.jsonl carries a tamper-evidence hash chain; a modified line is detected
 #      LOUDLY by the AuditQuery reader (G4), and a benign truncated line is skipped
@@ -120,13 +120,13 @@ def test_secrets_are_redacted_on_disk(tmp_path: Path) -> None:
     assert record["payload"]["cost_usd"] == 0.42
 
 
-def test_secrets_are_redacted_in_the_info_log(
+def test_secrets_are_redacted_in_the_emitted_log(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The INFO 'event emitted' log line carries the redacted record, not the secret,
+    """The DEBUG 'event emitted' log line carries the redacted record, not the secret,
     independent of whether configure_logging installed the root filter."""
     emitter = _emitter(tmp_path)
-    with caplog.at_level(logging.INFO, logger="factory.telemetry.api"):
+    with caplog.at_level(logging.DEBUG, logger="factory.telemetry.api"):
         emitter.emit("factory.budget.cap_warning", dict(_SECRET_PAYLOAD))
     emitter.close()
 
